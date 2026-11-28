@@ -897,12 +897,31 @@ def test_windows_sandbox_environment_prerequisites_busy_slot_and_missing_wsb(mon
     by_id = {f.identifier: f for f in missing_facts}
     assert by_id["windows_sandbox_cli"].status == "unavailable"
     assert by_id["windows_sandbox_cli"].code == "windows.sandbox_cli_missing"
+    assert "not installed or not enabled" in by_id["windows_sandbox_cli"].message
+    assert 'Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online' in (by_id["windows_sandbox_cli"].action or "")
+    assert "nested virtualization" in (by_id["windows_sandbox_cli"].action or "").lower()
+    assert "24H2" in (by_id["windows_sandbox_cli"].action or "")
+    assert by_id["windows_sandbox_cli"].commands == ('Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online',)
     assert by_id["windows_sandbox_service"].status == "not_applicable"
     assert by_id["windows_sandbox_service"].code == "windows.dependency_unavailable"
     assert by_id["windows_sandbox_slot"].status == "not_applicable"
     assert by_id["windows_sandbox_runtime"].status == "unavailable"
     ready, _, _ = service.check_target_availability(settings, missing_facts, sandbox="wsb")
     assert ready is False
+
+    legacy_sandbox_exe = fake_windir / "System32" / "WindowsSandbox.exe"
+    legacy_sandbox_exe.write_bytes(b"legacy-wsb")
+    legacy_facts = service.check_prerequisites(settings, sandbox="wsb")
+    legacy_by_id = {f.identifier: f for f in legacy_facts}
+    assert legacy_by_id["windows_sandbox_cli"].status == "unavailable"
+    assert legacy_by_id["windows_sandbox_cli"].code == "windows.sandbox_legacy_without_cli"
+    assert "wsb.exe" in legacy_by_id["windows_sandbox_cli"].message
+    assert "24H2" in (legacy_by_id["windows_sandbox_cli"].action or "")
+    assert legacy_by_id["windows_sandbox_cli"].commands == ()
+    assert legacy_by_id["windows_sandbox_service"].status == "not_applicable"
+    assert legacy_by_id["windows_sandbox_slot"].status == "not_applicable"
+    ready_legacy, _, _ = service.check_target_availability(settings, legacy_facts, sandbox="wsb")
+    assert ready_legacy is False
 
     wsb_path = fake_windir / "System32" / "wsb.exe"
     wsb_path.write_bytes(b"wsb")
@@ -930,6 +949,65 @@ def test_windows_sandbox_environment_prerequisites_busy_slot_and_missing_wsb(mon
     ready_busy, msg_busy, _ = service.check_target_availability(settings, busy_facts, sandbox="wsb")
     assert ready_busy is False
     assert "already running" in msg_busy
+
+
+def test_resolve_wsb_executable_distinguishes_not_enabled_vs_legacy_windows_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import _resolve_wsb_executable
+
+    fake_windir = tmp_path / "WinCheck"
+    sys32 = fake_windir / "System32"
+    sys32.mkdir(parents=True)
+    monkeypatch.setenv("SYSTEMROOT", str(fake_windir))
+    monkeypatch.setenv("WINDIR", str(fake_windir))
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.shutil.which", lambda _name: None)
+
+    with pytest.raises(ApplicationError) as missing_exc:
+        _resolve_wsb_executable()
+    assert missing_exc.value.code.value == "environment.unavailable"
+    assert missing_exc.value.category.value == "unavailable"
+    assert missing_exc.value.details.get("reason") == "windows_sandbox_not_enabled"
+    assert missing_exc.value.details.get("stage") == "wsb_cli"
+    assert "not installed or not enabled" in missing_exc.value.message
+    assert 'Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online' in (missing_exc.value.action or "")
+    assert "nested virtualization" in (missing_exc.value.action or "").lower()
+    assert "24H2" in (missing_exc.value.action or "")
+
+    # Legacy WindowsSandbox.exe found in System32 while wsb.exe is absent.
+    legacy_exe = sys32 / "WindowsSandbox.exe"
+    legacy_exe.write_bytes(b"legacy")
+    with pytest.raises(ApplicationError) as legacy_exc:
+        _resolve_wsb_executable()
+    assert legacy_exc.value.code.value == "environment.unavailable"
+    assert legacy_exc.value.category.value == "unavailable"
+    assert legacy_exc.value.details.get("reason") == "legacy_windows_sandbox_without_cli"
+    assert legacy_exc.value.details.get("stage") == "wsb_cli"
+    assert "legacy" in legacy_exc.value.message.lower() or "WindowsSandbox.exe" in legacy_exc.value.message
+    assert "24H2" in (legacy_exc.value.action or "")
+
+    # Legacy WindowsSandbox.exe discovered via PATH when absent from System32.
+    legacy_exe.unlink()
+    path_legacy = tmp_path / "PathDir" / "WindowsSandbox.exe"
+    path_legacy.parent.mkdir(parents=True)
+    path_legacy.write_bytes(b"legacy-path")
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._windows_sandbox.shutil.which",
+        lambda name: str(path_legacy) if name.casefold() in {"windowssandbox.exe", "windowssandbox"} else None,
+    )
+    with pytest.raises(ApplicationError) as path_legacy_exc:
+        _resolve_wsb_executable()
+    assert path_legacy_exc.value.details.get("reason") == "legacy_windows_sandbox_without_cli"
+
+    # CLI quick-test run --sandbox wsb surfaces exit code 4 and details in JSON error envelope.
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.platform", "win32")
+    cli_res = CliRunner().invoke(
+        main,
+        ["--output", "json", "--non-interactive", "quick-test", "run", "--platform", "windows", "--sandbox", "wsb", "--goal", "Open Notepad"],
+    )
+    assert cli_res.exit_code == 4, cli_res.output
+    cli_err = json.loads(cli_res.output)
+    assert cli_err["type"] == "error"
+    assert cli_err["error"]["code"] == "environment.unavailable"
+    assert cli_err["error"]["details"]["reason"] == "legacy_windows_sandbox_without_cli"
 
 
 def test_cli_quick_test_context_sandbox_gates_can_start_and_preserves_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

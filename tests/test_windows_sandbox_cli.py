@@ -1176,3 +1176,168 @@ def test_cli_doctor_sandbox_requires_windows_platform_and_renders_sandbox_labels
     setup_workspace(["windows"])
     win_only_res = CliRunner().invoke(main, ["doctor", "--sandbox", "WSB"])
     assert win_only_res.exit_code == 4, win_only_res.output
+
+
+def test_discover_python_mounts_and_stage_share_split_base_and_user_site_packages(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import fsq_agent
+    from fsq_agent.adapters.cli._windows_sandbox import (
+        _discover_python_mounts,
+        _share_sandbox_folders,
+        _stage_sandbox_files,
+    )
+
+    fake_windir = tmp_path / "WindowsSplit"
+    sys32 = fake_windir / "System32"
+    sys32.mkdir(parents=True)
+    for dll_name in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+        (sys32 / dll_name).write_bytes(b"sys-dll")
+    monkeypatch.setenv("SYSTEMROOT", str(fake_windir))
+    monkeypatch.setenv("WINDIR", str(fake_windir))
+
+    py_base = tmp_path / "Python312"
+    base_site = py_base / "Lib" / "site-packages"
+    base_site.mkdir(parents=True)
+    (py_base / "python.exe").write_bytes(b"py")
+
+    user_site = tmp_path / "Roaming" / "Python" / "Python312" / "site-packages"
+    (user_site / "Pythonwin").mkdir(parents=True)
+    (user_site / "pywin32_system32").mkdir(parents=True)
+    # mfc140u.dll and pywintypes312.dll live in user-site pywin32!
+    (user_site / "Pythonwin" / "mfc140u.dll").write_bytes(b"mfc-user")
+    (user_site / "pywin32_system32" / "pywintypes312.dll").write_bytes(b"pywin-user")
+
+    fake_fsq_init = base_site / "fsq_agent" / "__init__.py"
+    fake_fsq_init.parent.mkdir(parents=True)
+    fake_fsq_init.write_text("# stub\n", encoding="utf-8")
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.base_prefix", str(py_base))
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.prefix", str(py_base))
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.path", [str(base_site), str(user_site)])
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.site.getsitepackages", lambda: [str(py_base), str(base_site)])
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.site.ENABLE_USER_SITE", True)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.site.getusersitepackages", lambda: str(user_site))
+    monkeypatch.setattr(fsq_agent, "__file__", str(fake_fsq_init))
+
+    discovered_base, discovered_sites, pkg_root = _discover_python_mounts()
+    assert discovered_base == py_base.resolve()
+    assert discovered_sites == (base_site.resolve(), user_site.resolve())
+    assert pkg_root is None
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    _stage_sandbox_files(
+        staging_dir=staging,
+        guest_cwd=r"C:\Users\WDAGUtilityAccount\.fsq\quick-test",
+        guest_cli_args=["--output", "jsonl", "quick-test", "run", "--platform", "windows", "--goal", "Open Edge"],
+        include_package_root=False,
+        python_base=discovered_base,
+        site_packages=discovered_sites,
+    )
+    assert (staging / "vc_dlls" / "mfc140u.dll").read_bytes() == b"mfc-user"
+    assert (staging / "vc_dlls" / "pywintypes312.dll").read_bytes() == b"pywin-user"
+
+    sitecustomize_src = (staging / "py_shim" / "sitecustomize.py").read_text(encoding="utf-8")
+    assert r"C:\\fsq_site" in sitecustomize_src
+    assert r"C:\\fsq_site_1" in sitecustomize_src
+    compile(sitecustomize_src, "sitecustomize.py", "exec")
+
+    user_run_cmd = (staging / "_user_run.cmd").read_text(encoding="ascii")
+    assert r"C:\fsq_site" in user_run_cmd
+    assert r"C:\fsq_site_1" in user_run_cmd
+    assert r"C:\fsq_site_1\pywin32_system32" in user_run_cmd
+
+    shared_mounts: list[tuple[str, str, bool]] = []
+
+    def capture_wsb(_exe: Path, cmd: Sequence[str], **_kw):
+        host_dir = cmd[cmd.index("-f") + 1]
+        guest_dir = cmd[cmd.index("-s") + 1]
+        writable = "--allow-write" in cmd
+        shared_mounts.append((host_dir, guest_dir, writable))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._run_wsb_command", capture_wsb)
+    _share_sandbox_folders(
+        wsb_executable=tmp_path / "wsb.exe",
+        sandbox_id="sbx-1",
+        staging_dir=staging,
+        python_base=discovered_base,
+        site_packages=discovered_sites,
+        package_root=None,
+        snapshot_fsq_dir=tmp_path / "snap",
+        host_mount_root=tmp_path / "ws",
+        guest_mount_root=r"C:\Users\WDAGUtilityAccount\.fsq\quick-test",
+    )
+    assert (str(base_site.resolve()), r"C:\fsq_site", False) in shared_mounts
+    assert (str(user_site.resolve()), r"C:\fsq_site_1", False) in shared_mounts
+
+
+def test_windows_sandbox_runtime_prerequisite_finds_dlls_in_user_site_packages(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fsq_agent.environments.providers._windows import _check_sandbox_runtime
+
+    fake_windir = tmp_path / "WinNoMfc"
+    sys32 = fake_windir / "System32"
+    sys32.mkdir(parents=True)
+    for dll_name in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+        (sys32 / dll_name).write_bytes(b"dll")
+    monkeypatch.setenv("SYSTEMROOT", str(fake_windir))
+    monkeypatch.setenv("WINDIR", str(fake_windir))
+
+    py_base = tmp_path / "pybase"
+    base_site = py_base / "Lib" / "site-packages"
+    base_site.mkdir(parents=True)
+    (py_base / "python.exe").write_bytes(b"py")
+
+    user_site = tmp_path / "AppData" / "Roaming" / "Python" / "Python312" / "site-packages"
+    (user_site / "Pythonwin").mkdir(parents=True)
+    (user_site / "Pythonwin" / "mfc140u.dll").write_bytes(b"mfc")
+
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.sys.base_prefix", str(py_base))
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.sys.prefix", str(py_base))
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.sys.path", [str(base_site)])
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.site.getsitepackages", lambda: [str(base_site)])
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.site.ENABLE_USER_SITE", True)
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.site.getusersitepackages", lambda: str(user_site))
+    fake_result = type("R", (), {"ready": True, "message": "ok"})()
+    fake_provider = type("FakeProvider", (), {"check": staticmethod(lambda: fake_result)})()
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.WINDOWS_RUNTIME_PROVIDER", fake_provider)
+
+    fact = _check_sandbox_runtime()
+    assert fact.status == "ready"
+    assert fact.identifier == "windows_sandbox_runtime"
+
+
+def test_emit_sandbox_outcome_surfaces_safe_guest_exception_type_without_leaking_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_stderr = (
+        "Traceback (most recent call last):\n"
+        '  File "C:\\fsq_site\\fsq_agent\\cli\\__main__.py", line 4, in <module>\n'
+        "ModuleNotFoundError: No module named 'annotated_types' (host=C:\\Users\\secret_user\\token_xyz)\n"
+    )
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._main.execute_in_windows_sandbox",
+        lambda *_a, **_kw: SandboxExecutionOutcome(
+            exit_code=1,
+            terminal_record=None,
+            stderr_text=raw_stderr,
+        ),
+    )
+    json_res = CliRunner().invoke(
+        main,
+        ["--output", "json", "quick-test", "run", "--platform", "windows", "--goal", "Open Edge", "--sandbox", "wsb"],
+    )
+    assert json_res.exit_code == 5, json_res.output
+    payload = json.loads(json_res.output)
+    details = payload["error"]["details"]
+    assert details["exception_type"] == "SandboxMissingTerminalRecordError"
+    assert details["has_guest_stderr"] is True
+    assert details["guest_exception_type"] == "ModuleNotFoundError"
+    assert "annotated_types" not in json_res.output
+    assert "secret_user" not in json_res.output
+    assert "token_xyz" not in json_res.output
+
+    human_res = CliRunner().invoke(
+        main,
+        ["quick-test", "run", "--platform", "windows", "--goal", "Open Edge", "--sandbox", "wsb"],
+    )
+    assert human_res.exit_code == 5
+    assert "Diagnostic: SandboxMissingTerminalRecordError (ModuleNotFoundError)" in human_res.output
+    assert "secret_user" not in human_res.output

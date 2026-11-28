@@ -202,11 +202,39 @@ def _check_sandbox_runtime() -> PlatformPrerequisiteCheck:
             action="Run FSQ from a standard Windows Python or virtual environment with a valid base python.exe.",
         )
 
-    site_candidates = [Path(p).resolve() for p in site.getsitepackages() if Path(p).name.casefold() == "site-packages" and Path(p).is_dir()]
-    if not site_candidates:
-        venv_site = Path(sys.prefix).resolve() / "Lib" / "site-packages"
-        if venv_site.is_dir():
-            site_candidates.append(venv_site)
+    raw_site_candidates = [entry for entry in sys.path if entry]
+    raw_site_candidates.append(str(Path(sys.prefix) / "Lib" / "site-packages"))
+    try:
+        raw_site_candidates.extend(site.getsitepackages())
+    except AttributeError:
+        pass
+    if getattr(site, "ENABLE_USER_SITE", False):
+        try:
+            user_site = site.getusersitepackages()
+        except Exception:  # noqa: BLE001
+            user_site = ""
+        if isinstance(user_site, str) and user_site:
+            raw_site_candidates.append(user_site)
+
+    site_candidates: list[Path] = []
+    seen_sites: set[str] = set()
+    for raw in raw_site_candidates:
+        candidate = Path(raw)
+        if candidate.name.casefold() != "site-packages":
+            continue
+        try:
+            if not candidate.is_dir():
+                continue
+            resolved = candidate.resolve()
+            if not resolved.is_dir():
+                continue
+        except OSError:
+            continue
+        norm_key = os.path.normcase(str(resolved))
+        if norm_key not in seen_sites:
+            seen_sites.add(norm_key)
+            site_candidates.append(resolved)
+
     if not site_candidates:
         return _fact(
             "windows_sandbox_runtime",
@@ -215,15 +243,14 @@ def _check_sandbox_runtime() -> PlatformPrerequisiteCheck:
             code="windows.sandbox_site_packages_missing",
             action="Verify the active Python environment contains a readable site-packages directory.",
         )
-    site_packages = site_candidates[0]
 
     windir = Path(os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows")
     search_dirs = [
         windir / "System32",
         python_base,
-        site_packages / "Pythonwin",
-        site_packages / "pywin32_system32",
     ]
+    for site_dir in site_candidates:
+        search_dirs.extend([site_dir / "Pythonwin", site_dir / "pywin32_system32"])
     missing_dlls = [dll_name for dll_name in _REQUIRED_SANDBOX_RUNTIME_DLLS if not any((directory / dll_name).is_file() for directory in search_dirs)]
     if missing_dlls:
         missing_list = ", ".join(missing_dlls)

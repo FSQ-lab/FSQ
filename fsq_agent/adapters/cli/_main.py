@@ -65,7 +65,7 @@ from fsq_agent.application import (
 )
 
 from ._composition import create_case_agent
-from ._windows_sandbox import SandboxCommandSpec, ensure_sandbox_platform_supported, execute_in_windows_sandbox
+from ._windows_sandbox import SandboxCommandSpec, ensure_sandbox_platform_supported, execute_in_windows_sandbox, extract_safe_stderr_exception_type
 
 PLATFORMS = click.Choice(["android", "web", "windows", "macos", "ios"])
 SANDBOX_BACKENDS = click.Choice(["wsb"], case_sensitive=False)
@@ -1053,6 +1053,9 @@ def _emit_sandbox_outcome(context: click.Context, outcome: object, *, case_test_
             "exception_type": "SandboxMissingTerminalRecordError",
             "has_guest_stderr": bool(stderr_text),
         }
+        guest_exc_type = extract_safe_stderr_exception_type(stderr_text) if stderr_text else None
+        if guest_exc_type:
+            details["guest_exception_type"] = guest_exc_type
         _application_error(
             context,
             ApplicationError(
@@ -1160,8 +1163,12 @@ def _emit_safe_internal_diagnostic(error: ApplicationError) -> None:
     if error.code != ApplicationErrorCode.INTERNAL_ERROR:
         return
     exception_type = error.details.get("exception_type")
+    guest_exception_type = error.details.get("guest_exception_type")
     if isinstance(exception_type, str) and exception_type:
-        click.echo(f"Diagnostic: {exception_type}", err=True)
+        if isinstance(guest_exception_type, str) and guest_exception_type:
+            click.echo(f"Diagnostic: {exception_type} ({guest_exception_type})", err=True)
+        else:
+            click.echo(f"Diagnostic: {exception_type}", err=True)
 
 
 def _error_exit_code(error: ApplicationError) -> ExitCode:

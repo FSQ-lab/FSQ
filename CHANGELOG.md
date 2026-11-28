@@ -4,6 +4,10 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-11-28
+
+- Windows Sandbox CLI (`--sandbox wsb`) execution and `windows_sandbox_prerequisites` readiness diagnostics inspect `WindowsSandbox.exe` when `wsb.exe` is missing, distinguishing pre-24H2 legacy Windows Sandbox installations lacking the `wsb.exe` CLI (`windows.sandbox_legacy_without_cli` / `legacy_windows_sandbox_without_cli`) from uninstalled or disabled Windows Sandbox optional features (`windows.sandbox_cli_missing` / `windows_sandbox_not_enabled`) with administrator `Containers-DisposableClientVM` activation, reboot, and Cloud PC / VM nested-virtualization + Windows 11 24H2+ guidance.
+
 ## [0.4.5] - 2026-11-27
 
 - CLI `case create`, `case test`, and `quick-test run` add isolated disposable Windows Sandbox execution (`--sandbox wsb` for `--platform windows`) with non-activating background Sandbox window placement, read-only host Python/package/user-config mounting, writable Workspace mounting with automatic guest-to-host path rebasing and metadata restoration, COM MTA / `comtypes` / VC++ & MFC runtime DLL setup, and guaranteed Sandbox teardown.
@@ -229,7 +233,8 @@ Release preparation; this entry does not establish a published package, tag, or 
 
 - This is an alpha release. Public APIs and Case authoring details may evolve before 1.0.
 
-[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.4.5...HEAD
+[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.4.6...HEAD
+[0.4.6]: https://github.com/FSQ-lab/FSQ/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/FSQ-lab/FSQ/compare/v0.4.3...v0.4.5
 [0.4.3]: https://github.com/FSQ-lab/FSQ/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/FSQ-lab/FSQ/compare/v0.4.1...v0.4.2

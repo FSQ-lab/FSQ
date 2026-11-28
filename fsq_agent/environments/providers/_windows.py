@@ -24,6 +24,13 @@ _REQUIRED_SANDBOX_RUNTIME_DLLS = (
 )
 _WSB_LIST_TIMEOUT_SECONDS = 15.0
 _MAX_WSB_LIST_STDOUT_BYTES = 256 * 1024
+_ENABLE_SANDBOX_POWERSHELL_COMMAND = 'Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online'
+_ENABLE_SANDBOX_ACTION = (
+    "Enable 'Windows Sandbox' in Windows Features or run as Administrator in PowerShell: "
+    f"`{_ENABLE_SANDBOX_POWERSHELL_COMMAND}`, then restart Windows. "
+    "On a Cloud PC or VM, verify nested virtualization is supported and the host runs Windows 11 24H2 or newer."
+)
+_LEGACY_SANDBOX_ACTION = "Upgrade the host to Windows 11 24H2 or newer so the Windows Sandbox CLI (`wsb.exe`) is available for `--sandbox wsb`."
 
 
 def _fact(
@@ -55,8 +62,8 @@ def _blocked(identifier: str, dependency: str) -> PlatformPrerequisiteCheck:
     )
 
 
-def _locate_wsb_executable() -> Path | None:
-    found = shutil.which("wsb.exe") or shutil.which("wsb")
+def _locate_windows_system_executable(exe_name: str, bare_name: str) -> Path | None:
+    found = shutil.which(exe_name) or shutil.which(bare_name)
     if found:
         try:
             resolved = Path(found).resolve()
@@ -65,13 +72,21 @@ def _locate_wsb_executable() -> Path | None:
         except OSError:
             pass
     windir = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
-    candidate = Path(windir) / "System32" / "wsb.exe"
+    candidate = Path(windir) / "System32" / exe_name
     try:
         if candidate.is_file():
             return candidate.resolve()
     except OSError:
         return None
     return None
+
+
+def _locate_wsb_executable() -> Path | None:
+    return _locate_windows_system_executable("wsb.exe", "wsb")
+
+
+def _locate_legacy_windows_sandbox_executable() -> Path | None:
+    return _locate_windows_system_executable("WindowsSandbox.exe", "WindowsSandbox")
 
 
 def _probe_wsb_list(wsb_executable: Path) -> tuple[PlatformPrerequisiteCheck, PlatformPrerequisiteCheck]:
@@ -245,13 +260,27 @@ def windows_sandbox_prerequisites() -> tuple[PlatformPrerequisiteCheck, ...]:
         wsb_executable = None
 
     if wsb_executable is None:
-        cli_fact = _fact(
-            "windows_sandbox_cli",
-            "unavailable",
-            "Windows Sandbox CLI (wsb.exe) is unavailable on this host.",
-            code="windows.sandbox_cli_missing",
-            action="Enable the Windows Sandbox optional feature on Windows 11 (24H2 or newer) and verify wsb.exe is installed.",
-        )
+        try:
+            legacy_sandbox = _locate_legacy_windows_sandbox_executable()
+        except Exception:  # noqa: BLE001 - isolate unexpected filesystem errors
+            legacy_sandbox = None
+        if legacy_sandbox is not None:
+            cli_fact = _fact(
+                "windows_sandbox_cli",
+                "unavailable",
+                "Legacy Windows Sandbox (WindowsSandbox.exe) is installed, but the Windows Sandbox CLI (wsb.exe) is missing on this host.",
+                code="windows.sandbox_legacy_without_cli",
+                action=_LEGACY_SANDBOX_ACTION,
+            )
+        else:
+            cli_fact = _fact(
+                "windows_sandbox_cli",
+                "unavailable",
+                "Windows Sandbox is not installed or not enabled on this host (neither wsb.exe nor WindowsSandbox.exe was found).",
+                code="windows.sandbox_cli_missing",
+                action=_ENABLE_SANDBOX_ACTION,
+                commands=(_ENABLE_SANDBOX_POWERSHELL_COMMAND,),
+            )
         service_fact = _blocked("windows_sandbox_service", "windows_sandbox_cli")
         slot_fact = _blocked("windows_sandbox_slot", "windows_sandbox_cli")
     else:

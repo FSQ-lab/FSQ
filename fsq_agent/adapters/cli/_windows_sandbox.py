@@ -425,19 +425,44 @@ def _sandbox_unavailable(message: str, action: str, *, details: dict[str, object
     )
 
 
-def _resolve_wsb_executable() -> Path:
-    found = shutil.which("wsb.exe") or shutil.which("wsb")
+def _locate_windows_system_executable(exe_name: str, bare_name: str) -> Path | None:
+    found = shutil.which(exe_name) or shutil.which(bare_name)
     if found:
-        resolved = Path(found).resolve()
-        if resolved.is_file():
-            return resolved
+        try:
+            resolved = Path(found).resolve()
+            if resolved.is_file():
+                return resolved
+        except OSError:
+            pass
     windir = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
-    candidate = Path(windir) / "System32" / "wsb.exe"
-    if candidate.is_file():
-        return candidate.resolve()
+    candidate = Path(windir) / "System32" / exe_name
+    try:
+        if candidate.is_file():
+            return candidate.resolve()
+    except OSError:
+        return None
+    return None
+
+
+def _resolve_wsb_executable() -> Path:
+    wsb_executable = _locate_windows_system_executable("wsb.exe", "wsb")
+    if wsb_executable is not None:
+        return wsb_executable
+    legacy_sandbox = _locate_windows_system_executable("WindowsSandbox.exe", "WindowsSandbox")
+    if legacy_sandbox is not None:
+        raise _sandbox_unavailable(
+            "Legacy Windows Sandbox (WindowsSandbox.exe) is installed, but the Windows Sandbox CLI (wsb.exe) is missing on this host.",
+            "Upgrade the host to Windows 11 24H2 or newer so wsb.exe is available for --sandbox wsb.",
+            details={"stage": "wsb_cli", "reason": "legacy_windows_sandbox_without_cli"},
+        )
     raise _sandbox_unavailable(
-        "Windows Sandbox CLI (wsb.exe) is unavailable on this host.",
-        "Enable the Windows Sandbox optional feature on Windows 11 (24H2 or newer) and verify wsb.exe is installed.",
+        "Windows Sandbox is not installed or not enabled on this host (neither wsb.exe nor WindowsSandbox.exe was found).",
+        (
+            'Enable "Windows Sandbox" in Windows Features or run as Administrator in PowerShell: '
+            '`Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online`, then restart Windows. '
+            "On a Cloud PC or VM, verify nested virtualization is supported and the host runs Windows 11 24H2 or newer."
+        ),
+        details={"stage": "wsb_cli", "reason": "windows_sandbox_not_enabled"},
     )
 
 

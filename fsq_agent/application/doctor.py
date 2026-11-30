@@ -458,13 +458,17 @@ def _same_executable(first: Path, second: Path, *, is_windows: bool) -> bool:
     return first_real == second_real
 
 
+def _is_windows_host() -> bool:
+    return os.name == "nt"
+
+
 def _find_fsq_executables_on_path(
     *,
     path_env: str | None = None,
     pathext_env: str | None = None,
     is_windows: bool | None = None,
 ) -> tuple[Path, ...]:
-    windows = (os.name == "nt") if is_windows is None else is_windows
+    windows = _is_windows_host() if is_windows is None else is_windows
     raw_path = os.environ.get("PATH", "") if path_env is None else path_env
     if not raw_path:
         return ()

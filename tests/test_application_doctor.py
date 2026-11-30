@@ -535,7 +535,7 @@ def test_diagnose_workspace_surfaces_path_shadowing_warning_without_altering_sta
 
     monkeypatch.setenv("PATH", f"{first_dir};{second_dir}")
     monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
-    monkeypatch.setattr("fsq_agent.application.doctor.os.name", "nt")
+    monkeypatch.setattr("fsq_agent.application.doctor._is_windows_host", lambda: True)
 
     result = diagnose_workspace(DoctorRequest(current_directory=tmp_path))
 

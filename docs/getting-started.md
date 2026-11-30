@@ -29,15 +29,11 @@ The Skill submits one `quick-test run`, consumes actual JSONL progress and a ter
 ## FSQ UI
 
 ```bash
-# Recommended (isolated tool install; matches Dragon Set up FSQ):
 uv tool install fsq-agent
-# To upgrade an existing uv tool install:
-# uv tool upgrade fsq-agent
-#
-# Alternative (pip):
-# python -m pip install --upgrade fsq-agent
 fsq ui
 ```
+
+Recommended: `uv tool install fsq-agent` (upgrade with `uv tool upgrade fsq-agent`; matches Dragon **Set up FSQ**). Alternative: `python -m pip install --upgrade fsq-agent`.
 
 1. Choose **Quick Test**.
 2. Configure a Provider and explicitly select a model in shared **Settings**.

@@ -74,10 +74,25 @@ _SWP_NOMOVE = 0x0002
 _SWP_NOACTIVATE = 0x0010
 
 
-def _render_sitecustomize_source() -> str:
+def _guest_site_mount_path(index: int) -> str:
+    return _GUEST_SITE_PACKAGES if index == 0 else rf"{_GUEST_SITE_PACKAGES}_{index}"
+
+
+def _normalize_site_packages_dirs(site_packages: Path | Sequence[Path] | None) -> tuple[Path, ...]:
+    if site_packages is None:
+        return ()
+    if isinstance(site_packages, Path):
+        return (site_packages,)
+    return tuple(site_packages)
+
+
+def _render_sitecustomize_source(*, guest_site_dirs: Sequence[str] = (_GUEST_SITE_PACKAGES,)) -> str:
     guest_vc_dlls = rf"{_GUEST_OUT_DIR}\vc_dlls"
-    guest_pywin32_sys32 = rf"{_GUEST_SITE_PACKAGES}\pywin32_system32"
-    guest_pythonwin = rf"{_GUEST_SITE_PACKAGES}\Pythonwin"
+    site_dirs_tuple = tuple(guest_site_dirs) if guest_site_dirs else (_GUEST_SITE_PACKAGES,)
+    dll_dirs: list[str] = [guest_vc_dlls]
+    for guest_site in site_dirs_tuple:
+        dll_dirs.extend([rf"{guest_site}\pywin32_system32", rf"{guest_site}\Pythonwin"])
+    dll_dirs.append(_GUEST_PY_BASE)
     return f"""# Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
@@ -89,15 +104,11 @@ import sys
 if not hasattr(sys, "coinit_flags"):
     sys.coinit_flags = 0
 
-if os.path.isdir({_GUEST_SITE_PACKAGES!r}):
-    site.addsitedir({_GUEST_SITE_PACKAGES!r})
+for _site_dir in {site_dirs_tuple!r}:
+    if os.path.isdir(_site_dir):
+        site.addsitedir(_site_dir)
 
-_SANDBOX_DLL_DIRS = (
-    {guest_vc_dlls!r},
-    {guest_pywin32_sys32!r},
-    {guest_pythonwin!r},
-    {_GUEST_PY_BASE!r},
-)
+_SANDBOX_DLL_DIRS = {tuple(dll_dirs)!r}
 _SANDBOX_DLL_HANDLES = []
 if hasattr(os, "add_dll_directory"):
     for _dll_dir in _SANDBOX_DLL_DIRS:
@@ -106,7 +117,6 @@ if hasattr(os, "add_dll_directory"):
                 _SANDBOX_DLL_HANDLES.append(os.add_dll_directory(_dll_dir))
             except OSError:
                 pass
-
 _SANDBOX_MOUNT_CANONICAL = {{
     os.path.normcase({_GUEST_WORKSPACE_ROOT!r}): {_GUEST_WORKSPACE_ROOT!r},
     os.path.normcase({_GUEST_QUICK_TEST_ROOT!r}): {_GUEST_QUICK_TEST_ROOT!r},
@@ -292,7 +302,7 @@ def execute_in_windows_sandbox(
 
     _ensure_no_running_sandboxes(wsb_executable)
 
-    python_base, site_packages, package_root = _discover_python_mounts()
+    python_base, site_packages_dirs, package_root = _discover_python_mounts()
     external_case_file, guest_cli_args = _build_guest_cli_args(spec, host_mount_root=host_mount_root, guest_mount_root=guest_mount_root)
     path_rebases: list[tuple[str, Path]] = [(guest_mount_root, host_mount_root)]
     if external_case_file is not None:
@@ -324,7 +334,7 @@ def execute_in_windows_sandbox(
             guest_cli_args=guest_cli_args,
             include_package_root=package_root is not None,
             python_base=python_base,
-            site_packages=site_packages,
+            site_packages=site_packages_dirs,
             external_case_file=external_case_file,
         )
         if original_win_cfg_bytes is not None:
@@ -337,7 +347,7 @@ def execute_in_windows_sandbox(
             sandbox_id=sandbox_id,
             staging_dir=staging_dir,
             python_base=python_base,
-            site_packages=site_packages,
+            site_packages=site_packages_dirs,
             package_root=package_root,
             snapshot_fsq_dir=snapshot_fsq_dir,
             host_mount_root=host_mount_root,
@@ -631,7 +641,44 @@ def _prepare_quick_test_host_root(user_config_root: Path) -> tuple[Path, bool]:
     return root, bool(matching)
 
 
-def _discover_python_mounts() -> tuple[Path, Path, Path | None]:
+def _discover_active_site_packages_dirs() -> tuple[Path, ...]:
+    raw_candidates = [entry for entry in sys.path if entry]
+    venv_site = Path(sys.prefix) / "Lib" / "site-packages"
+    raw_candidates.append(str(venv_site))
+    try:
+        raw_candidates.extend(site.getsitepackages())
+    except AttributeError:
+        pass
+    if getattr(site, "ENABLE_USER_SITE", False):
+        try:
+            user_site = site.getusersitepackages()
+        except Exception:  # noqa: BLE001
+            user_site = ""
+        if isinstance(user_site, str) and user_site:
+            raw_candidates.append(user_site)
+
+    discovered: list[Path] = []
+    seen_keys: set[str] = set()
+    for raw in raw_candidates:
+        candidate = Path(raw)
+        if candidate.name.casefold() != "site-packages":
+            continue
+        try:
+            if not candidate.is_dir():
+                continue
+            resolved = candidate.resolve()
+            if not resolved.is_dir():
+                continue
+        except OSError:
+            continue
+        norm_key = os.path.normcase(str(resolved))
+        if norm_key not in seen_keys:
+            seen_keys.add(norm_key)
+            discovered.append(resolved)
+    return tuple(discovered)
+
+
+def _discover_python_mounts() -> tuple[Path, tuple[Path, ...], Path | None]:
     python_base = Path(sys.base_prefix).resolve()
     if not (python_base / "python.exe").is_file():
         raise _sandbox_unavailable(
@@ -639,23 +686,18 @@ def _discover_python_mounts() -> tuple[Path, Path, Path | None]:
             "Run FSQ from a standard Windows Python or virtual environment with a valid base python.exe.",
         )
 
-    site_candidates = [Path(p).resolve() for p in site.getsitepackages() if Path(p).name.casefold() == "site-packages" and Path(p).is_dir()]
-    if not site_candidates:
-        venv_site = Path(sys.prefix).resolve() / "Lib" / "site-packages"
-        if venv_site.is_dir():
-            site_candidates.append(venv_site)
+    site_candidates = _discover_active_site_packages_dirs()
     if not site_candidates:
         raise _sandbox_unavailable(
             "Host Python site-packages directory could not be located for Windows Sandbox mounting.",
             "Verify the active Python environment contains a readable site-packages directory.",
         )
-    site_packages = site_candidates[0]
 
     import fsq_agent
 
     fsq_pkg_parent = Path(fsq_agent.__file__).resolve().parent.parent
-    package_root = None if _is_subpath(fsq_pkg_parent, site_packages) else fsq_pkg_parent
-    return python_base, site_packages, package_root
+    package_root = None if any(_is_subpath(fsq_pkg_parent, site_dir) for site_dir in site_candidates) else fsq_pkg_parent
+    return python_base, site_candidates, package_root
 
 
 def _build_guest_cli_args(
@@ -765,14 +807,15 @@ def _stage_runtime_dlls(
     *,
     vc_dll_dir: Path,
     python_base: Path | None,
-    site_packages: Path | None,
+    site_packages: Path | Sequence[Path] | None,
 ) -> None:
+    site_dirs = _normalize_site_packages_dirs(site_packages)
     windir = Path(os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows")
     search_dirs: list[Path] = [windir / "System32"]
     if python_base is not None:
         search_dirs.append(python_base)
-    if site_packages is not None:
-        search_dirs.extend([site_packages / "Pythonwin", site_packages / "pywin32_system32"])
+    for site_dir in site_dirs:
+        search_dirs.extend([site_dir / "Pythonwin", site_dir / "pywin32_system32"])
 
     def find_dll(dll_name: str) -> Path | None:
         for directory in search_dirs:
@@ -801,12 +844,15 @@ def _stage_runtime_dlls(
         if source is not None:
             shutil.copy2(source, vc_dll_dir / dll_name)
 
-    if site_packages is not None:
-        pywin32_sys32 = site_packages / "pywin32_system32"
+    staged_pywin32_dlls: set[str] = set()
+    for site_dir in site_dirs:
+        pywin32_sys32 = site_dir / "pywin32_system32"
         if pywin32_sys32.is_dir():
             for item in sorted(pywin32_sys32.glob("*.dll")):
-                if item.is_file() and not item.is_symlink():
+                dll_key = item.name.casefold()
+                if item.is_file() and not item.is_symlink() and dll_key not in staged_pywin32_dlls:
                     shutil.copy2(item, vc_dll_dir / item.name)
+                    staged_pywin32_dlls.add(dll_key)
 
 
 def _stage_sandbox_files(
@@ -816,12 +862,14 @@ def _stage_sandbox_files(
     guest_cli_args: Sequence[str],
     include_package_root: bool,
     python_base: Path | None = None,
-    site_packages: Path | None = None,
+    site_packages: Path | Sequence[Path] | None = None,
     external_case_file: Path | None = None,
 ) -> None:
+    site_dirs = _normalize_site_packages_dirs(site_packages)
+    guest_site_dirs = tuple(_guest_site_mount_path(idx) for idx in range(max(len(site_dirs), 1)))
     py_shim_dir = staging_dir / "py_shim"
     py_shim_dir.mkdir(parents=True, exist_ok=True)
-    (py_shim_dir / "sitecustomize.py").write_text(_render_sitecustomize_source(), encoding="utf-8")
+    (py_shim_dir / "sitecustomize.py").write_text(_render_sitecustomize_source(guest_site_dirs=guest_site_dirs), encoding="utf-8")
     (staging_dir / "guest_bootstrap.py").write_text(_render_guest_bootstrap_source(), encoding="utf-8")
     (staging_dir / "command.json").write_text(
         json.dumps({"cwd": guest_cwd, "cli_args": list(guest_cli_args)}, ensure_ascii=False),
@@ -851,23 +899,29 @@ def _stage_sandbox_files(
     py_paths = [rf"{_GUEST_OUT_DIR}\py_shim"]
     if include_package_root:
         py_paths.append(_GUEST_PACKAGE_ROOT)
-    py_paths.extend(
-        [
-            _GUEST_SITE_PACKAGES,
-            rf"{_GUEST_SITE_PACKAGES}\win32",
-            rf"{_GUEST_SITE_PACKAGES}\win32\lib",
-            rf"{_GUEST_SITE_PACKAGES}\Pythonwin",
-        ]
-    )
+    for guest_site in guest_site_dirs:
+        py_paths.extend(
+            [
+                guest_site,
+                rf"{guest_site}\win32",
+                rf"{guest_site}\win32\lib",
+                rf"{guest_site}\Pythonwin",
+            ]
+        )
     path_entries = [
         rf"{_GUEST_OUT_DIR}\vc_dlls",
         _GUEST_PY_BASE,
         rf"{_GUEST_PY_BASE}\Scripts",
-        rf"{_GUEST_SITE_PACKAGES}\pywin32_system32",
-        rf"{_GUEST_SITE_PACKAGES}\win32",
-        rf"{_GUEST_SITE_PACKAGES}\Pythonwin",
-        "%PATH%",
     ]
+    for guest_site in guest_site_dirs:
+        path_entries.extend(
+            [
+                rf"{guest_site}\pywin32_system32",
+                rf"{guest_site}\win32",
+                rf"{guest_site}\Pythonwin",
+            ]
+        )
+    path_entries.append("%PATH%")
     user_lines = [
         "@echo off",
         "setlocal",
@@ -968,22 +1022,22 @@ def _share_sandbox_folders(
     sandbox_id: str,
     staging_dir: Path,
     python_base: Path,
-    site_packages: Path,
+    site_packages: Path | Sequence[Path],
     package_root: Path | None,
     snapshot_fsq_dir: Path,
     host_mount_root: Path,
     guest_mount_root: str,
 ) -> None:
+    site_dirs = _normalize_site_packages_dirs(site_packages)
     shares: list[tuple[Path, str, bool]] = [
         (staging_dir, _GUEST_OUT_DIR, True),
         (python_base, _GUEST_PY_BASE, False),
-        (site_packages, _GUEST_SITE_PACKAGES, False),
+        *((site_dir, _guest_site_mount_path(idx), False) for idx, site_dir in enumerate(site_dirs)),
         (snapshot_fsq_dir, _GUEST_HOST_FSQ_SNAPSHOT, False),
         (host_mount_root, guest_mount_root, True),
     ]
     if package_root is not None:
         shares.append((package_root, _GUEST_PACKAGE_ROOT, False))
-
     for host_path, guest_path, writable in shares:
         cmd = ["share", "--id", sandbox_id, "-f", str(host_path), "-s", guest_path]
         if writable:
@@ -1048,6 +1102,24 @@ def _stop_sandbox_instance(wsb_executable: Path, sandbox_id: str) -> None:
         )
     except (OSError, subprocess.TimeoutExpired):
         pass
+
+
+def _is_safe_exception_type_name(exc_name: str) -> bool:
+    if not exc_name or len(exc_name) > 128 or exc_name == "Traceback":
+        return False
+    parts = exc_name.split(".")
+    return all(part.isidentifier() for part in parts) and (parts[-1].endswith(("Error", "Exception", "Exit", "Interrupt")) or exc_name in {"KeyboardInterrupt", "SystemExit", "GeneratorExit"})
+
+
+def extract_safe_stderr_exception_type(stderr_text: str) -> str | None:
+    for raw_line in reversed(stderr_text.splitlines()):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("File ", "Traceback ")):
+            continue
+        candidate = stripped.split(":", 1)[0].strip()
+        if _is_safe_exception_type_name(candidate):
+            return candidate
+    return None
 
 
 def _extract_safe_exception_type(path: Path) -> str | None:
@@ -1163,6 +1235,13 @@ def _stream_and_collect_guest_result(
                 bootstrap_exc_type = _extract_safe_exception_type(bootstrap_error_path)
                 if bootstrap_exc_type:
                     details["bootstrap_exception_type"] = bootstrap_exc_type
+                if stderr_path.is_file():
+                    try:
+                        guest_exc_type = extract_safe_stderr_exception_type(stderr_path.read_text(encoding="utf-8", errors="replace"))
+                    except OSError:
+                        guest_exc_type = None
+                    if guest_exc_type:
+                        details["guest_exception_type"] = guest_exc_type
                 raise ApplicationError(
                     code=ApplicationErrorCode.INTERNAL_ERROR,
                     category=ApplicationErrorCategory.INTERNAL,
@@ -1310,4 +1389,5 @@ __all__ = [
     "SandboxExecutionOutcome",
     "ensure_sandbox_platform_supported",
     "execute_in_windows_sandbox",
+    "extract_safe_stderr_exception_type",
 ]

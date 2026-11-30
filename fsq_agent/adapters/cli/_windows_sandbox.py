@@ -72,6 +72,50 @@ _HWND_BOTTOM = 1
 _SWP_NOSIZE = 0x0001
 _SWP_NOMOVE = 0x0002
 _SWP_NOACTIVATE = 0x0010
+_WINDOWS_STATUS_NAMES: dict[int, str] = {
+    0x80004005: "E_FAIL",
+    0x80070002: "ERROR_FILE_NOT_FOUND",
+    0x80070005: "E_ACCESSDENIED",
+    0x80070057: "E_INVALIDARG",
+    0x800704C7: "ERROR_CANCELLED",
+    0x80370102: "HCS_E_HYPERV_NOT_INSTALLED",
+    0x80370109: "HCS_E_SERVICE_NOT_AVAILABLE",
+    0x8037010D: "HCS_E_TERMINATED",
+    0x8037010E: "HCS_E_SYSTEM_NOT_FOUND",
+    0x80370114: "HCS_E_OPERATION_TIMEOUT",
+    0xC0000005: "STATUS_ACCESS_VIOLATION",
+    0xC000001D: "STATUS_ILLEGAL_INSTRUCTION",
+    0xC000007B: "STATUS_INVALID_IMAGE_FORMAT",
+    0xC00000FD: "STATUS_STACK_OVERFLOW",
+    0xC0000135: "STATUS_DLL_NOT_FOUND",
+    0xC0000139: "STATUS_ENTRYPOINT_NOT_FOUND",
+    0xC000013A: "STATUS_CONTROL_C_EXIT",
+    0xC0000142: "STATUS_DLL_INIT_FAILED",
+    0xC0000409: "STATUS_STACK_BUFFER_OVERRUN",
+}
+
+
+def describe_windows_exit_code(exit_code: int) -> dict[str, str]:
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        return {}
+    if exit_code >= 0 and exit_code < 0x80000000:
+        return {}
+    unsigned = exit_code & 0xFFFFFFFF
+    info: dict[str, str] = {"hex": f"0x{unsigned:08X}"}
+    known = _WINDOWS_STATUS_NAMES.get(unsigned)
+    if known is not None:
+        info["name"] = known
+    return info
+
+
+def _exit_code_details(prefix: str, exit_code: int) -> dict[str, object]:
+    details: dict[str, object] = {f"{prefix}_exit_code": exit_code}
+    described = describe_windows_exit_code(exit_code)
+    if "hex" in described:
+        details[f"{prefix}_exit_code_hex"] = described["hex"]
+    if "name" in described:
+        details[f"{prefix}_exit_code_name"] = described["name"]
+    return details
 
 
 def _guest_site_mount_path(index: int) -> str:
@@ -500,10 +544,15 @@ def _run_wsb_command(wsb_executable: Path, args: Sequence[str], *, timeout: floa
             details={"stage": args[0] if args else "wsb"},
         ) from exc
     if check and completed.returncode != 0:
+        details: dict[str, object] = {
+            "stage": args[0] if args else "wsb",
+            "exit_code": completed.returncode,
+            **_exit_code_details("wsb", completed.returncode),
+        }
         raise _sandbox_unavailable(
             "Windows Sandbox operation failed.",
             "Ensure the Windows host session is unlocked, virtualization is enabled, and no conflicting Sandbox state exists.",
-            details={"stage": args[0] if args else "wsb", "exit_code": completed.returncode},
+            details=details,
         )
     return completed
 
@@ -1130,7 +1179,7 @@ def _extract_safe_exception_type(path: Path) -> str | None:
     except (OSError, IndexError):
         return None
     token = first_line.split(":", 1)[0].strip()
-    if token and all(ch.isalnum() or ch in {"_", "."} for ch in token) and len(token) <= 128:
+    if _is_safe_exception_type_name(token):
         return token
     return None
 
@@ -1223,16 +1272,25 @@ def _stream_and_collect_guest_result(
                 details={"stage": "guest_timeout"},
             )
         drain_lines()
-        if exec_proc.poll() is not None and not done_marker.is_file():
+        exec_rc = exec_proc.poll()
+        if exec_rc is not None and not done_marker.is_file():
             time.sleep(0.5)
             if not done_marker.is_file():
                 drain_lines(flush_partial=True)
                 details: dict[str, object] = {
+                    "stage": "guest_exec",
                     "exception_type": "SandboxGuestTerminatedError",
                     "has_boot_stdout": _has_nonempty_file(boot_stdout_path),
                     "has_guest_stderr": _has_nonempty_file(stderr_path),
                 }
+                if isinstance(exec_rc, int) and not isinstance(exec_rc, bool):
+                    details.update(_exit_code_details("exec", exec_rc))
                 bootstrap_exc_type = _extract_safe_exception_type(bootstrap_error_path)
+                if not bootstrap_exc_type and boot_stdout_path.is_file():
+                    try:
+                        bootstrap_exc_type = extract_safe_stderr_exception_type(boot_stdout_path.read_text(encoding="utf-8", errors="replace"))
+                    except OSError:
+                        bootstrap_exc_type = None
                 if bootstrap_exc_type:
                     details["bootstrap_exception_type"] = bootstrap_exc_type
                 if stderr_path.is_file():
@@ -1387,6 +1445,7 @@ def _find_sandbox_client_pids() -> set[int]:
 __all__ = [
     "SandboxCommandSpec",
     "SandboxExecutionOutcome",
+    "describe_windows_exit_code",
     "ensure_sandbox_platform_supported",
     "execute_in_windows_sandbox",
     "extract_safe_stderr_exception_type",

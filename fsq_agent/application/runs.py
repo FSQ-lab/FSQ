@@ -497,9 +497,27 @@ def _event_object(value):
     return value
 
 
+def _safe_primary_failure(raw: object) -> dict[str, str | None] | None:
+    if not isinstance(raw, dict):
+        return None
+    safe: dict[str, str | None] = {}
+    for key in ("step_id", "category", "message"):
+        val = raw.get(key)
+        if isinstance(val, str):
+            safe[key] = val[:1000]
+        elif val is None and key in raw:
+            safe[key] = None
+    return safe or None
+
+
 def _safe_event(value: dict[str, object]) -> dict[str, object]:
     payload = value.get("payload") if isinstance(value.get("payload"), dict) else {}
     event_type = value.get("type", value.get("event_type"))
+    raw_exit_code = value.get("exit_code", payload.get("exit_code"))
+    exit_code = raw_exit_code if isinstance(raw_exit_code, int) and not isinstance(raw_exit_code, bool) else None
+    raw_exit_reason = value.get("exit_reason", payload.get("exit_reason"))
+    exit_reason = raw_exit_reason if isinstance(raw_exit_reason, str) and raw_exit_reason else None
+    primary_failure = _safe_primary_failure(value.get("primary_failure", payload.get("primary_failure")))
     normalized = {
         **value,
         "time": value.get("time", value.get("timestamp")),
@@ -510,8 +528,11 @@ def _safe_event(value: dict[str, object]) -> dict[str, object]:
         "phase": value.get("phase", payload.get("phase")),
         "status": value.get("status", payload.get("status")),
         "level": value.get("level", "error" if event_type in {"run_failed", "tool_call_failed", "step_error"} else "info"),
+        "exit_code": exit_code,
+        "exit_reason": exit_reason,
+        "primary_failure": primary_failure,
     }
-    allowed = ("sequence", "time", "level", "phase", "tool", "label", "status", "message", "step_id", "event_type", "duration_ms")
+    allowed = ("sequence", "time", "level", "phase", "tool", "label", "status", "message", "step_id", "event_type", "duration_ms", "exit_code", "exit_reason", "primary_failure")
     return {key: normalized[key] for key in allowed if normalized.get(key) is not None}
 
 

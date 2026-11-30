@@ -1000,6 +1000,10 @@ def _render_doctor(result: object) -> None:
                 click.echo(f"      {detail.message}")
             if detail.status != "ready" and detail.action:
                 click.echo(f"      Action: {detail.action}")
+    if getattr(result, "warnings", ()):
+        click.echo("\nWarnings")
+        for warning in result.warnings:
+            click.echo(f"  {warning}")
     if result.actions:
         click.echo("\nActions")
         for action in result.actions:

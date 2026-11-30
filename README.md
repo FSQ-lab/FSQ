@@ -67,7 +67,13 @@ Enter credentials privately in local FSQ **Settings**, never in Coding Agent cha
   select Web and an available browser, paste the goal, and select **Start Quick Test**. [UI guide](docs/getting-started.md#fsq-ui).
 
 ```bash
-python -m pip install --upgrade fsq-agent
+# Recommended (isolated tool install; matches Dragon Set up FSQ):
+uv tool install fsq-agent
+# Or upgrade an existing uv tool install:
+# uv tool upgrade fsq-agent
+#
+# Alternative (pip):
+# python -m pip install --upgrade fsq-agent
 fsq ui
 ```
 

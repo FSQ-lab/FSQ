@@ -80,7 +80,7 @@ def test_workspace_error_is_machine_readable(tmp_path: Path) -> None:
     assert payload["error"]["code"] == "workspace.not_initialized"
 
 
-def _doctor_result(tmp_path: Path, *, status: str = "partial") -> DoctorResult:
+def _doctor_result(tmp_path: Path, *, status: str = "partial", warnings: tuple[str, ...] = ()) -> DoctorResult:
     ready = DoctorStatusDetail(status="ready", message="ready")
     unavailable = DoctorStatusDetail(status="unavailable", code="provider.unavailable", message="Provider unavailable.", action="Configure Provider.")
     checks = DoctorChecks(
@@ -107,6 +107,7 @@ def _doctor_result(tmp_path: Path, *, status: str = "partial") -> DoctorResult:
             )
         ],
         actions=["Configure Provider."],
+        warnings=warnings,
     )
 
 
@@ -144,6 +145,22 @@ def test_doctor_unavailable_result_exits_four(tmp_path: Path, monkeypatch) -> No
 
     assert result.exit_code == 4
     assert json.loads(result.output)["status"] == "unavailable"
+
+
+def test_doctor_renders_path_shadowing_warnings_in_human_and_json_output(tmp_path: Path, monkeypatch) -> None:
+    warning = "Multiple 'fsq' executables found on PATH (shadowing detected): active=C:\\uv\\fsq.exe; shadowed=C:\\pip\\fsq.exe."
+    monkeypatch.setattr("fsq_agent.adapters.cli._main.diagnose_workspace", lambda _request: _doctor_result(tmp_path, status="ready", warnings=(warning,)))
+
+    human_res = CliRunner().invoke(main, ["doctor"])
+    assert human_res.exit_code == 0, human_res.output
+    assert "Warnings" in human_res.output
+    assert warning in human_res.output
+
+    json_res = CliRunner().invoke(main, ["--output", "json", "doctor"])
+    assert json_res.exit_code == 0, json_res.output
+    payload = json.loads(json_res.output)
+    assert payload["warnings"] == [warning]
+    assert payload["result"]["warnings"] == [warning]
 
 
 def test_case_test_exposes_suggest_option() -> None:

@@ -65,7 +65,13 @@ FSQ 使用 **113 项原版任务 + 3 项披露的任务契约修正、mode B**�
 ### FSQ UI
 
 ```bash
-python -m pip install --upgrade fsq-agent
+# 推荐（独立工具安装，与 Dragon Set up FSQ 保持同一隔离位置）：
+uv tool install fsq-agent
+# 如已通过 uv 安装，可使用以下命令升级：
+# uv tool upgrade fsq-agent
+#
+# 备选（pip）：
+# python -m pip install --upgrade fsq-agent
 fsq ui
 ```
 

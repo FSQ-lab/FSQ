@@ -29,7 +29,13 @@ The Skill submits one `quick-test run`, consumes actual JSONL progress and a ter
 ## FSQ UI
 
 ```bash
-python -m pip install --upgrade fsq-agent
+# Recommended (isolated tool install; matches Dragon Set up FSQ):
+uv tool install fsq-agent
+# To upgrade an existing uv tool install:
+# uv tool upgrade fsq-agent
+#
+# Alternative (pip):
+# python -m pip install --upgrade fsq-agent
 fsq ui
 ```
 

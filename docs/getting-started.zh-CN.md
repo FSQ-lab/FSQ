@@ -29,7 +29,13 @@ Skill 只提交一次 `quick-test run`，消费实际 JSONL 进度和终态结�
 ## FSQ UI
 
 ```bash
-python -m pip install --upgrade fsq-agent
+# 推荐（独立工具安装，与 Dragon Set up FSQ 保持同一隔离位置）：
+uv tool install fsq-agent
+# 如已通过 uv 安装，可使用以下命令升级：
+# uv tool upgrade fsq-agent
+#
+# 备选（pip）：
+# python -m pip install --upgrade fsq-agent
 fsq ui
 ```
 

@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -450,3 +451,95 @@ def test_doctor_distinguishes_missing_target_from_untrusted_config(tmp_path: Pat
         assert result.prerequisites == ()
     assert result.commands.case_test.status == "unavailable"
     assert config_path.read_bytes() == original
+
+
+def test_doctor_warns_when_multiple_distinct_fsq_executables_exist_on_windows_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.application.doctor import _detect_fsq_path_shadowing_warnings
+
+    uv_bin = tmp_path / "uv-bin"
+    pip_scripts = tmp_path / "python-scripts"
+    uv_bin.mkdir()
+    pip_scripts.mkdir()
+    uv_fsq = uv_bin / "fsq.exe"
+    pip_fsq = pip_scripts / "fsq.EXE"
+    uv_fsq.write_text("uv", encoding="utf-8")
+    pip_fsq.write_text("pip", encoding="utf-8")
+
+    path_env = f'"{uv_bin}";{pip_scripts};{uv_bin}'
+    warnings = _detect_fsq_path_shadowing_warnings(path_env=path_env, pathext_env=".COM;.EXE;.BAT;.CMD", is_windows=True)
+
+    assert len(warnings) == 1
+    assert f"active={uv_fsq}" in warnings[0]
+    assert f"shadowed={pip_fsq}" in warnings[0]
+    assert "uv tool install fsq-agent" in warnings[0]
+    assert warnings[0].count(str(uv_fsq)) == 1
+
+
+def test_doctor_deduplicates_repeated_path_entries_and_samefile_aliases(tmp_path: Path) -> None:
+    from fsq_agent.application.doctor import _detect_fsq_path_shadowing_warnings
+
+    uv_bin = tmp_path / "uv-bin"
+    uv_bin.mkdir()
+    uv_fsq = uv_bin / "fsq.exe"
+    uv_fsq.write_text("uv", encoding="utf-8")
+
+    # Repeated entries, case variations, quoted segments, and dot segments resolve to one file.
+    path_env = f'{uv_bin};"{uv_bin}";{uv_bin / "."};{str(uv_bin).upper()}'
+    assert _detect_fsq_path_shadowing_warnings(path_env=path_env, pathext_env=".EXE;.CMD", is_windows=True) == ()
+
+    # Non-PATHEXT sibling file is ignored on Windows.
+    (uv_bin / "fsq.txt").write_text("not executable", encoding="utf-8")
+    assert _detect_fsq_path_shadowing_warnings(path_env=str(uv_bin), pathext_env=".EXE;.CMD", is_windows=True) == ()
+
+    # Hardlink alias in another PATH directory resolves to the same file and must not warn.
+    alias_dir = tmp_path / "alias-bin"
+    alias_dir.mkdir()
+    alias_fsq = alias_dir / "fsq.exe"
+    os.link(uv_fsq, alias_fsq)
+    assert _detect_fsq_path_shadowing_warnings(path_env=f"{uv_bin};{alias_dir}", pathext_env=".EXE;.CMD", is_windows=True) == ()
+
+
+def test_doctor_preserves_posix_empty_path_component_as_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.application.doctor import _detect_fsq_path_shadowing_warnings
+
+    cwd_dir = tmp_path / "cwd"
+    other_dir = tmp_path / "usr-local-bin"
+    cwd_dir.mkdir()
+    other_dir.mkdir()
+    cwd_fsq = cwd_dir / "fsq"
+    other_fsq = other_dir / "fsq"
+    cwd_fsq.write_text("#!/bin/sh\n", encoding="utf-8")
+    other_fsq.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setattr("fsq_agent.application.doctor.os.access", lambda _path, _mode: True)
+    other_rel = Path("..") / "usr-local-bin"
+
+    warnings = _detect_fsq_path_shadowing_warnings(path_env=f":{other_rel}", is_windows=False)
+
+    assert len(warnings) == 1
+    assert "active=fsq;" in warnings[0]
+    assert f"shadowed={other_rel / 'fsq'}" in warnings[0]
+
+
+def test_diagnose_workspace_surfaces_path_shadowing_warning_without_altering_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _base(monkeypatch, tmp_path, [_platform("web", tmp_path)])
+    first_dir = tmp_path / "first"
+    second_dir = tmp_path / "second"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first_exe = first_dir / "fsq.exe"
+    second_exe = second_dir / "fsq.cmd"
+    first_exe.write_text("first", encoding="utf-8")
+    second_exe.write_text("second", encoding="utf-8")
+
+    monkeypatch.setenv("PATH", f"{first_dir};{second_dir}")
+    monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+    monkeypatch.setattr("fsq_agent.application.doctor.os.name", "nt")
+
+    result = diagnose_workspace(DoctorRequest(current_directory=tmp_path))
+
+    assert result.status == "ready"
+    assert len(result.warnings) == 1
+    assert str(first_exe) in result.warnings[0]
+    assert str(second_exe) in result.warnings[0]

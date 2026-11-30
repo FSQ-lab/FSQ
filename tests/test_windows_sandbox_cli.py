@@ -1514,3 +1514,11 @@ def test_wsb_command_and_guest_exec_termination_record_windows_exit_codes(monkey
         ["--output", "json", "quick-test", "run", "--platform", "windows", "--goal", "Open Notepad", "--sandbox", "wsb"],
     )
     assert crash_res.exit_code == 5, crash_res.output
+    assert json.loads(crash_res.output)["type"] == "result"
+
+    human_crash_res = CliRunner().invoke(
+        main,
+        ["quick-test", "run", "--platform", "windows", "--goal", "Open Notepad", "--sandbox", "wsb"],
+    )
+    assert human_crash_res.exit_code == 5, human_crash_res.output
+    assert "Guest Exit Code: -1073741819 (0xC0000005, STATUS_ACCESS_VIOLATION) (normalized to exit 5, internal)" in human_crash_res.output

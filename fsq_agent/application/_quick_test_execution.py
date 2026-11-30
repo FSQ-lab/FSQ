@@ -117,7 +117,12 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
         if not run_id:
             if cancelled:
                 raise
-            raise ApplicationError(code=ApplicationErrorCode.RUN_EXECUTION_FAILED, category=ApplicationErrorCategory.INTERNAL, message="Quick Test execution could not start.") from None
+            raise ApplicationError(
+                code=ApplicationErrorCode.RUN_EXECUTION_FAILED,
+                category=ApplicationErrorCategory.INTERNAL,
+                message="Quick Test execution could not start.",
+                details={"stage": "execution_start", "exception_type": type(error).__name__},
+            ) from None
         paths = _paths(settings.output.runs_dir, run_id)
         frozen = None
         if paths["execution_result_path"]:

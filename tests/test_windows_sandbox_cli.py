@@ -1341,3 +1341,176 @@ def test_emit_sandbox_outcome_surfaces_safe_guest_exception_type_without_leaking
     assert human_res.exit_code == 5
     assert "Diagnostic: SandboxMissingTerminalRecordError (ModuleNotFoundError)" in human_res.output
     assert "secret_user" not in human_res.output
+
+
+def test_emit_sandbox_outcome_normalizes_ntstatus_exit_code_and_preserves_safe_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_stderr = (
+        "Traceback (most recent call last):\n"
+        '  File "C:\\fsq_site\\fsq_agent\\cli\\__main__.py", line 4, in <module>\n'
+        "ModuleNotFoundError: No module named 'annotated_types' (secret=C:\\Users\\alice\\token123)\n"
+    )
+    # 0xC0000135 STATUS_DLL_NOT_FOUND as signed 32-bit int
+    ntstatus_dll_missing = -1073741515
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._main.execute_in_windows_sandbox",
+        lambda *_a, **_kw: SandboxExecutionOutcome(
+            exit_code=ntstatus_dll_missing,
+            terminal_record=None,
+            stderr_text=raw_stderr,
+        ),
+    )
+    json_res = CliRunner().invoke(
+        main,
+        ["--output", "json", "quick-test", "run", "--platform", "windows", "--goal", "Open Edge", "--sandbox", "wsb"],
+    )
+    assert json_res.exit_code == 5, json_res.output
+    payload = json.loads(json_res.output)
+    details = payload["error"]["details"]
+    assert details["stage"] == "guest_result"
+    assert details["exception_type"] == "SandboxMissingTerminalRecordError"
+    assert details["guest_exception_type"] == "ModuleNotFoundError"
+    assert details["guest_exit_code"] == ntstatus_dll_missing
+    assert details["guest_exit_code_hex"] == "0xC0000135"
+    assert details["guest_exit_code_name"] == "STATUS_DLL_NOT_FOUND"
+    assert "alice" not in json_res.output
+    assert "token123" not in json_res.output
+
+    human_res = CliRunner().invoke(
+        main,
+        ["quick-test", "run", "--platform", "windows", "--goal", "Open Edge", "--sandbox", "wsb"],
+    )
+    assert human_res.exit_code == 5
+    assert "Code: internal.error (exit 5, internal)" in human_res.output
+    assert "Stage: guest_result" in human_res.output
+    assert "Guest Exit Code: -1073741515 (0xC0000135, STATUS_DLL_NOT_FOUND)" in human_res.output
+    assert "Diagnostic: SandboxMissingTerminalRecordError (ModuleNotFoundError)" in human_res.output
+    assert "token123" not in human_res.output
+
+
+def test_emit_sandbox_outcome_normalizes_non_contract_exit_codes_for_error_and_result_records(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._main.execute_in_windows_sandbox",
+        lambda *_a, **_kw: SandboxExecutionOutcome(
+            exit_code=3221225477,  # 0xC0000005 STATUS_ACCESS_VIOLATION
+            terminal_record={
+                "type": "error",
+                "error": {
+                    "code": "environment.unavailable",
+                    "category": "unavailable",
+                    "message": "Sandbox desktop unavailable.",
+                },
+            },
+            stderr_text="",
+        ),
+    )
+    err_res = CliRunner().invoke(
+        main,
+        ["--output", "json", "quick-test", "run", "--platform", "windows", "--goal", "Open Notepad", "--sandbox", "wsb"],
+    )
+    assert err_res.exit_code == 4, err_res.output
+    err_payload = json.loads(err_res.output)
+    assert err_payload["error"]["details"]["guest_exit_code"] == 3221225477
+    assert err_payload["error"]["details"]["guest_exit_code_hex"] == "0xC0000005"
+    assert err_payload["error"]["details"]["guest_exit_code_name"] == "STATUS_ACCESS_VIOLATION"
+
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._main.execute_in_windows_sandbox",
+        lambda *_a, **_kw: SandboxExecutionOutcome(
+            exit_code=42,
+            terminal_record={
+                "type": "result",
+                "status": "failed",
+                "result": {"status": "failed", "summary": "Assertion failed."},
+            },
+            stderr_text="",
+        ),
+    )
+    res = CliRunner().invoke(
+        main,
+        ["--output", "json", "quick-test", "run", "--platform", "windows", "--goal", "Open Notepad", "--sandbox", "wsb"],
+    )
+    assert res.exit_code == 1, res.output
+
+
+def test_wsb_command_and_guest_exec_termination_record_windows_exit_codes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import _run_wsb_command, _stream_and_collect_guest_result
+
+    fake_wsb = tmp_path / "wsb.exe"
+    fake_wsb.write_text("stub", encoding="utf-8")
+    hresult_access_denied = -2147024891  # 0x80070005 E_ACCESSDENIED
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._windows_sandbox.subprocess.run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, hresult_access_denied, stdout="", stderr="access denied"),
+    )
+    with pytest.raises(ApplicationError) as wsb_exc:
+        _run_wsb_command(fake_wsb, ["start", "--raw"])
+    assert wsb_exc.value.details["stage"] == "start"
+    assert wsb_exc.value.details["wsb_exit_code"] == hresult_access_denied
+    assert wsb_exc.value.details["wsb_exit_code_hex"] == "0x80070005"
+    assert wsb_exc.value.details["wsb_exit_code_name"] == "E_ACCESSDENIED"
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._main.execute_in_windows_sandbox", lambda *_a, **_kw: (_ for _ in ()).throw(wsb_exc.value))
+    human_wsb = CliRunner().invoke(
+        main,
+        ["quick-test", "run", "--platform", "windows", "--goal", "Open Notepad", "--sandbox", "wsb"],
+    )
+    assert human_wsb.exit_code == 4
+    assert "Code: environment.unavailable (exit 4, unavailable)" in human_wsb.output
+    assert "Stage: start" in human_wsb.output
+    assert "WSB Exit Code: -2147024891 (0x80070005, E_ACCESSDENIED)" in human_wsb.output
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (staging / "boot_stdout.log").write_text("Traceback (most recent call last):\nImportError: secret path\n", encoding="utf-8")
+
+    class TerminatedProc:
+        def poll(self) -> int:
+            return -1073741515  # 0xC0000135 STATUS_DLL_NOT_FOUND
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.time.sleep", lambda _s: None)
+    with pytest.raises(ApplicationError) as exec_exc:
+        _stream_and_collect_guest_result(
+            staging_dir=staging,
+            exec_proc=TerminatedProc(),  # type: ignore[arg-type]
+            host_mount_root=tmp_path,
+            guest_mount_root=r"C:\Users\WDAGUtilityAccount\.fsq\quick-test",
+            event_callback=None,
+            timeout_seconds=10.0,
+        )
+    assert exec_exc.value.details["stage"] == "guest_exec"
+    assert exec_exc.value.details["exec_exit_code"] == -1073741515
+    assert exec_exc.value.details["exec_exit_code_hex"] == "0xC0000135"
+    assert exec_exc.value.details["exec_exit_code_name"] == "STATUS_DLL_NOT_FOUND"
+    assert exec_exc.value.details["bootstrap_exception_type"] == "ImportError"
+
+    # F2: non-exception prefix in bootstrap_error.txt is rejected and falls back to validated boot_stdout.log
+    (staging / "bootstrap_error.txt").write_text("secret_token_not_exception: details\n", encoding="utf-8")
+    with pytest.raises(ApplicationError) as fallback_exc:
+        _stream_and_collect_guest_result(
+            staging_dir=staging,
+            exec_proc=TerminatedProc(),  # type: ignore[arg-type]
+            host_mount_root=tmp_path,
+            guest_mount_root=r"C:\Users\WDAGUtilityAccount\.fsq\quick-test",
+            event_callback=None,
+            timeout_seconds=10.0,
+        )
+    assert fallback_exc.value.details["bootstrap_exception_type"] == "ImportError"
+
+    # F4: success result with non-contract guest teardown crash normalizes to INTERNAL (5)
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._main.execute_in_windows_sandbox",
+        lambda *_a, **_kw: SandboxExecutionOutcome(
+            exit_code=-1073741819,  # 0xC0000005 STATUS_ACCESS_VIOLATION
+            terminal_record={
+                "type": "result",
+                "status": "success",
+                "result": {"status": "success", "summary": "All steps passed."},
+            },
+            stderr_text="",
+        ),
+    )
+    crash_res = CliRunner().invoke(
+        main,
+        ["--output", "json", "quick-test", "run", "--platform", "windows", "--goal", "Open Notepad", "--sandbox", "wsb"],
+    )
+    assert crash_res.exit_code == 5, crash_res.output

@@ -103,6 +103,9 @@ class RunLogEvent(BaseModel):
     label: str | None = Field(default=None, max_length=500)
     status: str | None = Field(default=None, max_length=100)
     message: str | None = Field(default=None, max_length=4000)
+    exit_code: int | None = None
+    exit_reason: str | None = Field(default=None, max_length=100)
+    primary_failure: dict[str, str | None] | None = None
 
 
 class ReadRunLogsRequest(_RunScope):

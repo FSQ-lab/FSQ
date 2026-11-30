@@ -67,9 +67,11 @@ Enter credentials privately in local FSQ **Settings**, never in Coding Agent cha
   select Web and an available browser, paste the goal, and select **Start Quick Test**. [UI guide](docs/getting-started.md#fsq-ui).
 
 ```bash
-python -m pip install --upgrade fsq-agent
+uv tool install fsq-agent
 fsq ui
 ```
+
+Recommended: `uv tool install fsq-agent` (upgrade with `uv tool upgrade fsq-agent`; matches Dragon **Set up FSQ**). Alternative: `python -m pip install --upgrade fsq-agent`.
 
 ```text
 Use the selected browser to search for the FSQ-lab/FSQ GitHub repository. Open that repository, follow the website link in its About section, and verify that the destination page displays both “Describe a goal.” and “Test the real app.” Report the outcome with the captured page evidence. Only browse public pages. Do not sign in, change repository content, or submit forms. Stop and report a blocker if the repository or About website link cannot be identified.

@@ -124,3 +124,4 @@ class DoctorResult(BaseModel):
     workspace: DoctorWorkspaceSummary
     platforms: tuple[DoctorPlatformResult, ...]
     actions: tuple[str, ...]
+    warnings: tuple[str, ...] = ()

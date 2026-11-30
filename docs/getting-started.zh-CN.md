@@ -29,9 +29,11 @@ Skill 只提交一次 `quick-test run`，消费实际 JSONL 进度和终态结�
 ## FSQ UI
 
 ```bash
-python -m pip install --upgrade fsq-agent
+uv tool install fsq-agent
 fsq ui
 ```
+
+推荐使用 `uv tool install fsq-agent`（升级使用 `uv tool upgrade fsq-agent`，与 Dragon **Set up FSQ** 保持同一隔离位置）；备选：`python -m pip install --upgrade fsq-agent`。
 
 1. 选择 **Quick Test**。
 2. 在共享的 **Settings** 配置 Provider 并明确选模型。

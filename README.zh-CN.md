@@ -65,9 +65,11 @@ FSQ 使用 **113 项原版任务 + 3 项披露的任务契约修正、mode B**�
 ### FSQ UI
 
 ```bash
-python -m pip install --upgrade fsq-agent
+uv tool install fsq-agent
 fsq ui
 ```
+
+推荐使用 `uv tool install fsq-agent`（升级使用 `uv tool upgrade fsq-agent`，与 Dragon **Set up FSQ** 保持同一隔离位置）；备选：`python -m pip install --upgrade fsq-agent`。
 
 在 **Settings** 配置 Provider 并明确选择模型，返回 **Quick Test**，选择 Web 和可用浏览器，粘贴下方目标并点击 **Start Quick Test**。
 通过 **Open report** 检查结果与证据；详见 [FSQ UI 指南](docs/getting-started.zh-CN.md#fsq-ui)。

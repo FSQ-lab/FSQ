@@ -488,7 +488,14 @@ def _find_fsq_executables_on_path(
                 continue
         except OSError:
             continue
-        candidates = [directory / f"fsq{ext}" for ext in extensions] if windows else [directory / "fsq"]
+        if windows:
+            try:
+                entries_by_name = {entry.name.casefold(): entry for entry in directory.iterdir()}
+            except OSError:
+                continue
+            candidates = [entries_by_name[name] for ext in extensions if (name := f"fsq{ext}".casefold()) in entries_by_name]
+        else:
+            candidates = [directory / "fsq"]
         for candidate in candidates:
             try:
                 if not candidate.is_file():

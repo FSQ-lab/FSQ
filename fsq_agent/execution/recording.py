@@ -16,6 +16,7 @@ import yaml
 
 from fsq_agent._capability_bootstrap import build_capability_registry
 from fsq_agent.case_dsl import FSQ_CASE_SUFFIX, FsqCaseLoader, FsqCaseSerializer, FsqExecutableStepAdapter
+from fsq_agent.config import load_windows_application_catalogue
 from fsq_agent.models import ConfigurationError, RunEvent, Task, TaskResult
 
 if TYPE_CHECKING:
@@ -124,6 +125,7 @@ class RecordingService:
         allow_failure: bool = False,
         publication_directory: Path | None = None,
         case_name: str | None = None,
+        windows_preset_id: str | None = None,
     ) -> RecordingResult:
         recording = _record_dynamic_run_as_strict_case(
             run_dir=run_dir,
@@ -133,6 +135,7 @@ class RecordingService:
             allow_failure=allow_failure,
             publication_directory=publication_directory,
             case_name=case_name,
+            windows_preset_id=windows_preset_id,
         )
         if recording.recorded_case_path and recording.recorded_case_path.is_file():
             from .runs import RunLifecycleService
@@ -161,6 +164,7 @@ def _record_dynamic_run_as_strict_case(
     allow_failure: bool = False,
     publication_directory: Path | object | None = _DEFAULT_PUBLICATION,
     case_name: str | None = None,
+    windows_preset_id: str | None = None,
 ) -> _StrictCaseRecording:
     run_dir.mkdir(parents=True, exist_ok=True)
     recording_path = run_dir / "recording.json"
@@ -213,7 +217,7 @@ def _record_dynamic_run_as_strict_case(
 
     required_secret_names = sorted(collector.required_runtime_secret_names)
     warnings = list(collector.warnings)
-    metadata_doc = _metadata_doc(task, result, settings, required_secret_names, warnings, draft)
+    metadata_doc = _metadata_doc(task, result, settings, required_secret_names, warnings, draft, windows_preset_id=windows_preset_id)
     if case_name is not None:
         metadata_doc["name"] = _valid_case_name(case_name)
 
@@ -475,6 +479,20 @@ def _event_arguments(value: Any) -> dict[str, Any] | None:
     return None
 
 
+def _validated_windows_preset_id(windows_preset_id: str | None) -> str | None:
+    if windows_preset_id is None:
+        return None
+    preset_id = windows_preset_id.strip()
+    if not preset_id or "/" in preset_id or "\\" in preset_id or ":" in preset_id:
+        return None
+    try:
+        catalogue = load_windows_application_catalogue()
+    except ConfigurationError:
+        return None
+    valid_ids = {entry.id for entry in catalogue}
+    return preset_id if preset_id in valid_ids else None
+
+
 def _metadata_doc(
     task: Task,
     result: TaskResult,
@@ -482,6 +500,8 @@ def _metadata_doc(
     required_secret_names: list[str],
     warnings: list[str],
     draft: bool,
+    *,
+    windows_preset_id: str | None = None,
 ) -> dict[str, Any]:
     from .runs import RunLifecycleService
 
@@ -493,6 +513,8 @@ def _metadata_doc(
         if settings.harness.platform == "ios"
         else (None if settings.harness.macos.bundle_id == "auto" else settings.harness.macos.bundle_id)
         if settings.harness.platform == "macos"
+        else _validated_windows_preset_id(windows_preset_id)
+        if settings.harness.platform == "windows"
         else None
     )
     reference = task.planning_reference_text or ""

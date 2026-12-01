@@ -67,6 +67,7 @@ class DynamicExecutionRequest:
     requires_web_search_evidence: bool = False
     quick_test_target_id: str | None = None
     quick_test_application: str | None = None
+    windows_preset_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -262,6 +263,7 @@ class DynamicExecutionService:
                         allow_failure=request.allow_recording_failure,
                         publication_directory=request.publication_directory,
                         case_name=request.case_name,
+                        windows_preset_id=request.windows_preset_id,
                     )
                     processing["recording"] = {"status": "success" if recording.status == "recorded" else "failed"}
                     processing["publication"] = {"status": recording.publication_status, "errors": list(recording.publication_errors)}

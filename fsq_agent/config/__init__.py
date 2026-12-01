@@ -14,6 +14,7 @@ from fsq_agent.config._loader import (
     validate_strict_core_settings,
 )
 from fsq_agent.config._paths import resolve_runtime_paths
+from fsq_agent.config._project_config import ProjectConfig, ProjectPlatformConfig, load_project_config
 from fsq_agent.config._settings import Settings
 from fsq_agent.config._user_provider import (
     UserProviderConfig,
@@ -58,6 +59,8 @@ __all__ = [
     "AndroidWorkspaceTarget",
     "IOSWorkspaceTarget",
     "MacOSWorkspaceTarget",
+    "ProjectConfig",
+    "ProjectPlatformConfig",
     "Settings",
     "UserProviderConfig",
     "WebWorkspaceTarget",
@@ -76,6 +79,7 @@ __all__ = [
     "inspect_registered_workspace",
     "list_workspace_registry",
     "load_platform_settings",
+    "load_project_config",
     "load_quick_test_workspace_settings",
     "load_registered_workspace",
     "load_settings",

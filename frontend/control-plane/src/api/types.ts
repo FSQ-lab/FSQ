@@ -10,7 +10,7 @@ export type TaskStatus =
   | 'inconclusive'
   | 'cancelled'
   | 'error';
-export type EvidenceTab = 'screen' | 'ui-tree' | 'logs';
+export type EvidenceTab = 'screen' | 'ui-tree' | 'logs' | 'case-yaml';
 export type LoadState = 'idle' | 'loading' | 'ready' | 'error';
 
 export interface ApiErrorBody {
@@ -144,7 +144,18 @@ export type RunSnapshot = ActiveTaskSummary & {
   error?: ApiErrorBody | null;
   suggestedCaseName?: string | null;
   recordingDraft?: boolean | null;
-  source: { goal?: string; casePath?: string; caseContent?: string; caseSteps?: StrictCaseStep[] };
+  source: {
+    goal?: string;
+    app?: string;
+    sandbox?: 'wsb';
+    casePath?: string;
+    caseName?: string;
+    caseYaml?: string;
+    caseContent?: string;
+    caseSteps?: StrictCaseStep[];
+    baselineRunId?: string;
+    baselineDurationMs?: number;
+  };
   startedAt: string;
   completedAt: string | null;
   cancelRequested: boolean;
@@ -163,8 +174,67 @@ export type StartRunPayload =
   | { mode: 'strict'; workspaceName: string; platform: PlatformId; targetId: string; casePath: string };
 export interface StartRunResponse { requestId: string }
 export type QuickTestPayload =
-  | { platform: 'android' | 'ios' | 'web'; targetId: string; goal: string }
-  | { platform: 'windows' | 'macos'; goal: string };
+  | { platform: 'android' | 'ios' | 'web'; targetId: string; goal: string; app?: string }
+  | { platform: 'windows'; goal: string; app?: string; sandbox?: 'wsb' }
+  | { platform: 'macos'; goal: string; app?: string };
+export interface QuickTestNameSuggestionResponse {
+  suggested: boolean;
+  module: string;
+  slug: string;
+  path: string;
+  title?: string | null;
+  reason?: string;
+}
+export interface QuickTestSaveCasePayload {
+  runId?: string;
+  requestId?: string;
+  module: string;
+  slug: string;
+  updateProjectConfig?: boolean;
+}
+export interface QuickTestSaveCaseResponse {
+  status: 'created' | 'unchanged';
+  path: string;
+  module: string;
+  slug: string;
+  platform: QuickTestPlatformId;
+  projectConfigUpdated: boolean;
+  message: string;
+}
+export interface QuickTestProjectCase {
+  path: string;
+  platform: QuickTestPlatformId | null;
+  module: string;
+  slug: string;
+  name: string;
+  description: string | null;
+  appId: string | null;
+  commandCount: number;
+  requiresAiAssertion: boolean;
+  validationStatus: 'validated' | 'invalid';
+  selectable: boolean;
+  diagnostics: string[];
+  yamlPreview: string | null;
+}
+export interface QuickTestProjectCaseGroup {
+  platform: string;
+  module: string;
+  cases: QuickTestProjectCase[];
+}
+export interface QuickTestCasesResponse {
+  root: string;
+  cases: QuickTestProjectCase[];
+  groups: QuickTestProjectCaseGroup[];
+  truncated: boolean;
+}
+export interface QuickTestReplayPayload {
+  casePath: string;
+  app?: string;
+  device?: string;
+  sandbox?: 'wsb';
+  baselineRunId?: string;
+  baselineDurationMs?: number;
+}
 export interface QuickTestChoice {
   id: string;
   label: string;

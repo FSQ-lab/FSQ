@@ -280,6 +280,15 @@ class ControlPlaneState:
         with self._condition:
             return self._require(request_id).cases_dir
 
+    def find_request_id_by_run_id(self, run_id: str) -> str | None:
+        if not isinstance(run_id, str) or not run_id.strip():
+            return None
+        with self._condition:
+            for task in reversed(list(self._tasks.values())):
+                if task.run_id == run_id:
+                    return task.request_id
+        return None
+
     def _snapshot(self, task: TaskRecord, *, after_sequence: int = 0) -> dict[str, Any]:
         events_after = 0 if task.status in _TERMINAL_STATUSES else after_sequence
         return {

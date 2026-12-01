@@ -247,17 +247,32 @@ async def _run_explore(prepared: PreparedRun, state: ControlPlaneState) -> None:
                 event_sink=progress,
                 check_cancelled=lambda: state.raise_if_cancelled(request_id),
             )
+            recorded_yaml: str | None = None
             if result.run_id:
                 projection.bind_run(result.run_id)
                 projection.load_persisted_manifest()
                 projection.load_persisted_step_ids()
+            if result.candidate_case_path is not None and result.candidate_case_path.is_file():
+                try:
+                    recorded_yaml = result.candidate_case_path.read_text(encoding="utf-8")
+                except OSError:
+                    recorded_yaml = None
             for warning in result.warnings:
                 state.add_event(request_id, {"phase": "finalizing", "label": "Quick Test processing", "level": "warning", "message": projection.safe_text(warning)})
+            result_payload: dict[str, Any] = {
+                "status": result.status,
+                "durationMs": result.duration_ms,
+                "suggestedCaseName": result.case_name,
+                "recordingDraft": result.recording_draft,
+                "hasRecordedCase": bool(recorded_yaml and result.recording_draft is not True),
+            }
+            if recorded_yaml is not None:
+                result_payload["recordedYaml"] = recorded_yaml
             state.finish(
                 request_id,
                 status=result.status,
                 summary=projection.safe_text(result.summary),
-                result={"status": result.status, "durationMs": result.duration_ms, "suggestedCaseName": result.case_name, "recordingDraft": result.recording_draft},
+                result=result_payload,
                 report_available=result.report_path is not None or result.execution_result_path is not None,
             )
             return

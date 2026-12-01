@@ -1,18 +1,54 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ControlPlaneApiError, controlPlaneClient, toApiError } from '../../api/controlPlaneClient';
-import type { ApiErrorBody, BootstrapResponse, QuickTestContext, QuickTestPlatformId } from '../../api/types';
+import type {
+  ApiErrorBody,
+  BootstrapResponse,
+  QuickTestContext,
+  QuickTestPlatformId,
+  QuickTestReplayPayload,
+} from '../../api/types';
 import { useRunStream } from '../devices/hooks/useRunStream';
+
+export type WindowsTargetPreset =
+  | 'auto'
+  | 'edge'
+  | 'edge-beta'
+  | 'edge-dev'
+  | 'edge-canary'
+  | 'notepad'
+  | 'calculator'
+  | 'custom';
+
+export const WINDOWS_TARGET_PRESETS: readonly { id: WindowsTargetPreset; label: string }[] = [
+  { id: 'auto', label: 'Auto from goal' },
+  { id: 'edge', label: 'Edge' },
+  { id: 'edge-beta', label: 'Edge Beta' },
+  { id: 'edge-dev', label: 'Edge Dev' },
+  { id: 'edge-canary', label: 'Edge Canary' },
+  { id: 'notepad', label: 'Notepad' },
+  { id: 'calculator', label: 'Calculator' },
+  { id: 'custom', label: 'Custom executable path' },
+];
 
 function needsTarget(platform: QuickTestPlatformId | ''): platform is 'android' | 'ios' | 'web' {
   return platform === 'android' || platform === 'ios' || platform === 'web';
 }
 
-/** Preparation owns only context and submission. Execution remains in the shared run stream. */
+export interface QuickTestComparison {
+  exploreDurationMs: number;
+  replayDurationMs: number;
+  casePath: string | null;
+}
+
+/** Preparation owns context, submission, replay, and local transient form state. Execution remains in the shared run stream. */
 export function useQuickTest(active: boolean) {
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [bootstrapError, setBootstrapError] = useState<ApiErrorBody | null>(null);
   const [platform, setPlatform] = useState<QuickTestPlatformId | ''>('');
   const [targetId, setTargetId] = useState('');
+  const [windowsPreset, setWindowsPreset] = useState<WindowsTargetPreset>('auto');
+  const [customExePath, setCustomExePath] = useState<string>('');
+  const [windowsSandbox, setWindowsSandbox] = useState<boolean>(false);
   const selectionCleared = useRef(false);
   const contextGeneration = useRef(0);
   const contextController = useRef<AbortController | null>(null);
@@ -25,6 +61,7 @@ export function useQuickTest(active: boolean) {
   const [starting, setStarting] = useState(false);
   const [uncertain, setUncertain] = useState(false);
   const [error, setError] = useState<ApiErrorBody | null>(null);
+  const [lastSavedCasePath, setLastSavedCasePath] = useState<string | null>(null);
   const startLock = useRef(false);
   const requestRef = useRef(requestId);
   requestRef.current = requestId;
@@ -45,6 +82,22 @@ export function useQuickTest(active: boolean) {
   const targetNeeded = needsTarget(platform);
   const hasDeviceSelection = platform === 'android' || platform === 'ios';
 
+  const effectiveWindowsApp = platform === 'windows'
+    ? windowsPreset === 'auto'
+      ? undefined
+      : windowsPreset === 'custom'
+        ? customExePath.trim() || undefined
+        : windowsPreset
+    : undefined;
+
+  const hostWindowsReady = platform === 'windows'
+    && context?.platform === 'windows'
+    && Boolean(context.diagnostics)
+    && context.diagnostics?.checks.configuration.status !== 'error'
+    && context.diagnostics?.checks.configuration.status !== 'unavailable';
+
+  const effectiveSandbox: 'wsb' | undefined = platform === 'windows' && windowsSandbox && hostWindowsReady ? 'wsb' : undefined;
+
   const reconcile = useCallback(async (explicit = false) => {
     const generation = ++bootstrapGeneration.current;
     try {
@@ -53,7 +106,6 @@ export function useQuickTest(active: boolean) {
       setBootstrap(data);
       setBootstrapError(null);
       if (data.activeTask?.workflow === 'quick-test' && data.activeTask.requestId !== requestRef.current) {
-        // Target-selectable platforms own their scope before React commits the restored task.
         if (needsTarget(data.activeTask.platform)) contextController.current?.abort();
         ++contextGeneration.current;
         setRestoredRequest(data.activeTask.requestId);
@@ -68,10 +120,12 @@ export function useQuickTest(active: boolean) {
       if (generation === bootstrapGeneration.current) setBootstrapError(toApiError(caught));
     }
   }, []);
+
   useEffect(() => {
     if (active) void reconcile();
     return () => { ++bootstrapGeneration.current; };
   }, [active, reconcile]);
+
   if (snapshot && restoredRequest === snapshot.requestId) {
     if (snapshot.source.goal !== undefined) setGoal(snapshot.source.goal);
     if (snapshot.source.goal !== undefined || snapshot.terminal) setRestoredRequest(null);
@@ -85,15 +139,16 @@ export function useQuickTest(active: boolean) {
     const applies = () => !controller.signal.aborted && (!targetNeeded || (generation === contextGeneration.current && !startLock.current));
     setContext(null);
     setContextError(null);
-    void controlPlaneClient.quickTestContext(platform, targetId || undefined, controller.signal).then(data => {
+    const contextPromise = platform === 'windows' && windowsSandbox
+      ? controlPlaneClient.quickTestContext(platform, targetId || undefined, controller.signal, 'wsb')
+      : controlPlaneClient.quickTestContext(platform, targetId || undefined, controller.signal);
+    void contextPromise.then(data => {
       if (!applies()) return;
       const expectedTarget = targetNeeded ? targetId || null : null;
       if (data.platform !== platform || data.targetId !== expectedTarget) {
         setContextError({ code: 'context_mismatch', message: 'Environment checks do not match the selected platform or target.', action: 'Recheck environment.' });
         return;
       }
-      // Empty/blank identities cannot represent a selection. Reject the response
-      // rather than normalize an identity or silently choose another candidate.
       if (targetNeeded && data.choices.some(choice => !choice.id.trim())) {
         setContextError({ code: 'invalid_response', message: 'The Control Plane server returned an invalid response.', action: 'Recheck environment.' });
         return;
@@ -101,28 +156,30 @@ export function useQuickTest(active: boolean) {
       setChoices(data.choices);
       const targetDiscoveryBlocked = data.platform === 'android' && data.diagnostics?.checks.configuration.status === 'error';
       if (targetNeeded) {
-        // Discovery never replaces a selected identity, even if it is unavailable.
-        // Explicit clearing lasts for this platform's mounted selection lifecycle.
         const eligible = data.choices.filter(choice => choice.selectable && choice.status === 'ready');
         if (!targetId && !selectionCleared.current && !targetDiscoveryBlocked && eligible.length === 1) {
           setTargetId(eligible[0].id);
-          setContext(null); // The new identity still needs its own authoritative checks.
+          setContext(null);
           return;
         }
       }
       setContext(data);
     }).catch(caught => { if (applies()) setContextError(toApiError(caught)); });
     return () => controller.abort();
-  }, [platform, targetId, targetNeeded, hasDeviceSelection, revision, locked, active]);
+  }, [platform, targetId, targetNeeded, hasDeviceSelection, windowsSandbox, revision, locked, active]);
+
   const matchingContext = context?.platform === platform && context.targetId === (targetId || null);
   const validTarget = !targetNeeded || Boolean(targetId && context?.choices.some(choice => choice.id === targetId && choice.selectable && choice.status === 'ready'));
   const blockedDeviceDiagnosis = context?.platform === 'android' && context.diagnostics?.checks.configuration.status === 'error' ? context.diagnostics : null;
   const deviceSelectionStatus = targetNeeded && targetId && !locked
     ? !matchingContext || blockedDeviceDiagnosis ? 'not checked' : !validTarget ? 'unavailable' : null
     : null;
+  const customExeError = platform === 'windows' && windowsPreset === 'custom' && !customExePath.trim()
+    ? 'Enter a relative or custom .exe executable path.'
+    : null;
   const inputError = !goal.trim() ? 'Describe the application, actions, and expected result.'
     : goal.length > 16000 ? 'Use at most 16000 characters.'
-      : /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(goal) ? 'Remove control characters from the prompt.' : null;
+      : /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(goal) ? 'Remove control characters from the prompt.' : customExeError;
   const busy = bootstrap?.busy && !(snapshot?.terminal && bootstrap.activeTask?.requestId === snapshot.requestId);
   const blockedReason = locked ? (uncertain ? 'The start outcome is unknown. Recheck the server task before another start.' : 'A task is in progress.')
     : !bootstrap ? 'Checking server task state.' : bootstrapError ? bootstrapError.message
@@ -130,8 +187,8 @@ export function useQuickTest(active: boolean) {
         : !platform || !platforms?.some(item => item.id === platform) ? 'Select a platform.' : !matchingContext ? 'Checking environment.'
           : blockedDeviceDiagnosis ? blockedDeviceDiagnosis.commands.prepare.message
             : !validTarget ? `Select a ${platform === 'web' ? 'browser' : 'device'}.`
-            : !context?.diagnostics ? 'Environment diagnostics are unavailable. Recheck environment.'
-              : !context.canStart || context.diagnostics.commands.prepare.status !== 'ready' ? 'Resolve the environment checks before starting.' : inputError;
+              : !context?.diagnostics ? 'Environment diagnostics are unavailable. Recheck environment.'
+                : !context.canStart || context.diagnostics.commands.prepare.status !== 'ready' ? 'Resolve the environment checks before starting.' : inputError;
   const canStart = blockedReason === null;
 
   const start = async () => {
@@ -140,16 +197,25 @@ export function useQuickTest(active: boolean) {
     ++contextGeneration.current;
     setStarting(true);
     setError(null);
+    setLastSavedCasePath(null);
     submitted.current = null;
     setRequestId(null);
     try {
-      const payload = needsTarget(platform) ? { platform, targetId, goal } : { platform, goal };
+      const payload = needsTarget(platform)
+        ? { platform, targetId, goal }
+        : platform === 'windows'
+          ? {
+              platform: 'windows' as const,
+              goal,
+              ...(effectiveWindowsApp ? { app: effectiveWindowsApp } : {}),
+              ...(effectiveSandbox ? { sandbox: effectiveSandbox } : {}),
+            }
+          : { platform: 'macos' as const, goal };
       const response = await controlPlaneClient.startQuickTest(payload);
       submitted.current = { requestId: response.requestId, goal: payload.goal };
       setRequestId(response.requestId);
     } catch (caught) {
       setError(toApiError(caught));
-      // Only an explicit HTTP rejection proves this POST was not accepted.
       if (!(caught instanceof ControlPlaneApiError) || caught.status < 400 || caught.status >= 500 || caught.body.code === 'invalid_error_response') setUncertain(true);
       await reconcile();
     } finally {
@@ -157,6 +223,31 @@ export function useQuickTest(active: boolean) {
       setStarting(false);
     }
   };
+
+  const startReplay = useCallback(async (payload: QuickTestReplayPayload) => {
+    if (startLock.current) return false;
+    startLock.current = true;
+    ++contextGeneration.current;
+    setStarting(true);
+    setError(null);
+    submitted.current = null;
+    setRequestId(null);
+    try {
+      const response = await controlPlaneClient.replayQuickTestCase(payload);
+      submitted.current = { requestId: response.requestId, goal: `Replay ${payload.casePath}` };
+      setRequestId(response.requestId);
+      return true;
+    } catch (caught) {
+      setError(toApiError(caught));
+      if (!(caught instanceof ControlPlaneApiError) || caught.status < 400 || caught.status >= 500 || caught.body.code === 'invalid_error_response') setUncertain(true);
+      await reconcile();
+      return false;
+    } finally {
+      startLock.current = false;
+      setStarting(false);
+    }
+  }, [reconcile]);
+
   const newTest = () => {
     if (starting || uncertain || (requestId && !snapshot?.terminal && streamError?.code !== 'run_ended')) return;
     ++contextGeneration.current;
@@ -168,16 +259,35 @@ export function useQuickTest(active: boolean) {
     setRevision(value => value + 1);
     void reconcile(true);
   };
+
   const cancel = async () => {
     if (!requestId) return;
     try { await controlPlaneClient.cancelRun(requestId); }
     catch (caught) { setError(toApiError(caught)); }
   };
+
   const pendingGoal = starting && requestId === null ? goal
     : (!snapshot || snapshot.status === 'preparing') && submitted.current?.requestId === requestId ? submitted.current?.goal : undefined;
+
+  const comparison: QuickTestComparison | null = snapshot?.terminal && snapshot.mode === 'strict'
+    && typeof snapshot.result?.durationMs === 'number'
+    && typeof snapshot.result?.baselineDurationMs === 'number'
+    ? {
+        exploreDurationMs: snapshot.result.baselineDurationMs,
+        replayDurationMs: snapshot.result.durationMs,
+        casePath: snapshot.source.casePath ?? null,
+      }
+    : null;
+
   return {
     bootstrap, platforms, platform, targetId, goal, context, choices, snapshot, connection, running, locked, starting, uncertain,
     pendingGoal,
+    windowsPreset, setWindowsPreset,
+    customExePath, setCustomExePath,
+    windowsSandbox, setWindowsSandbox,
+    hostWindowsReady, effectiveWindowsApp, effectiveSandbox,
+    lastSavedCasePath, setLastSavedCasePath,
+    comparison,
     checkingContext: Boolean(platform && !context && !contextError && !locked && active),
     deviceSelectionStatus, targetNeeded, hasDeviceSelection,
     foreign, canStart, blockedReason, preparationFailed,
@@ -196,7 +306,7 @@ export function useQuickTest(active: boolean) {
       ++contextGeneration.current;
       setTargetId(value); setContext(null);
     },
-    start, cancel, newTest, refresh: () => { ++contextGeneration.current; setContext(null); setRevision(value => value + 1); void reconcile(true); },
+    start, startReplay, cancel, newTest, refresh: () => { ++contextGeneration.current; setContext(null); setRevision(value => value + 1); void reconcile(true); },
     ended: streamError?.code === 'run_ended',
   };
 }

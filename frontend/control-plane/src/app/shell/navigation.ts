@@ -1,5 +1,5 @@
-export type ControlPlanePageId = 'overview' | 'workspace' | 'devices' | 'runs' | 'config' | 'settings' | 'quick-test';
-export type NavigationIcon = 'overview' | 'workspace' | 'devices' | 'runs' | 'config' | 'settings';
+export type ControlPlanePageId = 'overview' | 'workspace' | 'devices' | 'runs' | 'config' | 'settings' | 'quick-test' | 'quick-test-cases';
+export type NavigationIcon = 'overview' | 'workspace' | 'devices' | 'runs' | 'config' | 'settings' | 'cases';
 
 export interface NavigationItem {
   id: ControlPlanePageId;
@@ -19,6 +19,7 @@ export const CONTROL_PLANE_NAVIGATION: readonly NavigationItem[] = [
 
 export const QUICK_TEST_NAVIGATION: readonly NavigationItem[] = [
   { id: 'quick-test', label: 'Quick Test', icon: 'devices', available: true, section: 'primary' },
+  { id: 'quick-test-cases', label: 'Cases', icon: 'cases', available: true, section: 'primary' },
   { id: 'config', label: 'Settings', icon: 'config', available: true, section: 'footer' },
 ];
 

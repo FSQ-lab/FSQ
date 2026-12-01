@@ -244,8 +244,8 @@ class ControlPlaneServerOptions:
     open_browser: bool = True
     static_path: Path | None = None
     user_config_root: Path | None = None
+    project_root: Path | None = None
     visual_assertion_policy_resolver: Callable[[HarnessContext, int], AndroidVisualAssertionPolicy | None] | None = None
-
 
 class ControlPlaneServer:
     def __init__(self, options: ControlPlaneServerOptions | None = None) -> None:
@@ -305,6 +305,16 @@ class ControlPlaneServer:
                     return 200, context(query, self.options.user_config_root), {**_JSON_HEADERS, "X-Content-Type-Options": "nosniff"}
                 except (TypeError, ValueError):
                     return 400, _error("invalid_quick_test", "Invalid Quick Test context fields.", "Select a supported platform and applicable device or browser."), dict(_JSON_HEADERS)
+            if path == f"{_API_PREFIX}/quick-test/cases":
+                from ._quick_test import QuickTestAPIError, list_project_cases
+
+                self._require_config_access(peer_host)
+                try:
+                    return 200, list_project_cases(self, query), {**_JSON_HEADERS, "X-Content-Type-Options": "nosniff"}
+                except QuickTestAPIError as exc:
+                    return exc.status, _error(exc.code, exc.message, exc.action, details=exc.details), dict(_JSON_HEADERS)
+                except (TypeError, ValueError):
+                    return 400, _error("invalid_quick_test", "Invalid Quick Test cases query.", "Provide a supported platform filter or omit it."), dict(_JSON_HEADERS)
             if path == _HISTORY_PREFIX or path.startswith(_HISTORY_PREFIX + "/"):
                 self._require_config_access(peer_host)
                 if path == _HISTORY_PREFIX:
@@ -488,6 +498,43 @@ class ControlPlaneServer:
                 return 409, _error("busy", "Another Control Plane task is active.", "Wait for the active task or cancel it.")
             except (TypeError, ValueError):
                 return 400, _error("invalid_quick_test", "Invalid Quick Test start fields.", "Supply a goal, platform, and applicable device or browser only.")
+        if path == f"{_API_PREFIX}/quick-test/name-suggestion":
+            from ._quick_test import QuickTestAPIError, suggest_case_name
+
+            try:
+                self._require_config_access(peer_host)
+                require_same_origin_write(origin, host)
+                return 200, suggest_case_name(self, body)
+            except ConfigAPIError as exc:
+                return exc.status, _error(exc.code, exc.message, exc.action)
+            except QuickTestAPIError as exc:
+                return exc.status, _error(exc.code, exc.message, exc.action, details=exc.details)
+        if path == f"{_API_PREFIX}/quick-test/save-case":
+            from ._quick_test import QuickTestAPIError, save_case
+
+            try:
+                self._require_config_access(peer_host)
+                require_same_origin_write(origin, host)
+                return 200, save_case(self, body)
+            except ConfigAPIError as exc:
+                return exc.status, _error(exc.code, exc.message, exc.action)
+            except QuickTestAPIError as exc:
+                return exc.status, _error(exc.code, exc.message, exc.action, details=exc.details)
+        if path == f"{_API_PREFIX}/quick-test/replay":
+            from ._quick_test import QuickTestAPIError, start_replay
+
+            try:
+                self._require_config_access(peer_host)
+                require_same_origin_write(origin, host)
+                return 202, start_replay(self, body)
+            except ConfigAPIError as exc:
+                return exc.status, _error(exc.code, exc.message, exc.action)
+            except BusyError:
+                return 409, _error("busy", "Another Control Plane task is active.", "Wait for the active task or cancel it.")
+            except QuickTestAPIError as exc:
+                return exc.status, _error(exc.code, exc.message, exc.action, details=exc.details)
+            except (TypeError, ValueError):
+                return 400, _error("invalid_quick_test", "Invalid Quick Test replay fields.", "Provide a valid fsq-tests/ case path and optional overrides.")
         if path.startswith(_HISTORY_PREFIX + "/"):
             try:
                 self._require_config_access(peer_host)

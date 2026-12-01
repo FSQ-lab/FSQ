@@ -1,6 +1,6 @@
 import logoLight from '../../assets/logo-light.svg';
 import { useId, useState, type ComponentType } from 'react';
-import { AlertTriangle, ChevronDown, Check, CircleHelp, Folder, History, House, LoaderCircle, PanelTop, Plus, RefreshCw, Settings } from 'lucide-react';
+import { AlertTriangle, ChevronDown, Check, CircleHelp, FileCode2, Folder, History, House, LoaderCircle, PanelTop, Plus, RefreshCw, Settings } from 'lucide-react';
 import type { ControlPlanePageId, NavigationIcon, NavigationItem, WorkspaceNavigationItem } from './navigation';
 
 interface ControlPlaneSidebarProps {
@@ -26,6 +26,7 @@ function NavigationGlyph({ icon }: { icon: NavigationIcon }) {
     runs: History,
     config: Settings,
     settings: CircleHelp,
+    cases: FileCode2,
   };
   const Icon = icons[icon];
   return <Icon aria-hidden={true} />;

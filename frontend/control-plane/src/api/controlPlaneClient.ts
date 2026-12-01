@@ -1,5 +1,5 @@
 import type {
-  QuickTestContext, QuickTestPayload, QuickDiagnostics,
+  QuickTestContext, QuickTestPayload, QuickDiagnostics, QuickTestNameSuggestionResponse, QuickTestSaveCasePayload, QuickTestSaveCaseResponse, QuickTestCasesResponse, QuickTestReplayPayload,
   HistoryResponse, RunReportResponse, ReportExportResponse, ReportFormat,
   ApiErrorBody,
   AzureConfigPayload,
@@ -135,10 +135,10 @@ function activeTask(value: unknown): boolean {
     const desktop = value.platform === 'windows' || value.platform === 'macos';
     const bound = value.runId !== null || value.workspaceName !== null;
     const validTarget = value.targetId === null
-      ? !bound || desktop
+      ? !bound || desktop || value.mode === 'strict'
       : value.platform === 'ios' ? iosUdid(value.targetId) : string(value.targetId) && value.targetId.length > 0;
-    return value.mode === 'explore' && nullableString(value.workspaceName) && nullableString(value.targetId)
-      && (value.runId === null || (string(value.workspaceName) && value.workspaceName.length > 0))
+    return (value.mode === 'explore' || value.mode === 'strict') && nullableString(value.workspaceName) && nullableString(value.targetId)
+      && (value.mode === 'strict' || value.runId === null || (string(value.workspaceName) && value.workspaceName.length > 0))
       && validTarget;
   }
   return platform(value.platform) && string(value.workspaceName) && string(value.targetId);
@@ -504,6 +504,40 @@ function validateWorkspaceFile(value: unknown): WorkspaceFileResponse {
   return value as unknown as WorkspaceFileResponse;
 }
 
+function validateQuickTestNameSuggestion(value: unknown): QuickTestNameSuggestionResponse {
+  if (!record(value) || !bool(value.suggested) || !string(value.module) || !string(value.slug) || !string(value.path)
+    || (value.title !== undefined && value.title !== null && !string(value.title))
+    || (value.reason !== undefined && !string(value.reason))) {
+    invalidResponse('quick test name suggestion', 'Invalid Case naming suggestion fields.');
+  }
+  return value as unknown as QuickTestNameSuggestionResponse;
+}
+
+function validateQuickTestSaveCase(value: unknown): QuickTestSaveCaseResponse {
+  if (!record(value) || (value.status !== 'created' && value.status !== 'unchanged')
+    || !string(value.path) || !string(value.module) || !string(value.slug) || !quickTestPlatform(value.platform)
+    || !bool(value.projectConfigUpdated) || !string(value.message)) {
+    invalidResponse('quick test save case', 'Invalid Save Case response fields.');
+  }
+  return value as unknown as QuickTestSaveCaseResponse;
+}
+
+function validateQuickTestCases(value: unknown): QuickTestCasesResponse {
+  const projectCase = (item: unknown) => record(item) && string(item.path)
+    && (item.platform === null || quickTestPlatform(item.platform))
+    && string(item.module) && string(item.slug) && string(item.name)
+    && nullableString(item.description) && nullableString(item.appId)
+    && nonNegativeInteger(item.commandCount) && bool(item.requiresAiAssertion)
+    && (item.validationStatus === 'validated' || item.validationStatus === 'invalid')
+    && bool(item.selectable) && arrayOf(item.diagnostics, string)
+    && nullableString(item.yamlPreview);
+  const group = (item: unknown) => record(item) && string(item.platform) && string(item.module) && arrayOf(item.cases, projectCase);
+  if (!record(value) || !string(value.root) || !arrayOf(value.cases, projectCase) || !arrayOf(value.groups, group) || !bool(value.truncated)) {
+    invalidResponse('quick test cases', 'Invalid Quick Test cases fields.');
+  }
+  return value as unknown as QuickTestCasesResponse;
+}
+
 async function jsonRequest<T>(path: string, validate: (value: unknown) => T, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
@@ -567,12 +601,23 @@ export const controlPlaneClient = {
     return response.text();
   },
   bootstrap: (signal?: AbortSignal) => jsonRequest('/bootstrap', validateBootstrap, { signal }),
-  quickTestContext: (platform: QuickTestPlatformId, targetId?: string, signal?: AbortSignal) => {
+  quickTestContext: (platform: QuickTestPlatformId, targetId?: string, signal?: AbortSignal, sandbox?: 'wsb') => {
     const params = new URLSearchParams({ platform });
     if ((platform === 'android' || platform === 'ios' || platform === 'web') && targetId) params.set('targetId', targetId);
+    if (platform === 'windows' && sandbox) params.set('sandbox', sandbox);
     return jsonRequest(`/quick-test/context?${params}`, validateQuickTestContext, { signal });
   },
   startQuickTest: (payload: QuickTestPayload) => jsonRequest('/quick-test/runs', validateStart, { method: 'POST', body: JSON.stringify(payload) }),
+  suggestQuickTestCaseName: (payload: { runId?: string; requestId?: string }, signal?: AbortSignal) =>
+    jsonRequest('/quick-test/name-suggestion', validateQuickTestNameSuggestion, { method: 'POST', body: JSON.stringify(payload), signal }),
+  saveQuickTestCase: (payload: QuickTestSaveCasePayload, signal?: AbortSignal) =>
+    jsonRequest('/quick-test/save-case', validateQuickTestSaveCase, { method: 'POST', body: JSON.stringify(payload), signal }),
+  quickTestCases: (platform?: QuickTestPlatformId, signal?: AbortSignal) => {
+    const query = platform ? `?platform=${encodeURIComponent(platform)}` : '';
+    return jsonRequest(`/quick-test/cases${query}`, validateQuickTestCases, { signal });
+  },
+  replayQuickTestCase: (payload: QuickTestReplayPayload, signal?: AbortSignal) =>
+    jsonRequest('/quick-test/replay', validateStart, { method: 'POST', body: JSON.stringify(payload), signal }),
   readiness: (workspaceName: string, platform: PlatformId, signal?: AbortSignal, targetId?: string | null) =>
     platform === 'android' ? jsonRequest('/readiness', validateReadiness, { method: 'POST', body: JSON.stringify({workspaceName, platform, targetId: targetId || null}), signal })
       : jsonRequest(`/readiness?workspace=${encodeURIComponent(workspaceName)}&platform=${encodeURIComponent(platform)}`, validateReadiness, { signal }),

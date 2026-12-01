@@ -40,6 +40,8 @@ def test_every_skill_command_template_matches_real_parser(tmp_path):
         "<exact-url>": "https://example.test/path?q=%2f#part!",
         "<run-id>": "run-exact",
         "<exact-case-path>": str(tmp_path / "example.fsq.yaml"),
+        "<app-target>": "edge-canary",
+        "<module>/<slug>": "settings/dark-mode",
     }
     assert commands()
     for argv in commands():

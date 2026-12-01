@@ -7,6 +7,7 @@ import codecs
 import ctypes
 import json
 import os
+import re
 import shutil
 import site
 import subprocess
@@ -14,8 +15,9 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Literal
+from xml.sax.saxutils import escape as _xml_escape
 
 import yaml
 
@@ -24,6 +26,8 @@ from fsq_agent.application import (
     ApplicationError,
     ApplicationErrorCategory,
     ApplicationErrorCode,
+    QuickTestSandboxMount,
+    QuickTestSandboxSpec,
     SandboxBackend,
     WorkspaceRequest,
     require_initialized_workspace,
@@ -33,6 +37,7 @@ from fsq_agent.config import (
     inspect_registered_workspace,
     list_workspace_registry,
     load_user_provider_config,
+    load_windows_application_catalogue,
     register_existing_workspace_root,
 )
 from fsq_agent.models import ConfigurationError
@@ -40,7 +45,7 @@ from fsq_agent.models import ConfigurationError
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-SandboxCommandKind = Literal["case_create", "case_test", "quick_test_run"]
+SandboxCommandKind = Literal["case_create", "case_test", "quick_test_run", "quick_test_replay"]
 
 _GUEST_USER_HOME = r"C:\Users\WDAGUtilityAccount"
 _GUEST_USER_FSQ = rf"{_GUEST_USER_HOME}\.fsq"
@@ -52,8 +57,105 @@ _GUEST_SITE_PACKAGES = r"C:\fsq_site"
 _GUEST_PACKAGE_ROOT = r"C:\fsq_pkg"
 _GUEST_HOST_FSQ_SNAPSHOT = r"C:\fsq_user_cfg"
 _GUEST_CASE_FILE_DIR = rf"{_GUEST_OUT_DIR}\case_src"
+_GUEST_AUTO_APP_DIR = r"C:\fsq_app"
+_GUEST_RECORDED_STAGING_FILE = "recovered_recorded.fsq.yaml"
+_SETUP_STDERR_MAX_CHARS = 1200
+_SECRET_KEY_VALUE_RE = re.compile(r"(?i)(\b(?:api[_-]?key|token|secret|password|passwd|authorization|bearer)\b\s*[:=]\s*)([^\s,;'\"]+)")
 
 _WSB_CONFIG_XML = "<Configuration><VGpu>Enable</VGpu><Networking>Enable</Networking><MemoryInMB>8192</MemoryInMB></Configuration>"
+
+
+def sanitize_setup_stderr(stderr_text: str, *, max_chars: int = _SETUP_STDERR_MAX_CHARS) -> str:
+    cleaned = _SECRET_KEY_VALUE_RE.sub(r"\1[REDACTED]", stderr_text or "")
+    cleaned = "".join(ch if (ord(ch) >= 32 or ch in ("\n", "\t")) and ord(ch) != 127 else " " for ch in cleaned).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 3].rstrip() + "..."
+    return cleaned
+
+
+def render_wsb_config_xml(mounts: Sequence[QuickTestSandboxMount] = ()) -> str:
+    if not mounts:
+        return _WSB_CONFIG_XML
+    folder_entries: list[str] = []
+    for mount in mounts:
+        host_str = _xml_escape(str(mount.host))
+        guest_str = _xml_escape(mount.guest)
+        readonly_str = "true" if mount.readonly else "false"
+        folder_entries.append(f"<MappedFolder><HostFolder>{host_str}</HostFolder><SandboxFolder>{guest_str}</SandboxFolder><ReadOnly>{readonly_str}</ReadOnly></MappedFolder>")
+    mapped_xml = f"<MappedFolders>{''.join(folder_entries)}</MappedFolders>"
+    return f"<Configuration><VGpu>Enable</VGpu><Networking>Enable</Networking><MemoryInMB>8192</MemoryInMB>{mapped_xml}</Configuration>"
+
+
+def _is_windows_preset_id(raw_app: str) -> bool:
+    try:
+        catalogue = load_windows_application_catalogue()
+    except Exception:  # noqa: BLE001
+        return False
+    lowered = raw_app.strip().casefold()
+    return any(entry.id.casefold() == lowered for entry in catalogue)
+
+
+def resolve_sandbox_mounts_and_guest_app(
+    *,
+    app: str | None,
+    current_directory: Path,
+    sandbox_spec: QuickTestSandboxSpec | None,
+) -> tuple[tuple[QuickTestSandboxMount, ...], str | None, list[tuple[str, Path]]]:
+    """Resolve effective WSB mounts and guest --app value.
+
+    - Explicit mounts in sandbox_spec are resolved against current_directory and validated as existing directories.
+    - When mounts are omitted and app points to a local .exe file, automatically mount its parent directory
+      read-only to C:\\fsq_app and rebase guest app to C:\\fsq_app\\<exe_name>.
+    - If explicit mounts cover the local .exe file, rebase guest app under that mount's guest folder.
+    """
+    resolved_mounts: list[QuickTestSandboxMount] = []
+    path_rebases: list[tuple[str, Path]] = []
+    explicit_mounts = sandbox_spec.mounts if sandbox_spec is not None else []
+    for mount in explicit_mounts:
+        host_dir = mount.host if mount.host.is_absolute() else (current_directory / mount.host)
+        try:
+            host_resolved = host_dir.expanduser().resolve()
+        except OSError as exc:
+            raise ApplicationError(
+                code=ApplicationErrorCode.QUICK_TEST_TARGET_NOT_FOUND,
+                category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                message=f"Sandbox mount host directory could not be resolved: {mount.host}",
+                action="Provide an existing host directory path for each sandbox.mounts entry.",
+            ) from exc
+        if not host_resolved.is_dir():
+            raise ApplicationError(
+                code=ApplicationErrorCode.QUICK_TEST_TARGET_NOT_FOUND,
+                category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                message=f"Sandbox mount host directory does not exist: {mount.host}",
+                action="Create the host directory or correct sandbox.mounts[].host.",
+            )
+        resolved_mounts.append(QuickTestSandboxMount(host=host_resolved, guest=mount.guest, readonly=mount.readonly))
+        path_rebases.append((mount.guest, host_resolved))
+
+    guest_app = app
+    if app is not None and app.strip():
+        stripped = app.strip()
+        if not _is_windows_preset_id(stripped):
+            candidate = Path(stripped)
+            resolved_exe = candidate if candidate.is_absolute() else (current_directory / candidate)
+            if resolved_exe.is_file() and resolved_exe.suffix.casefold() == ".exe":
+                exe_resolved = resolved_exe.resolve()
+                matched_mount: QuickTestSandboxMount | None = None
+                for mount in resolved_mounts:
+                    if _is_subpath(exe_resolved, mount.host):
+                        matched_mount = mount
+                        break
+                if matched_mount is not None:
+                    rel = exe_resolved.relative_to(matched_mount.host)
+                    guest_app = str(PureWindowsPath(matched_mount.guest) / PureWindowsPath(*rel.parts))
+                elif not resolved_mounts:
+                    auto_mount = QuickTestSandboxMount(host=exe_resolved.parent, guest=_GUEST_AUTO_APP_DIR, readonly=True)
+                    resolved_mounts.append(auto_mount)
+                    path_rebases.append((_GUEST_AUTO_APP_DIR, exe_resolved.parent))
+                    guest_app = str(PureWindowsPath(_GUEST_AUTO_APP_DIR) / exe_resolved.name)
+
+    return tuple(resolved_mounts), guest_app, path_rebases
+
 
 _REQUIRED_VC_RUNTIME_DLLS = (
     "mfc140u.dll",
@@ -283,11 +385,14 @@ class SandboxCommandSpec:
     output_format: str
     non_interactive: bool
     goal: str | None = None
+    app: str | None = None
     target_id: str | None = None
     url: str | None = None
     case_name: str | None = None
     case_path: Path | None = None
     suggest: bool = False
+    save_case: str | bool | None = None
+    sandbox_spec: QuickTestSandboxSpec | None = None
     user_config_root: Path | None = None
 
 
@@ -296,6 +401,7 @@ class SandboxExecutionOutcome:
     exit_code: int
     terminal_record: dict[str, object] | None
     stderr_text: str
+    recovered_candidate_bytes: bytes | None = None
 
 
 def ensure_sandbox_platform_supported(*, sandbox: SandboxBackend | None, platform: str, udid: str | None = None) -> None:
@@ -346,9 +452,19 @@ def execute_in_windows_sandbox(
 
     _ensure_no_running_sandboxes(wsb_executable)
 
+    resolved_mounts, guest_app, mount_rebases = resolve_sandbox_mounts_and_guest_app(
+        app=spec.app,
+        current_directory=spec.current_directory,
+        sandbox_spec=spec.sandbox_spec,
+    )
     python_base, site_packages_dirs, package_root = _discover_python_mounts()
-    external_case_file, guest_cli_args = _build_guest_cli_args(spec, host_mount_root=host_mount_root, guest_mount_root=guest_mount_root)
-    path_rebases: list[tuple[str, Path]] = [(guest_mount_root, host_mount_root)]
+    external_case_file, guest_cli_args = _build_guest_cli_args(
+        spec,
+        host_mount_root=host_mount_root,
+        guest_mount_root=guest_mount_root,
+        guest_app=guest_app,
+    )
+    path_rebases: list[tuple[str, Path]] = [(guest_mount_root, host_mount_root), *mount_rebases]
     if external_case_file is not None:
         path_rebases.append((rf"{_GUEST_CASE_FILE_DIR}\{external_case_file.name}", external_case_file))
 
@@ -364,17 +480,18 @@ def execute_in_windows_sandbox(
     snapshot_fsq_dir = staging_dir / "user_cfg"
     restore_error: ApplicationError | None = None
     active_exception: BaseException | None = None
+    recovered_candidate_bytes: bytes | None = None
     try:
         _prepare_guest_user_config_snapshot(
             host_user_root=host_user_root,
             snapshot_dir=snapshot_fsq_dir,
             workspace_name=workspace_name,
             guest_mount_root=guest_mount_root,
-            include_workspace_entry=(spec.kind != "quick_test_run" or quick_test_was_registered),
+            include_workspace_entry=(spec.kind not in {"quick_test_run", "quick_test_replay"} or quick_test_was_registered),
         )
         _stage_sandbox_files(
             staging_dir=staging_dir,
-            guest_cwd=guest_mount_root if spec.kind != "quick_test_run" else _GUEST_OUT_DIR,
+            guest_cwd=guest_mount_root if spec.kind not in {"quick_test_run", "quick_test_replay"} else _GUEST_OUT_DIR,
             guest_cli_args=guest_cli_args,
             include_package_root=package_root is not None,
             python_base=python_base,
@@ -385,7 +502,7 @@ def execute_in_windows_sandbox(
             _rewrite_workspace_config_root_path(win_cfg_path, guest_mount_root)
             rewrote_host_win_cfg = True
 
-        sandbox_id = _start_sandbox_instance(wsb_executable)
+        sandbox_id = _start_sandbox_instance(wsb_executable, mounts=resolved_mounts)
         _share_sandbox_folders(
             wsb_executable,
             sandbox_id=sandbox_id,
@@ -401,6 +518,14 @@ def execute_in_windows_sandbox(
         connect_proc = _connect_and_background_sandbox_window(wsb_executable, sandbox_id=sandbox_id)
         _wait_for_existing_login_session(wsb_executable, sandbox_id=sandbox_id)
         _run_wsb_command(wsb_executable, ["exec", "--id", sandbox_id, "-r", "System", "-c", rf"{_GUEST_OUT_DIR}\_setup.cmd", "--raw"], timeout=30.0)
+
+        if spec.sandbox_spec is not None and spec.sandbox_spec.setup:
+            _run_sandbox_setup_commands(
+                wsb_executable,
+                sandbox_id=sandbox_id,
+                commands=spec.sandbox_spec.setup,
+                timeout_seconds=spec.sandbox_spec.setup_timeout_seconds,
+            )
 
         exec_proc = subprocess.Popen(  # noqa: S603
             [
@@ -428,6 +553,12 @@ def execute_in_windows_sandbox(
             event_callback=event_callback,
             timeout_seconds=timeout_seconds,
         )
+        if spec.kind == "quick_test_run" and spec.save_case is not None and spec.save_case is not False:
+            recovered_candidate_bytes = _recover_sandbox_recorded_case_bytes(
+                staging_dir=staging_dir,
+                terminal_record=terminal_record,
+                mounts=resolved_mounts,
+            )
     except BaseException as exc:
         active_exception = exc
         raise
@@ -455,6 +586,7 @@ def execute_in_windows_sandbox(
         exit_code=exit_code,
         terminal_record=terminal_record,
         stderr_text=stderr_text,
+        recovered_candidate_bytes=recovered_candidate_bytes,
     )
 
 
@@ -754,6 +886,7 @@ def _build_guest_cli_args(
     *,
     host_mount_root: Path,
     guest_mount_root: str,
+    guest_app: str | None = None,
 ) -> tuple[Path | None, list[str]]:
     args: list[str] = ["--output", "jsonl"]
     if spec.non_interactive:
@@ -761,6 +894,8 @@ def _build_guest_cli_args(
 
     if spec.kind == "quick_test_run":
         args.extend(["quick-test", "run", "--platform", "windows", "--goal", spec.goal or ""])
+        if guest_app is not None:
+            args.extend(["--app", guest_app])
         if spec.target_id is not None:
             args.extend(["--target-id", spec.target_id])
         if spec.url is not None:
@@ -795,6 +930,16 @@ def _build_guest_cli_args(
     else:
         external_case_file = resolved_case
         guest_case_str = rf"{_GUEST_CASE_FILE_DIR}\{resolved_case.name}"
+
+    if spec.kind == "quick_test_replay":
+        args.extend(["quick-test", "replay", guest_case_str])
+        if guest_app is not None:
+            args.extend(["--app", guest_app])
+        if spec.target_id is not None:
+            args.extend(["--device", spec.target_id])
+        if spec.url is not None:
+            args.extend(["--url", spec.url])
+        return external_case_file, args
 
     args.extend(["case", "test", guest_case_str, "--platform", "windows"])
     if spec.suggest:
@@ -1045,8 +1190,9 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
         temp_path.unlink(missing_ok=True)
 
 
-def _start_sandbox_instance(wsb_executable: Path) -> str:
-    completed = _run_wsb_command(wsb_executable, ["start", "--config", _WSB_CONFIG_XML, "--raw"], timeout=90.0)
+def _start_sandbox_instance(wsb_executable: Path, *, mounts: Sequence[QuickTestSandboxMount] = ()) -> str:
+    config_xml = render_wsb_config_xml(mounts)
+    completed = _run_wsb_command(wsb_executable, ["start", "--config", config_xml, "--raw"], timeout=90.0)
     try:
         parsed = json.loads(completed.stdout or "")
         sandbox_id = parsed.get("Id") if isinstance(parsed, dict) else None
@@ -1063,6 +1209,138 @@ def _start_sandbox_instance(wsb_executable: Path) -> str:
             details={"stage": "start"},
         )
     return sandbox_id.strip()
+
+
+def _run_sandbox_setup_commands(
+    wsb_executable: Path,
+    *,
+    sandbox_id: str,
+    commands: Sequence[str],
+    timeout_seconds: int,
+) -> None:
+    """Execute sandbox.setup commands sequentially inside the guest under a total timeout."""
+    deadline = time.monotonic() + float(timeout_seconds)
+    for index, command in enumerate(commands):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ApplicationError(
+                code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
+                category=ApplicationErrorCategory.UNAVAILABLE,
+                message=f"Windows Sandbox setup timed out after {timeout_seconds}s before command #{index + 1}.",
+                action="Optimize sandbox.setup commands or increase sandbox.setup_timeout_seconds.",
+                details={
+                    "stage": "sandbox_setup",
+                    "reason": "setup_timeout",
+                    "command_index": index,
+                    "timeout_seconds": timeout_seconds,
+                },
+            )
+        try:
+            completed = subprocess.run(  # noqa: S603
+                [str(wsb_executable), "exec", "--id", sandbox_id, "-r", "ExistingLogin", "-c", f"cmd.exe /c {command}", "--raw"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=remaining,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stderr_raw = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            raise ApplicationError(
+                code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
+                category=ApplicationErrorCategory.UNAVAILABLE,
+                message=f"Windows Sandbox setup command #{index + 1} timed out after {timeout_seconds}s.",
+                action="Inspect the failing sandbox.setup command or increase sandbox.setup_timeout_seconds.",
+                details={
+                    "stage": "sandbox_setup",
+                    "reason": "setup_timeout",
+                    "command_index": index,
+                    "timeout_seconds": timeout_seconds,
+                    "stderr_excerpt": sanitize_setup_stderr(stderr_raw),
+                },
+            ) from exc
+        except OSError as exc:
+            raise ApplicationError(
+                code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
+                category=ApplicationErrorCategory.UNAVAILABLE,
+                message=f"Windows Sandbox setup command #{index + 1} could not be executed.",
+                action="Verify wsb.exe availability and retry.",
+                details={
+                    "stage": "sandbox_setup",
+                    "reason": "setup_exec_error",
+                    "command_index": index,
+                    "exception_type": type(exc).__name__,
+                },
+            ) from exc
+        if completed.returncode != 0:
+            raise ApplicationError(
+                code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
+                category=ApplicationErrorCategory.UNAVAILABLE,
+                message=f"Windows Sandbox setup command #{index + 1} failed with exit code {completed.returncode}.",
+                action="Fix the failing sandbox.setup command and retry.",
+                details={
+                    "stage": "sandbox_setup",
+                    "reason": "setup_failed",
+                    "command_index": index,
+                    "exit_code": completed.returncode,
+                    "stderr_excerpt": sanitize_setup_stderr(completed.stderr or ""),
+                    **_exit_code_details("exec", completed.returncode),
+                },
+            )
+
+
+def strip_sandbox_paths_from_case_yaml(
+    raw_yaml: str,
+    *,
+    guest_prefixes: Sequence[str] = (_GUEST_AUTO_APP_DIR, _GUEST_OUT_DIR, _GUEST_WORKSPACE_ROOT, _GUEST_QUICK_TEST_ROOT),
+) -> str:
+    """Strip any guest sandbox paths from a recorded Case YAML header before host-side --save promotion."""
+    docs = list(yaml.safe_load_all(raw_yaml))
+    if not docs or not isinstance(docs[0], dict):
+        return raw_yaml
+    header = docs[0]
+    normalized_prefixes = tuple(prefix.rstrip("\\/").casefold() for prefix in guest_prefixes if prefix)
+    app_id = header.get("appId")
+    if isinstance(app_id, str):
+        lowered = app_id.replace("/", "\\").casefold()
+        if any(lowered == p or lowered.startswith(p + "\\") for p in normalized_prefixes) or "\\" in app_id or ":" in app_id:
+            header.pop("appId", None)
+    for forbidden_key in ("sandbox", "mounts", "setup"):
+        header.pop(forbidden_key, None)
+    if len(docs) == 1:
+        return yaml.safe_dump(header, sort_keys=False, allow_unicode=True)
+    return "---\n".join(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True) for doc in docs)
+
+
+def _recover_sandbox_recorded_case_bytes(
+    *,
+    staging_dir: Path,
+    terminal_record: dict[str, object] | None,
+    mounts: Sequence[QuickTestSandboxMount],
+) -> bytes | None:
+    if not isinstance(terminal_record, dict) or terminal_record.get("type") != "result":
+        return None
+    result_payload = terminal_record.get("result")
+    if not isinstance(result_payload, dict) or result_payload.get("status") != "success":
+        return None
+    if result_payload.get("recording_draft") is True:
+        return None
+    candidate_raw = result_payload.get("candidate_case_path")
+    if not isinstance(candidate_raw, str) or not candidate_raw.strip():
+        return None
+    candidate_path = Path(candidate_raw)
+    if not candidate_path.is_file():
+        return None
+    try:
+        staged_copy = staging_dir / _GUEST_RECORDED_STAGING_FILE
+        shutil.copy2(candidate_path, staged_copy)
+        raw_text = staged_copy.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    guest_prefixes = [_GUEST_AUTO_APP_DIR, _GUEST_OUT_DIR, _GUEST_WORKSPACE_ROOT, _GUEST_QUICK_TEST_ROOT, *(m.guest for m in mounts)]
+    cleaned_text = strip_sandbox_paths_from_case_yaml(raw_text, guest_prefixes=guest_prefixes)
+    return cleaned_text.encode("utf-8")
 
 
 def _share_sandbox_folders(

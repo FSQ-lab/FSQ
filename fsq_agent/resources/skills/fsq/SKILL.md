@@ -45,6 +45,10 @@ iOS Simulator/physical-device UDID, or browser channel when available:
 
 `fsq --output json --non-interactive quick-test context --platform "<platform>" --target-id "<target-id>"`
 
+For Windows Sandbox (`--sandbox wsb`) readiness checks:
+
+`fsq --output json --non-interactive quick-test context --platform windows --sandbox wsb`
+
 Read choices, checks, diagnosis, and can_start. A completed non-startable context
 can exit 4 with a valid result; it is not malformed output or a failed test.
 Pending application identification/preparation is not evidence of failure.
@@ -114,6 +118,12 @@ Host, operating-system, sandbox, and Coding Agent approvals remain independent.
 
 ## Run Quick Test once with real progress
 
+Target and sandbox defaults follow strict 3-tier precedence: explicit CLI flags
+or `--spec` fields > optional project-root `fsq.yaml` > Case header `appId` /
+goal-based inference and built-in defaults. Passing `--app` (Windows preset ID
+such as `edge-canary`, package/bundle ID, or local `.exe` path) or structured
+`target` in `--spec` bypasses LLM target guessing.
+
 For Web with a known starting address, submit exactly one command with the
 selected browser (or omit `--target-id` when only one browser channel is
 available) and separate exact URL:
@@ -127,9 +137,21 @@ objective and checkable result in the goal; do not guess a starting address:
 
 `fsq --output jsonl --non-interactive quick-test run --platform "<platform>" --target-id "<target-id>" --goal "<confirmed-goal>"`
 
-For Windows/macOS omit target-id:
+For Windows/macOS omit target-id (optionally pass `--app` and, when the user
+requests saving a passing recording to `fsq-tests/<platform>/<module>/<slug>.fsq.yaml`,
+pass `--save` or `--save "<module>/<slug>"`):
 
 `fsq --output jsonl --non-interactive quick-test run --platform "<desktop-platform>" --goal "<confirmed-goal>"`
+
+`fsq --output jsonl --non-interactive quick-test run --platform windows --app "<app-target>" --goal "<confirmed-goal>" --save "<module>/<slug>"`
+
+For deterministic automation, complex targets, or Windows Sandbox (`wsb`)
+`mounts` / `setup` / `setup_timeout_seconds`, pipe a strict `QuickTestSpec`
+JSON/YAML object via `--spec -` (never duplicate conflicting flags alongside
+`--spec`; omit `mounts` when targeting a local `.exe` under `--sandbox wsb` to
+auto-mount its parent directory read-only to `C:\fsq_app`):
+
+`fsq --output json --non-interactive quick-test run --spec -`
 
 Start once and retain minimal in-session state: exact goal/platform/target/URL,
 whether submission began, same host process/session handle, and returned
@@ -173,13 +195,19 @@ Never replace failed, inconclusive, cancelled, or infrastructure-error truth
 with a successful query or a more optimistic summary.
 
 Include exact Run ID, Workspace root/name, available report and evidence paths,
-and relevant warnings. Preparation failure can have no Run; missing artifacts
-stay absent. A frozen execution-result file is not a rich HTML report. Failure
-or cancellation still returns existing evidence; do not claim missing evidence
-or unfinished conditions passed. Recording/report processing is separate from
-execution truth. Quick Test leaves any generated candidate Run-local and
-unpublished: do not publish, save, delete, or automatically replay it.
-
+and relevant warnings. For any non-passing or error JSON/JSONL terminal record,
+inspect the inline sanitized `diagnosis` bundle (`stage`: `preparation`,
+`sandbox_setup`, `execution`, `verification`, or `save_case`; `failure_category`,
+`failed_step`, `summary`, `key_screenshots`, `runtime_errors`, `repro_case_path`,
+and `report_path`) and report those exact facts without inventing causes.
+Preparation failure can have no Run; missing artifacts stay absent. A frozen
+execution-result file is not a rich HTML report. Failure or cancellation still
+returns existing evidence; do not claim missing evidence or unfinished conditions
+passed. Recording/report processing is separate from execution truth. Without
+`--save` (or `save_case` in `--spec`), Quick Test leaves any generated candidate
+Run-local and unpublished: do not publish, save, delete, or automatically replay
+it. With `--save`, passing recordings are promoted atomically on the host
+(including after Windows Sandbox execution) to `fsq-tests/<platform>/<module>/<slug>.fsq.yaml`.
 Optional read-only detail uses the exact returned registered Workspace root as
 the command working directory and only the exact returned platform/Run ID:
 
@@ -225,14 +253,28 @@ user-requested and uses only an exact confirmed retained path.
 ## User-initiated strict replay
 
 Only an explicit user replay request begins consideration. Require an exact
-user-provided or returned retained Case path, its registered Workspace/platform,
-and current target. From that root perform static validation and Doctor:
+user-provided or returned retained Case path and current target. Validate syntax
+statically first without requiring a registered Workspace:
 
 `fsq case format "<exact-case-path>" --check --json`
 
+Prefer zero-Workspace strict replay via `fsq quick-test replay`, which works
+from any directory or git worktree without `fsq init` or LLM inference, supports
+runtime target override (`--app`, `--device`, `--url`), Windows Sandbox
+(`--sandbox wsb`), and structured `--spec -` overrides (with inline `diagnosis`
+on non-passing/error machine output):
+
+`fsq --output json --non-interactive quick-test replay "<exact-case-path>"`
+
+`fsq --output json --non-interactive quick-test replay "<exact-case-path>" --app "<app-target>" --sandbox wsb`
+
+`fsq --output json --non-interactive quick-test replay "<exact-case-path>" --spec -`
+
+For legacy registered-Workspace replay, run Doctor from that Workspace root and
+require `commands.case_test.status=ready`:
+
 `fsq --output json --non-interactive doctor`
 
-Require valid canonical Case syntax and commands.case_test.status=ready.
 Disclose the unchanged Case, target, and repeated side effects, including known
 recovery/intermediate failures. Dynamic success does not prove strict replay
 success. The initial replay request is not execution confirmation; require
@@ -240,10 +282,10 @@ explicit confirmation after this disclosure, then submit once without suggestion
 
 `fsq --output json --non-interactive case test --platform "<platform>" "<exact-case-path>"`
 
-Validate one terminal JSON envelope with operation case.test and its exit.
-Creation/review/Quick Test never automatically authorize replay. No retry after
-timeout, interruption, lost output, failure, or uncertainty; no YAML repairs.
-
+Validate one terminal JSON envelope with operation `quick-test.replay` (or
+`case.test`) and its exit. Creation/review/Quick Test never automatically
+authorize replay. No retry after timeout, interruption, lost output, failure,
+or uncertainty; no YAML repairs.
 ## Provider-free Web troubleshooting fallback
 
 Only explicit troubleshooting selection uses assets/getting-started.web.fsq.yaml

@@ -4,6 +4,7 @@
 import asyncio
 import json
 import sys
+import tempfile
 import webbrowser
 from datetime import UTC, datetime
 from enum import IntEnum
@@ -29,10 +30,13 @@ from fsq_agent.application import (
     ListRunsRequest,
     QuickTestContextRequest,
     QuickTestPrepareRequest,
+    QuickTestReplayRequest,
     ReadRunLogsRequest,
     ShowRunRequest,
     WorkspaceInitializeRequest,
     WorkspaceRequest,
+    build_quick_test_error_diagnosis,
+    build_quick_test_run_diagnosis,
     complete_github_configuration,
     configure_azure_openai,
     configure_deepseek,
@@ -54,8 +58,10 @@ from fsq_agent.application import (
     list_openai_models,
     list_runs,
     normalize_application_error,
+    promote_recorded_quick_test_candidate,
     provider_status,
     read_run_logs,
+    replay_quick_test,
     request_github_device_code,
     require_initialized_workspace,
     result_record,
@@ -63,8 +69,11 @@ from fsq_agent.application import (
     show_run,
     test_case,
 )
+from fsq_agent.config import load_project_config
+from fsq_agent.models import ConfigurationError
 
 from ._composition import create_case_agent
+from ._quick_test_spec import load_quick_test_spec, merge_quick_test_replay_inputs, merge_quick_test_run_inputs
 from ._windows_sandbox import (
     SandboxCommandSpec,
     describe_windows_exit_code,
@@ -144,7 +153,8 @@ class ProtocolGroup(click.Group):
                 message=exc.format_message(),
                 action="Run the command with --help and correct its arguments.",
             )
-            click.echo(json.dumps(error.to_record(operation=_requested_operation(invocation_args)), ensure_ascii=False))
+            op = _requested_operation(invocation_args)
+            click.echo(json.dumps(_error_record_with_diagnosis(error, operation=op), ensure_ascii=False))
             if standalone_mode:
                 raise SystemExit(ExitCode.USAGE) from exc
             raise click.exceptions.Exit(ExitCode.USAGE) from exc
@@ -225,12 +235,19 @@ def _finish_invocation(result: object, standalone_mode: bool) -> object:
     return result
 
 
+def _error_record_with_diagnosis(error: ApplicationError, *, operation: str) -> dict[str, object]:
+    record = error.to_record(operation=operation)
+    if operation in {"quick-test.run", "quick-test.replay"}:
+        record["diagnosis"] = build_quick_test_error_diagnosis(error).model_dump(mode="json")
+    return record
+
+
 def _top_level_error(error: ApplicationError, output: str, operation: str, standalone_mode: bool) -> None:
     exit_code = int(_error_exit_code(error))
     if output == "human":
         _emit_human_error(error, exit_code)
     else:
-        click.echo(json.dumps(error.to_record(operation=operation), ensure_ascii=False, default=str))
+        click.echo(json.dumps(_error_record_with_diagnosis(error, operation=operation), ensure_ascii=False, default=str))
     if standalone_mode:
         raise SystemExit(exit_code) from error
     raise click.exceptions.Exit(exit_code) from error
@@ -457,13 +474,34 @@ def quick_test_context(context: click.Context, platform: str, target_id: str | N
 
 
 @quick_test_group.command(name="run")
-@click.option("--platform", type=PLATFORMS, required=True, help="Target platform for execution.")
-@click.option("--goal", required=True, help="Natural-language goal and expected outcome to verify.")
+@click.option("--platform", type=PLATFORMS, default=None, help="Target platform for execution (required unless provided in --spec).")
+@click.option("--goal", default=None, help="Natural-language goal and expected outcome to verify (required unless provided in --spec).")
+@click.option("--app", default=None, help="Explicit application target: Windows preset ID, package/bundle ID, or executable path (not valid on Web).")
 @click.option("--target-id", default=None, help="Exact Android serial, iOS UDID, or Web browser channel.")
 @click.option("--url", default=None, help="Exact HTTP(S) starting address (Web only).")
 @click.option("--sandbox", type=SANDBOX_BACKENDS, default=None, help="Run inside an isolated sandbox backend (wsb: --platform windows only).")
+@click.option(
+    "--save",
+    "save_case",
+    is_flag=False,
+    flag_value="__AUTO__",
+    default=None,
+    metavar="[MODULE/SLUG|PATH]",
+    help="Save passing recorded Case to fsq-tests/<platform>/<module>/<slug>.fsq.yaml (bare --save derives module/slug via AI).",
+)
+@click.option("--spec", "spec_source", default=None, metavar="-|FILE", help="Structured QuickTestSpec JSON or YAML file path, or '-' to read from stdin.")
 @click.pass_context
-def quick_test_run(context: click.Context, platform: str, goal: str, target_id: str | None, url: str | None, sandbox: str | None) -> None:
+def quick_test_run(
+    context: click.Context,
+    platform: str | None,
+    goal: str | None,
+    app: str | None,
+    target_id: str | None,
+    url: str | None,
+    sandbox: str | None,
+    save_case: str | None,
+    spec_source: str | None,
+) -> None:
     """Execute one standalone Explore goal in the dedicated Quick Test Workspace."""
 
     def progress(event):
@@ -472,19 +510,64 @@ def quick_test_run(context: click.Context, platform: str, goal: str, target_id: 
         elif context.obj["output"] == "human":
             click.echo(event.get("message") or event.get("title") or event.get("phase", ""))
 
-    normalized_sandbox = sandbox.lower() if sandbox is not None else None
+    cwd = Path.cwd()
+    parsed_spec = None
+    if spec_source is not None:
+        try:
+            parsed_spec = load_quick_test_spec(spec_source, current_directory=cwd)
+        except ApplicationError as error:
+            _application_error(context, error)
+
+    try:
+        project_cfg = load_project_config(cwd)
+    except Exception as error:  # noqa: BLE001 -- invalid fsq.yaml fails fast with configuration exit code.
+        _application_error(context, normalize_application_error(error))
+
+    cli_save_case: str | bool | None = True if save_case == "__AUTO__" else save_case
+    try:
+        merged = merge_quick_test_run_inputs(
+            spec=parsed_spec,
+            platform=platform,
+            goal=goal,
+            app=app,
+            target_id=target_id,
+            url=url,
+            sandbox=sandbox,
+            save_case=cli_save_case,
+            project_config=project_cfg,
+        )
+    except ApplicationError as error:
+        _application_error(context, error)
+
+    resolved_platform = str(merged["platform"])
+    resolved_goal = str(merged["goal"])
+    resolved_app = merged["app"] if isinstance(merged["app"], str) else None
+    resolved_target_id = merged["target_id"] if isinstance(merged["target_id"], str) else None
+    resolved_url = merged["url"] if isinstance(merged["url"], str) else None
+    resolved_save_case: str | bool | None = merged["save_case"]  # type: ignore[assignment]
+    normalized_sandbox = merged["sandbox_backend"] if isinstance(merged["sandbox_backend"], str) else None
+    sandbox_spec = merged["sandbox_spec"]
+
     if normalized_sandbox == "wsb":
         try:
-            ensure_sandbox_platform_supported(sandbox=normalized_sandbox, platform=platform)  # type: ignore[arg-type]
+            ensure_sandbox_platform_supported(sandbox=normalized_sandbox, platform=resolved_platform)  # type: ignore[arg-type]
+            effective_app = resolved_app
+            if effective_app is None and project_cfg is not None:
+                win_cfg = project_cfg.platform_config("windows")
+                if win_cfg is not None and win_cfg.app is not None:
+                    effective_app = win_cfg.app
             outcome = execute_in_windows_sandbox(
                 SandboxCommandSpec(
                     kind="quick_test_run",
-                    current_directory=Path.cwd(),
+                    current_directory=cwd,
                     output_format=context.obj["output"],
                     non_interactive=context.obj["non_interactive"],
-                    goal=goal,
-                    target_id=target_id,
-                    url=url,
+                    goal=resolved_goal,
+                    app=effective_app,
+                    target_id=resolved_target_id,
+                    url=resolved_url,
+                    save_case=resolved_save_case,
+                    sandbox_spec=sandbox_spec,  # type: ignore[arg-type]
                 ),
                 event_callback=progress,
             )
@@ -498,10 +581,25 @@ def quick_test_run(context: click.Context, platform: str, goal: str, target_id: 
             _application_error(context, error)
         except Exception as error:  # noqa: BLE001 -- normalize transport failures without leaking details.
             _application_error(context, normalize_application_error(error))
+        if resolved_save_case is not None and resolved_save_case is not False:
+            outcome = _apply_host_sandbox_save_promotion(
+                outcome=outcome,
+                platform=resolved_platform,
+                goal=resolved_goal,
+                save_case=resolved_save_case,
+                project_root=project_cfg.root_dir if project_cfg is not None else cwd,
+            )
         _emit_sandbox_outcome(context, outcome)
         return
-
-    request = QuickTestPrepareRequest(platform=platform, goal=goal, target_id=target_id, url=url)
+    request = QuickTestPrepareRequest(
+        platform=resolved_platform,  # type: ignore[arg-type]
+        goal=resolved_goal,
+        app=resolved_app,
+        target_id=resolved_target_id,
+        url=resolved_url,
+        project_directory=cwd,
+        save_case=resolved_save_case,
+    )
 
     def check_cancelled():
         task = asyncio.current_task()
@@ -514,6 +612,233 @@ def quick_test_run(context: click.Context, platform: str, goal: str, target_id: 
     except (KeyboardInterrupt, asyncio.CancelledError):
         _application_error(
             context, ApplicationError(code=ApplicationErrorCode.RUN_CANCELLED, category=ApplicationErrorCategory.INTERNAL, message="Quick Test interrupted before a terminal result was available.")
+        )
+    except ApplicationError as error:
+        _application_error(context, error)
+    except Exception as error:  # noqa: BLE001 -- normalize transport failures without leaking details.
+        _application_error(context, normalize_application_error(error))
+    if result.status != "success":
+        raise click.exceptions.Exit(_case_exit_code(result.status))
+    if getattr(result, "save_case_outcome", None) in {"conflict", "naming_failed", "failed"}:
+        raise click.exceptions.Exit(ExitCode.CASE_FAILED)
+
+
+def _apply_host_sandbox_save_promotion(
+    *,
+    outcome: object,
+    platform: str,
+    goal: str,
+    save_case: str | bool,
+    project_root: Path,
+) -> object:
+    from ._windows_sandbox import SandboxExecutionOutcome, strip_sandbox_paths_from_case_yaml
+
+    record = getattr(outcome, "terminal_record", None)
+    if not isinstance(record, dict) or record.get("type") != "result":
+        return outcome
+    payload = record.get("result")
+    if not isinstance(payload, dict):
+        return outcome
+    status = str(payload.get("status") or "error")
+    recording_draft = payload.get("recording_draft") if isinstance(payload.get("recording_draft"), bool) else None
+    recovered_bytes = getattr(outcome, "recovered_candidate_bytes", None)
+    temp_candidate: Path | None = None
+    candidate_path: Path | None = None
+    try:
+        if isinstance(recovered_bytes, bytes) and recovered_bytes:
+            with tempfile.NamedTemporaryFile(prefix="fsq-wsb-save-", suffix=".fsq.yaml", delete=False) as tmp:
+                tmp.write(recovered_bytes)
+                temp_candidate = Path(tmp.name)
+            candidate_path = temp_candidate
+        elif isinstance(payload.get("candidate_case_path"), str) and Path(payload["candidate_case_path"]).is_file():
+            raw_fallback = Path(payload["candidate_case_path"]).read_text(encoding="utf-8")
+            cleaned_fallback = strip_sandbox_paths_from_case_yaml(raw_fallback)
+            with tempfile.NamedTemporaryFile(prefix="fsq-wsb-save-", suffix=".fsq.yaml", delete=False, mode="w", encoding="utf-8") as tmp:
+                tmp.write(cleaned_fallback)
+                temp_candidate = Path(tmp.name)
+            candidate_path = temp_candidate
+        saved_path, save_outcome, save_warnings = promote_recorded_quick_test_candidate(
+            platform=platform,
+            goal=goal,
+            status=status,
+            candidate_path=candidate_path,
+            recording_draft=recording_draft,
+            save_case=save_case,
+            project_root=project_root,
+        )
+    finally:
+        if temp_candidate is not None:
+            temp_candidate.unlink(missing_ok=True)
+
+    updated_payload = dict(payload)
+    updated_payload["saved_case_path"] = str(saved_path) if saved_path is not None else None
+    updated_payload["save_case_outcome"] = save_outcome
+    existing_warnings = list(updated_payload.get("warnings") or []) if isinstance(updated_payload.get("warnings"), list) else []
+    updated_payload["warnings"] = [*existing_warnings, *save_warnings]
+    if save_outcome in {"conflict", "naming_failed", "failed"} and updated_payload.get("diagnosis") is None:
+        diag = build_quick_test_run_diagnosis(
+            status=status,
+            summary=str(updated_payload.get("summary") or "Quick Test Case save failed."),
+            save_case_outcome=save_outcome,
+            repro_case_path=Path(updated_payload["candidate_case_path"]) if isinstance(updated_payload.get("candidate_case_path"), str) else None,
+            report_path=Path(updated_payload["report_path"]) if isinstance(updated_payload.get("report_path"), str) else None,
+            warnings=updated_payload["warnings"],
+        )
+        updated_payload["diagnosis"] = diag.model_dump(mode="json") if diag is not None else None
+    updated_record = dict(record)
+    updated_record["result"] = updated_payload
+    updated_record["warnings"] = updated_payload["warnings"]
+    effective_exit = int(getattr(outcome, "exit_code", 0))
+    if effective_exit == 0 and save_outcome in {"conflict", "naming_failed", "failed"}:
+        effective_exit = int(ExitCode.CASE_FAILED)
+    return SandboxExecutionOutcome(
+        exit_code=effective_exit,
+        terminal_record=updated_record,
+        stderr_text=str(getattr(outcome, "stderr_text", "") or ""),
+        recovered_candidate_bytes=recovered_bytes,
+    )
+
+
+@quick_test_group.command(name="replay")
+@click.argument("case_path", type=click.Path(path_type=Path))
+@click.option("--app", default=None, help="Override target application: Windows preset ID, package/bundle ID, or executable path (not valid on Web).")
+@click.option("--device", default=None, help="Target device serial (Android), UDID (iOS), or browser channel (Web).")
+@click.option("--url", default=None, help="Override starting HTTP(S) URL (Web only).")
+@click.option("--sandbox", type=SANDBOX_BACKENDS, default=None, help="Run inside an isolated sandbox backend (wsb: Windows only).")
+@click.option("--spec", "spec_source", default=None, metavar="-|FILE", help="Structured QuickTestSpec JSON or YAML file path, or '-' to read from stdin.")
+@click.pass_context
+def quick_test_replay(
+    context: click.Context,
+    case_path: Path,
+    app: str | None,
+    device: str | None,
+    url: str | None,
+    sandbox: str | None,
+    spec_source: str | None,
+) -> None:
+    """Deterministically replay one FSQ Case without Workspace registration or LLM inference."""
+    cwd = Path.cwd()
+    parsed_spec = None
+    if spec_source is not None:
+        try:
+            parsed_spec = load_quick_test_spec(spec_source, current_directory=cwd)
+        except ApplicationError as error:
+            _application_error(context, error)
+
+    try:
+        project_cfg = load_project_config(cwd)
+    except ConfigurationError as error:
+        _application_error(
+            context,
+            ApplicationError(
+                code=ApplicationErrorCode.CONFIGURATION_INVALID,
+                category=ApplicationErrorCategory.CONFIGURATION,
+                message=str(error),
+                action="Fix or remove the invalid fsq.yaml configuration.",
+                details=getattr(error, "context", None) or {},
+            ),
+        )
+    except Exception as error:  # noqa: BLE001 -- normalize unexpected errors safely.
+        _application_error(context, normalize_application_error(error))
+
+    resolved_case = case_path if case_path.is_absolute() else (cwd / case_path)
+    case_platform: str | None = None
+    if resolved_case.is_file():
+        try:
+            from fsq_agent.case_dsl import FsqCaseLoader
+
+            case_platform = FsqCaseLoader().load_case(resolved_case).config.platform
+        except Exception:  # noqa: BLE001 -- let replay_quick_test or sandbox validation report invalid case.
+            case_platform = None
+
+    try:
+        merged = merge_quick_test_replay_inputs(
+            spec=parsed_spec,
+            case_platform=case_platform,
+            app=app,
+            device=device,
+            url=url,
+            sandbox=sandbox,
+            project_config=project_cfg,
+        )
+    except ApplicationError as error:
+        _application_error(context, error)
+
+    resolved_app = merged["app"] if isinstance(merged["app"], str) else None
+    resolved_device = merged["device"] if isinstance(merged["device"], str) else None
+    resolved_url = merged["url"] if isinstance(merged["url"], str) else None
+    normalized_sandbox = merged["sandbox_backend"] if isinstance(merged["sandbox_backend"], str) else None
+    sandbox_spec = merged["sandbox_spec"]
+
+    if normalized_sandbox == "wsb":
+        if case_platform is not None:
+            try:
+                ensure_sandbox_platform_supported(sandbox=normalized_sandbox, platform=case_platform)  # type: ignore[arg-type]
+            except ApplicationError as error:
+                _application_error(context, error)
+        effective_app = resolved_app
+        if effective_app is None and project_cfg is not None:
+            win_cfg = project_cfg.platform_config("windows")
+            if win_cfg is not None and win_cfg.app is not None:
+                effective_app = win_cfg.app
+
+        def progress(event):
+            if context.obj["output"] == "jsonl":
+                click.echo(json.dumps(event_record(event, operation=_context_operation(context)), ensure_ascii=False, default=str))
+            elif context.obj["output"] == "human":
+                click.echo(event.get("message") or event.get("title") or event.get("phase", ""))
+
+        try:
+            outcome = execute_in_windows_sandbox(
+                SandboxCommandSpec(
+                    kind="quick_test_replay",
+                    current_directory=cwd,
+                    output_format=context.obj["output"],
+                    non_interactive=context.obj["non_interactive"],
+                    case_path=case_path,
+                    app=effective_app,
+                    target_id=resolved_device,
+                    url=resolved_url,
+                    sandbox_spec=sandbox_spec,  # type: ignore[arg-type]
+                ),
+                event_callback=progress,
+            )
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            _application_error(
+                context,
+                ApplicationError(
+                    code=ApplicationErrorCode.RUN_CANCELLED,
+                    category=ApplicationErrorCategory.INTERNAL,
+                    message="Quick Test replay interrupted before a terminal result was available.",
+                ),
+            )
+        except click.exceptions.Exit:
+            raise
+        except ApplicationError as error:
+            _application_error(context, error)
+        except Exception as error:  # noqa: BLE001 -- normalize transport failures without leaking details.
+            _application_error(context, normalize_application_error(error))
+        _emit_sandbox_outcome(context, outcome)
+        return
+
+    try:
+        request = QuickTestReplayRequest(
+            case_path=case_path,
+            current_directory=cwd,
+            app=resolved_app,
+            device=resolved_device,
+            url=resolved_url,
+        )
+        result = replay_quick_test(request)
+        _emit_terminal(context, result.model_dump(mode="json"))
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        _application_error(
+            context,
+            ApplicationError(
+                code=ApplicationErrorCode.RUN_CANCELLED,
+                category=ApplicationErrorCategory.INTERNAL,
+                message="Quick Test replay interrupted before a terminal result was available.",
+            ),
         )
     except ApplicationError as error:
         _application_error(context, error)
@@ -1045,20 +1370,46 @@ def _render_doctor(result: object) -> None:
             click.echo(f"  {action}")
 
 
+def _inject_result_diagnosis(operation: str, value: object) -> object:
+    if operation not in {"quick-test.run", "quick-test.replay"} or not isinstance(value, dict):
+        return value
+    if value.get("diagnosis") is not None:
+        return value
+    status = str(value.get("status") or "success")
+    save_outcome = value.get("save_case_outcome") if isinstance(value.get("save_case_outcome"), str) else None
+    if status == "success" and save_outcome not in {"conflict", "naming_failed", "failed"}:
+        return value
+    diag = build_quick_test_run_diagnosis(
+        status=status,
+        summary=str(value.get("summary") or f"Quick Test finished with status '{status}'."),
+        save_case_outcome=save_outcome,
+        repro_case_path=Path(value["candidate_case_path"]) if isinstance(value.get("candidate_case_path"), str) else (Path(value["case_path"]) if isinstance(value.get("case_path"), str) else None),
+        report_path=Path(value["report_path"]) if isinstance(value.get("report_path"), str) else None,
+        warnings=value.get("warnings") if isinstance(value.get("warnings"), list) else (),
+    )
+    if diag is None:
+        return value
+    updated = dict(value)
+    updated["diagnosis"] = diag.model_dump(mode="json")
+    return updated
+
+
 def _emit(context: click.Context, value: object) -> None:
     output = context.obj["output"]
+    operation = _context_operation(context)
+    enriched = _inject_result_diagnosis(operation, value) if output != "human" else value
     if output == "human":
-        if isinstance(value, list):
-            for item in value:
+        if isinstance(enriched, list):
+            for item in enriched:
                 click.echo(json.dumps(item, ensure_ascii=False) if isinstance(item, dict) else item)
         else:
-            click.echo(json.dumps(value, indent=2, ensure_ascii=False, default=str))
+            click.echo(json.dumps(enriched, indent=2, ensure_ascii=False, default=str))
     else:
-        status = value.get("status", "success") if isinstance(value, dict) else "success"
-        warnings = value.get("warnings", []) if isinstance(value, dict) else []
+        status = enriched.get("status", "success") if isinstance(enriched, dict) else "success"
+        warnings = enriched.get("warnings", []) if isinstance(enriched, dict) else []
         click.echo(
             json.dumps(
-                result_record(value, operation=_context_operation(context), status=str(status), warnings=warnings),
+                result_record(enriched, operation=operation, status=str(status), warnings=warnings),
                 ensure_ascii=False,
                 default=str,
             )
@@ -1067,20 +1418,21 @@ def _emit(context: click.Context, value: object) -> None:
 
 def _emit_terminal(context: click.Context, value: object, *, events: list[dict[str, object]] | None = None) -> None:
     operation = _context_operation(context)
-    status = value.get("status", "success") if isinstance(value, dict) else "success"
-    warnings = value.get("warnings", []) if isinstance(value, dict) else []
+    enriched = _inject_result_diagnosis(operation, value) if context.obj["output"] != "human" else value
+    status = enriched.get("status", "success") if isinstance(enriched, dict) else "success"
+    warnings = enriched.get("warnings", []) if isinstance(enriched, dict) else []
     if context.obj["output"] == "jsonl":
         for event in events or []:
             click.echo(json.dumps(event_record(event, operation=operation), ensure_ascii=False, default=str))
         click.echo(
             json.dumps(
-                result_record(value, operation=operation, status=str(status), warnings=warnings),
+                result_record(enriched, operation=operation, status=str(status), warnings=warnings),
                 ensure_ascii=False,
                 default=str,
             )
         )
         return
-    _emit(context, value)
+    _emit(context, enriched)
 
 
 def _attach_guest_exit_code_details(details: dict[str, object], exit_code: int) -> None:
@@ -1177,7 +1529,7 @@ def _application_error(context: click.Context, error: ApplicationError, *, exit_
         _emit_human_error(error, resolved_exit)
     else:
         try:
-            click.echo(json.dumps(error.to_record(operation=_context_operation(context)), ensure_ascii=False, default=str))
+            click.echo(json.dumps(_error_record_with_diagnosis(error, operation=_context_operation(context)), ensure_ascii=False, default=str))
         except OSError as exc:
             raise click.exceptions.Exit(ExitCode.INTERNAL) from exc
     raise click.exceptions.Exit(resolved_exit)

@@ -1,0 +1,180 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+from browser_rules import get as browser_get
+from browser_rules import metric as browser_metric
+from format_rules import chart_projection
+from format_rules import metric as format_metric
+from media_rules import metric as media_metric
+from native_rules import NativeEnvironment
+from rule_support import BlockedRule, optional
+
+
+@pytest.fixture
+def generic(monkeypatch):
+    path = Path(__file__).resolve().parents[1] / ".runtime" / "waa-site"
+    if path.is_dir():
+        monkeypatch.syspath_prepend(str(path))
+    return optional
+
+
+def test_document_options_and_partial_similarity(tmp_path, generic):
+    docx = generic("docx")
+    paths = [tmp_path / "a.docx", tmp_path / "b.docx"]
+    for path, text in zip(paths, ["Hello world", "Hello worlds"], strict=True):
+        document = docx.Document()
+        document.add_paragraph(text)
+        document.save(path)
+    assert format_metric("compare_docx_files", str(paths[0]), str(paths[1]), {}) == 0
+    score = format_metric("compare_docx_files", str(paths[0]), str(paths[1]), {"content_only": True})
+    assert 0 < score < 1
+    document = docx.Document()
+    document.add_paragraph("HELLO    WORLD")
+    document.save(paths[1])
+    assert format_metric("compare_docx_files", str(paths[0]), str(paths[1]), {"ignore_case": True}) == 1
+    assert format_metric("compare_docx_files", str(paths[0]), str(paths[1]), {"ignore_case": True, "ignore_blanks": False}) == 0
+
+
+def test_docx_empty_runs_and_tabstop_fraction(tmp_path, generic):
+    docx = generic("docx")
+    a, b = tmp_path / "a.docx", tmp_path / "b.docx"
+    for path, position in [(a, 914400), (b, 1828800)]:
+        document = docx.Document()
+        document.add_paragraph("x\ty").paragraph_format.tab_stops.add_tab_stop(position)
+        document.save(path)
+    score = format_metric("check_tabstops", str(a), str(b), {})
+    gold = docx.Document(b).sections[0]
+    assert score == 1 - 914400 / (gold.page_width - gold.left_margin - gold.right_margin)
+    assert format_metric("has_page_numbers_in_footers", str(a), None, {}) == 0
+
+
+def test_table_dataframe_headers_rounding_and_false(tmp_path, generic):
+    ox = generic("openpyxl")
+    a, b = tmp_path / "a.xlsx", tmp_path / "b.xlsx"
+    for path, value in [(a, 1.23456), (b, 1.23457)]:
+        book = ox.Workbook()
+        book.active.append(["Header"])
+        book.active.append([value])
+        book.save(path)
+    options = {"rules": [{"type": "sheet_data", "sheet_idx0": "RI0", "sheet_idx1": "EI0", "precision": 3}]}
+    assert format_metric("compare_table", str(a), str(b), options) == 1
+    options["rules"][0]["precision"] = 5
+    assert format_metric("compare_table", str(a), str(b), options) == 0
+
+
+def test_chart_projection_title_and_legend_not_whole_xml():
+    chart = SimpleNamespace(series=[], title=None, legend=SimpleNamespace(position="r"), tagname="barChart")
+    assert chart_projection(SimpleNamespace(_charts=[chart]), ["type", "title", "legend"]) == {"": {"type": "barChart", "title": None, "legend": "r"}}
+    with pytest.raises(BlockedRule):
+        chart_projection(SimpleNamespace(_charts=[]), ["unimplemented"])
+
+
+def test_browser_profile_and_sqlite_reference_projections(tmp_path):
+    env = NativeEnvironment(tmp_path / "cache", home=tmp_path / "home")
+    root = env.home / "AppData/Local/Google/Chrome/User Data/Default"
+    root.mkdir(parents=True)
+    (root / "Preferences").write_text(json.dumps({"profile": {"name": "test"}, "enable_do_not_track": False, "safebrowsing": {"enhanced": True}}))
+    assert browser_get("profile_name", {}, env) == "test"
+    assert browser_get("enable_do_not_track", {}, env) == "false"
+    assert browser_get("enable_enhanced_safety_browsing", {}, env) == "true"
+    with sqlite3.connect(root / "History") as database:
+        database.execute("CREATE TABLE urls(url TEXT,title TEXT,last_visit_time INTEGER)")
+        database.execute("INSERT INTO urls VALUES ('https://example.test','title',42)")
+    assert browser_get("history", {"dest": "history.db"}, env) == [("https://example.test", "title", 42)]
+
+
+def test_browser_set_membership_duplicate_tabs_and_range_boundary():
+    bookmarks = {"bookmark_bar": {"children": [{"type": "folder", "name": "A"}]}}
+    assert browser_metric("is_expected_bookmarks", bookmarks, {"type": "bookmark_bar_folders_names", "names": ["A"]}, {}) == 1
+    assert browser_metric("is_expected_tabs", [{"url": "http://www.a.test/"}], {"type": "url", "urls": ["http://a.test", "http://a.test"]}, {}) == 0
+    assert browser_metric("check_font_size", {"default_font_size": 16}, {"type": "range", "min": 16, "max": 20}, {}) == 0
+    assert browser_metric("check_edge_font_size", {"default_font_size": 16}, {"type": "range", "min": 16, "max": 20}, {}) == 1
+
+
+def test_vlc_comment_quirk_and_blackish_threshold(tmp_path):
+    config = tmp_path / "vlcrc"
+    config.write_text("#qt-max-volume=200\nqt-slider-colours=99;99;99;100;0;0\n")
+    assert media_metric("check_qt_max_volume", str(config), {"expected_qt_max_volume": 200}, {}) == 1
+    assert media_metric("check_qt_slider_colours", str(config), {"type": "blackish"}, {}) == 0
+
+
+def test_optional_absence_is_environment_not_score_zero(monkeypatch):
+    monkeypatch.setattr("rule_support.importlib.import_module", mock.Mock(side_effect=ModuleNotFoundError()))
+    with pytest.raises(BlockedRule) as caught:
+        optional("openpyxl")
+    assert caught.value.category == "environment"
+
+
+def test_calendar_next_monday_and_first_replacement_only():
+    from date_rules import get
+
+    config = {"rules": {"relativeTime": {"from": "next Monday"}, "expected": {"time": "{Year}-{Month0D}-{Day0D} {Year}"}}}
+    assert get(config, datetime(2026, 11, 23))["expected"]["time"] == "2026-11-30 {Year}"
+    assert config["rules"]["expected"]["time"] == "{Year}-{Month0D}-{Day0D} {Year}"
+
+
+def test_url_query_and_dash_projection_use_native_UIA_facts(monkeypatch):
+    monkeypatch.setattr("ui_rules.address_url", lambda config: "https://example.test/a-b?departing=2026-12-01")
+    env = mock.Mock()
+    assert browser_get("url_dashPart", {"partIndex": 3, "needDeleteId": True, "returnType": "string"}, env) == "a-b"
+    config = {"parse_keys": ["departing", "missing"], "replace": {"departing": "time"}}
+    assert browser_get("active_tab_url_parse", config, env) == {"time": "2026-12-01", "missing": ""}
+
+
+def test_json_reference_any_list_not_all_items():
+    assert browser_metric("check_direct_json_object", {"key": ["A"]}, {"expect_in_result": True, "expected": {"key": ["A", "B"]}}, {}) == 1
+    assert browser_metric("check_direct_json_object", {"key": ["C"]}, {"expect_in_result": True, "expected": {"key": ["A", "B"]}}, {}) == 0
+
+
+def test_pid_cleanup_uses_verified_ID_never_name(monkeypatch):
+    from process_rules import stop_vlc
+
+    process = mock.Mock(pid=42)
+    process.name.return_value = "vlc.exe"
+    process.exe.return_value = r"C:\Program Files\VideoLAN\VLC\vlc.exe"
+    process.username.return_value = r"guest\WDAGUtilityAccount"
+    process.create_time.return_value = 100
+    psutil = SimpleNamespace(process_iter=lambda: [process], Process=lambda pid: process, NoSuchProcess=type("NoSuchProcess", (Exception,), {}))
+    monkeypatch.setattr("process_rules.optional", lambda name: psutil)
+    run = mock.Mock()
+    monkeypatch.setattr("process_rules.subprocess.run", run)
+    stop_vlc(["powershell", "-Command", "Stop-Process", "-Name", "vlc"], lambda: None)
+    assert run.call_args.args[0][-1] == "Stop-Process -Id 42"
+    with pytest.raises(BlockedRule):
+        stop_vlc(["Stop-Process", "-Name", "vlc"], lambda: None)
+
+
+def test_paint_reference_heuristic_and_missing_result(tmp_path, generic):
+    from image_rules import get
+
+    image = generic("PIL.Image")
+    path = tmp_path / "canvas.png"
+    picture = image.new("RGB", (20, 20), "white")
+    for point in ((5, 5), (5, 15), (15, 5), (15, 15)):
+        picture.putpixel(point, (255, 0, 0))
+    picture.save(path)
+    assert get("is_red_circle_present_on_canvas", {"filepath": str(path)}) is True
+    assert get("image_dimension_matches_input", {"filepath": str(path), "width": "20", "height": "20"}) is True
+    assert get("is_red_circle_present_on_canvas", {"filepath": str(tmp_path / "absent.png")}) == 0
+
+
+def test_explorer_png_exclusion_and_folder_move_projection(tmp_path):
+    from explorer_rules import get
+
+    home = tmp_path / "home"
+    (home / "Downloads").mkdir(parents=True)
+    (home / "OldDownloads/Folder").mkdir(parents=True)
+    (home / "OldDownloads/Folder/note.txt").write_text("test")
+    env = NativeEnvironment(tmp_path / "cache", home=home)
+    assert get("is_files_moved_downloads", {"folder_name": "Folder", "file_name": "note.txt"}, env) == "true"
+    (home / "Downloads/Folder").mkdir()
+    (home / "Downloads/Folder/note.txt").write_text("test")
+    assert get("is_files_moved_downloads", {"folder_name": "Folder", "file_name": "note.txt"}, env) == "false"

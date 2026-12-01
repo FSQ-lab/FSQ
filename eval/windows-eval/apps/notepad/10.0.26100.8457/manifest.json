@@ -1,0 +1,27 @@
+{
+  "application": "notepad",
+  "variant": "windows-win32",
+  "version": "10.0.26100.8457",
+  "source": {
+    "kind": "installed_windows_component",
+    "location": "C:\\Windows\\System32",
+    "signature_status": "Valid",
+    "signature_type": "Catalog",
+    "publisher": "Microsoft Windows",
+    "certificate_thumbprint": "667BBA1E1F478221AA65DE4F75187A751B03A453"
+  },
+  "files": [
+    {
+      "path": "notepad.exe",
+      "sha256": "468ffe129c395abf6b21a09efdf261910a95fb98aa982ead73caa7b2b684577e"
+    },
+    {
+      "path": "en-US\\notepad.exe.mui",
+      "sha256": "d9812689b1dc435fb5039154d577a25d85640ad33d3f36aedbf61aa5e8f6b1e9"
+    },
+    {
+      "path": "zh-CN\\notepad.exe.mui",
+      "sha256": "563c7b671c9ad92e07626699c2aeebdbc3f2536d127531854c3c34569f1a4609"
+    }
+  ]
+}

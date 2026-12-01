@@ -1,0 +1,13 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+required-version = "==0.16.1"
+target-version = "py312"
+line-length = 200
+exclude = [".venv", "output", ".cache", ".runtime", ".tmp"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

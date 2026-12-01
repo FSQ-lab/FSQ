@@ -9,9 +9,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Never, Protocol
 
-from fsq_agent._capability_bootstrap import ai_assertion_capability_names, build_capability_registry, steps_require_provider
+from fsq_agent._capability_bootstrap import build_capability_registry, steps_require_provider
 from fsq_agent._strict_visual import prepare_strict_visual_evaluator
 from fsq_agent.ai_services import CaseSuggestionAnalysis
+from fsq_agent.application._strict_replay_core import (
+    StrictReplayCoreCollaborators,
+    execute_strict_replay_core,
+    invalid_case_error,
+    resolve_android_run_serial,
+    resolve_ios_run_udid,
+)
 from fsq_agent.application.contracts import (
     ApplicationError,
     ApplicationErrorCategory,
@@ -23,10 +30,10 @@ from fsq_agent.application.contracts import (
 from fsq_agent.application.workspace import require_initialized_workspace
 from fsq_agent.case_dsl import FsqCaseLoader, FsqCaseSerializer, FsqExecutableStepAdapter
 from fsq_agent.config import Settings, list_workspace_registry, load_workspace_platform_settings, validate_strict_core_settings
-from fsq_agent.core import ArtifactStore, HarnessFactory, RuntimeSecretStore
+from fsq_agent.core import HarnessFactory, RuntimeSecretStore
 from fsq_agent.environments import AndroidDeviceDiscovery, IOSDeviceDiscovery
-from fsq_agent.execution import RunLifecycleService, RunSource, RunStepCounts, allocate_run, collect_strict_lifecycle_cases, load_run_metadata, run_strict_lifecycle_case, transition_run
-from fsq_agent.models import AndroidVisualAssertionPolicy, ConfigurationError, EvidenceBundle, HarnessContext
+from fsq_agent.execution import RunStepCounts, allocate_run, collect_strict_lifecycle_cases, load_run_metadata, run_strict_lifecycle_case, transition_run
+from fsq_agent.models import AndroidVisualAssertionPolicy, ConfigurationError, HarnessContext
 
 _MAX_FACT_ITEMS = 100
 _MAX_FACT_STRING = 2_000
@@ -38,103 +45,11 @@ class _SuggestionAnalyzer(Protocol):
 
 
 def _resolve_android_run_serial(settings: Settings) -> str:
-    configured = (getattr(getattr(settings.harness, "android", None), "serial", None) or "").strip()
-    if configured:
-        return configured
-    discovery = AndroidDeviceDiscovery().discover()
-    if discovery.error_code:
-        raise ApplicationError(
-            code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
-            category=ApplicationErrorCategory.UNAVAILABLE,
-            message=discovery.error_message or "Android device discovery failed.",
-            action="Start the local ADB server and connect one online authorized Android device.",
-            details={"error_code": discovery.error_code},
-        )
-    online = [device for device in discovery.devices if device.state == "device"]
-    if len(online) == 1:
-        return online[0].serial
-    if not online:
-        raise ApplicationError(
-            code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
-            category=ApplicationErrorCategory.UNAVAILABLE,
-            message="No authorized online Android device is available.",
-            action="Connect an Android device, enable USB debugging, and authorize this computer.",
-        )
-    raise ApplicationError(
-        code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
-        category=ApplicationErrorCategory.UNAVAILABLE,
-        message="Multiple online Android devices require explicit selection.",
-        action="Select a device in Control Plane, or leave a single online authorized Android device connected for CLI execution.",
-    )
+    return resolve_android_run_serial(settings, discover=AndroidDeviceDiscovery().discover)
 
 
 def _resolve_ios_run_udid(settings: Settings, explicit_udid: str | None = None) -> str:
-    requested = (explicit_udid or "").strip()
-    if requested:
-        if any(char.isspace() for char in requested):
-            raise ApplicationError(
-                code=ApplicationErrorCode.CASE_INVALID,
-                category=ApplicationErrorCategory.REQUEST_VALIDATION,
-                message="iOS UDID must not contain whitespace.",
-                action="Pass a valid Simulator or physical device UDID.",
-            )
-        discovery = IOSDeviceDiscovery().discover()
-        if discovery.error_code:
-            raise ApplicationError(
-                code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
-                category=ApplicationErrorCategory.UNAVAILABLE,
-                message=discovery.error_message or "iOS device discovery failed.",
-                action="Verify full Xcode tools and boot one iOS Simulator or connect one physical iOS device.",
-                details={"error_code": discovery.error_code},
-            )
-        matched = [device for device in discovery.devices if device.udid == requested]
-        if not matched:
-            raise ApplicationError(
-                code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
-                category=ApplicationErrorCategory.UNAVAILABLE,
-                message="The requested iOS UDID was not found in current Simulator or physical device inventory.",
-                action="Boot or connect the requested iOS target, or inspect available targets.",
-            )
-        usable_match = next(
-            (device for device in matched if (device.kind == "simulator" and device.state == "booted") or (device.kind == "device" and device.state == "connected")),
-            None,
-        )
-        if usable_match is None:
-            raise ApplicationError(
-                code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
-                category=ApplicationErrorCategory.UNAVAILABLE,
-                message=f"The requested iOS {matched[0].kind} target is currently {matched[0].state}.",
-                action="Boot the Simulator or unlock/connect the physical iOS device before running.",
-            )
-        return usable_match.udid
-    configured = (getattr(getattr(settings.harness, "ios", None), "udid", None) or "").strip()
-    if configured:
-        return configured
-    discovery = IOSDeviceDiscovery().discover()
-    if discovery.error_code:
-        raise ApplicationError(
-            code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
-            category=ApplicationErrorCategory.UNAVAILABLE,
-            message=discovery.error_message or "iOS device discovery failed.",
-            action="Verify full Xcode tools and boot one iOS Simulator or connect one physical iOS device.",
-            details={"error_code": discovery.error_code},
-        )
-    usable = [device for device in discovery.devices if (device.kind == "simulator" and device.state == "booted") or (device.kind == "device" and device.state == "connected")]
-    if len(usable) == 1:
-        return usable[0].udid
-    if not usable:
-        raise ApplicationError(
-            code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
-            category=ApplicationErrorCategory.UNAVAILABLE,
-            message="No booted iOS Simulator or connected physical iOS device is available.",
-            action="Boot an iOS Simulator (`xcrun simctl boot <UDID>`) or connect and unlock a physical iOS device.",
-        )
-    raise ApplicationError(
-        code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
-        category=ApplicationErrorCategory.UNAVAILABLE,
-        message="Multiple usable iOS targets require explicit UDID selection.",
-        action="Leave a single booted Simulator / connected iOS device active for CLI execution, or configure `harness.ios.udid`.",
-    )
+    return resolve_ios_run_udid(settings, explicit_udid, discover=IOSDeviceDiscovery().discover)
 
 
 def execute_case_test(
@@ -174,19 +89,6 @@ def execute_case_test(
             details={"case_platform": case.config.platform, "requested_platform": request.platform},
         )
 
-    registry = build_capability_registry(platform=request.platform)
-    snapshot = registry.snapshot()
-    try:
-        lifecycle_cases = collect_strict_lifecycle_cases(case_path=case_path, case=case, settings=settings)
-        resolved_steps = {path.resolve(): FsqExecutableStepAdapter(registry_snapshot=snapshot).to_executable_steps(item) for path, item in lifecycle_cases}
-    except ConfigurationError as exc:
-        raise _invalid_case_error(exc) from exc
-    runtime_secret_store = RuntimeSecretStore.from_settings(settings.runtime_secrets)
-    try:
-        RunLifecycleService.preflight_steps([step for steps in resolved_steps.values() for step in steps], runtime_secret_store, registry=registry)
-    except ConfigurationError as exc:
-        raise _invalid_case_error(exc) from exc
-    requires_ai = any(steps_require_provider(steps, snapshot, ai_assertion_capability_names(request.platform)) for steps in resolved_steps.values())
     android_serial: str | None = None
     ios_udid: str | None = None
     settings = settings.model_copy(deep=True)
@@ -201,112 +103,43 @@ def execute_case_test(
     elif request.platform == "macos":
         configured_macos_bundle = settings.harness.macos.bundle_id
         settings.harness.macos.bundle_id = (case.config.app_id or configured_macos_bundle) if configured_macos_bundle in {None, "auto"} else configured_macos_bundle
-    validate_strict_core_settings(settings, requires_ai_assertion=requires_ai)
+
     workspace_name = _registered_workspace_name(workspace.workspace)
-    metadata = allocate_run(
-        workspace=workspace.workspace,
+    core_result = execute_strict_replay_core(
+        case_path=case_path,
+        case=case,
+        source_before=source_before,
+        settings=settings,
+        workspace_root=workspace.workspace,
         workspace_name=workspace_name,
         platform=request.platform,
-        source_id=case.id,
-        mode="strict",
-        source=RunSource(kind="case", case_id=case.id, case_path=str(case_path.relative_to(workspace.workspace)) if case_path.is_relative_to(workspace.workspace) else case_path.name),
-        platform_runs_dir=Path(settings.output.runs_dir),
+        android_serial=android_serial,
+        ios_udid=ios_udid,
+        visual_assertion_policy_resolver=visual_assertion_policy_resolver,
+        generate_html_report=False,
+        collaborators=StrictReplayCoreCollaborators(
+            build_capability_registry=build_capability_registry,
+            collect_strict_lifecycle_cases=collect_strict_lifecycle_cases,
+            to_executable_steps=lambda snap, item: FsqExecutableStepAdapter(registry_snapshot=snap).to_executable_steps(item),
+            steps_require_provider=steps_require_provider,
+            validate_strict_core_settings=validate_strict_core_settings,
+            allocate_run=allocate_run,
+            transition_run=transition_run,
+            load_run_metadata=load_run_metadata,
+            create_harness=HarnessFactory().create_harness,
+            from_secret_settings=RuntimeSecretStore.from_settings,
+            run_strict_lifecycle_case=run_strict_lifecycle_case,
+            prepare_strict_visual_evaluator=prepare_strict_visual_evaluator,
+        ),
     )
-    run_id = metadata.run_id
-    run_dir = Path(settings.output.runs_dir) / run_id
-    harness = None
-    execution_failed = False
-    try:
-        metadata = transition_run(run_dir, metadata, "running")
-        artifact_store = ArtifactStore(run_dir=run_dir, secret_values=tuple(settings.runtime_secrets.private_values().values()))
-        evaluator = prepare_strict_visual_evaluator(settings, requires_ai_assertion=requires_ai)
-        harness = HarnessFactory().create_harness(
-            platform=request.platform,
-            harness_settings=settings.harness,
-            artifact_store=artifact_store,
-            ai_assertion_evaluator=evaluator,
-            visual_assertion_policy_resolver=visual_assertion_policy_resolver,
-            runtime_secret_settings=settings.runtime_secrets,
-            app_id=(settings.harness.android.app_id or case.config.app_id) if request.platform == "android" else None,
-            serial=android_serial,
-            bundle_id=((settings.harness.ios.bundle_id or case.config.app_id) if request.platform == "ios" else settings.harness.macos.bundle_id if request.platform == "macos" else None),
-            udid=ios_udid,
-        )
-        artifact = run_strict_lifecycle_case(
-            case_path=case_path,
-            case=case,
-            settings=settings,
-            harness=harness,
-            output_dir=run_dir,
-            run_id=run_id,
-            registry=registry,
-            registry_snapshot=snapshot,
-            resolve_steps=lambda steps, _case: steps,
-            post_action_delay_seconds=settings.execution.post_action_delay_seconds,
-            runtime_secret_store=runtime_secret_store,
-            resolved_steps_by_path=resolved_steps,
-            cases_by_path={path.resolve(): item for path, item in lifecycle_cases},
-        )
-    except BaseException as exc:
-        execution_failed = True
-        cancelled = isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)) or type(exc).__name__ in {"TaskCancelledError", "RunCancelled", "ExecutionCancelled"}
-        lifecycle = RunLifecycleService()
-        try:
-            try:
-                frozen = lifecycle.load_result(run_dir)
-            except FileNotFoundError:
-                try:
-                    evidence = lifecycle.read_evidence(run_dir)
-                except FileNotFoundError:
-                    evidence = EvidenceBundle(run_id=run_id, bundle_id=f"{run_id}-evidence")
-                frozen = lifecycle.freeze(
-                    run_dir, metadata, bundle=evidence, status="cancelled" if cancelled else "error", summary="Execution cancelled." if cancelled else "Execution infrastructure failed."
-                )
-            current = load_run_metadata(run_dir)
-            if current.status in {"preparing", "running", "finalizing"}:
-                lifecycle.finalize(run_dir, current, execution_result=frozen)
-        except Exception:  # noqa: BLE001, S110 - original failure and allocated identity must survive finalization failure.
-            pass
-        raise ApplicationError(
-            code=ApplicationErrorCode.RUN_CANCELLED if cancelled else ApplicationErrorCode.RUN_EXECUTION_FAILED,
-            category=ApplicationErrorCategory.INTERNAL,
-            message="Execution cancelled." if cancelled else "Run execution failed.",
-            action="Inspect the allocated Run evidence.",
-            details={"run_id": run_id, "platform": request.platform, "exception_type": type(exc).__name__},
-        ) from exc
-    finally:
-        close_harness = getattr(harness, "close", None)
-        if callable(close_harness):
-            try:
-                close_harness()
-            except Exception as cleanup_exc:
-                if not execution_failed:
-                    raise ApplicationError(
-                        code=ApplicationErrorCode.RUN_EXECUTION_FAILED,
-                        category=ApplicationErrorCategory.INTERNAL,
-                        message="Run harness cleanup failed.",
-                        action="Inspect the allocated Run evidence.",
-                        details={"run_id": run_id, "platform": request.platform, "exception_type": type(cleanup_exc).__name__},
-                    ) from cleanup_exc
-    if case_path.read_bytes() != source_before:
-        raise ApplicationError(
-            code=ApplicationErrorCode.RUN_SOURCE_CHANGED,
-            category=ApplicationErrorCategory.CONFIGURATION,
-            message="Case source changed during execution.",
-            action="Inspect the frozen source and recorded result.",
-            details={"run_id": run_id, "platform": request.platform},
-        )
-    completed = load_run_metadata(run_dir) if (run_dir / "run.json").is_file() else None
-    if completed and completed.execution_result:
-        status = completed.status
-        summary = completed.result.summary
-    else:
-        # Explicit collaborator compatibility: injected legacy runners may return a stored report.
-        legacy_status, summary = _report_status(artifact.path)
-        status = {"passed": "success", "incomplete": "inconclusive"}.get(legacy_status, legacy_status)
+    run_id = core_result.run_id
+    run_dir = core_result.run_dir
+    artifact = core_result.artifact
+    status = core_result.status
+    summary = core_result.summary
     suggestion_path = None
     candidate_case_path = None
-    warnings = ["case.suffix_deprecated: rename this Case to *.fsq.yaml"] if case_path.name.endswith(".codex.yaml") else []
+    warnings = list(core_result.warnings)
     processing = {}
     if request.suggest:
         try:
@@ -387,13 +220,7 @@ def _registered_workspace_name(workspace_root: Path) -> str:
 
 
 def _invalid_case_error(error: ConfigurationError) -> ApplicationError:
-    return ApplicationError(
-        code=ApplicationErrorCode.CASE_INVALID,
-        category=ApplicationErrorCategory.REQUEST_VALIDATION,
-        message=str(error).splitlines()[0],
-        action="Correct the FSQ Case and retry.",
-        details=error.context,
-    )
+    return invalid_case_error(error)
 
 
 def _report_status(path: Path) -> tuple[str, str]:

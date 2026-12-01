@@ -11,6 +11,8 @@ class ApplicationErrorCode(StrEnum):
     QUICK_TEST_APPLICATION_MISSING = "quick_test.application_missing"
     QUICK_TEST_APPLICATION_NOT_FOUND = "quick_test.application_not_found"
     QUICK_TEST_APPLICATION_AMBIGUOUS = "quick_test.application_ambiguous"
+    QUICK_TEST_TARGET_NOT_FOUND = "quick_test.target_not_found"
+    QUICK_TEST_CASE_NAMING_FAILED = "quick_test.case_naming_failed"
     QUICK_TEST_INVALID_WEB_ADDRESS = "quick_test.invalid_web_address"
     QUICK_TEST_DISCOVERY_FAILED = "quick_test.discovery_failed"
     QUICK_TEST_INFERENCE_FAILED = "quick_test.inference_failed"

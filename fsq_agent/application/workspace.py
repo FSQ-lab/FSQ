@@ -2,7 +2,9 @@
 # Licensed under the MIT License.
 
 from fsq_agent.application._quick_test import get_quick_test_context, prepare_quick_test
-from fsq_agent.application._quick_test_execution import execute_prepared_quick_test, run_quick_test
+from fsq_agent.application._quick_test_diagnosis import build_quick_test_error_diagnosis, build_quick_test_run_diagnosis
+from fsq_agent.application._quick_test_execution import execute_prepared_quick_test, promote_recorded_quick_test_candidate, run_quick_test
+from fsq_agent.application._quick_test_replay import replay_quick_test
 from fsq_agent.application._workspace_init import (
     add_workspace_platform as _add_workspace_platform,
 )
@@ -26,9 +28,16 @@ from fsq_agent.application.contracts import (
     QuickTestChoice,
     QuickTestContextRequest,
     QuickTestContextResult,
+    QuickTestDiagnosis,
     QuickTestPrepareRequest,
     QuickTestPrepareResult,
+    QuickTestReplayRequest,
+    QuickTestReplayResult,
     QuickTestRunResult,
+    QuickTestSandboxMount,
+    QuickTestSandboxSpec,
+    QuickTestSpec,
+    QuickTestTargetSpec,
     WorkspaceInitializeRequest,
     WorkspaceInitializeResult,
     WorkspaceRequest,
@@ -97,15 +106,26 @@ __all__ = [
     "QuickTestChoice",
     "QuickTestContextRequest",
     "QuickTestContextResult",
+    "QuickTestDiagnosis",
     "QuickTestPrepareRequest",
     "QuickTestPrepareResult",
+    "QuickTestReplayRequest",
+    "QuickTestReplayResult",
     "QuickTestRunResult",
+    "QuickTestSandboxMount",
+    "QuickTestSandboxSpec",
+    "QuickTestSpec",
+    "QuickTestTargetSpec",
     "add_workspace_platform",
+    "build_quick_test_error_diagnosis",
+    "build_quick_test_run_diagnosis",
     "create_workspace",
     "execute_prepared_quick_test",
     "get_quick_test_context",
     "initialize_workspace",
     "prepare_quick_test",
+    "promote_recorded_quick_test_candidate",
+    "replay_quick_test",
     "require_initialized_workspace",
     "resolve_workspace_target",
     "run_quick_test",

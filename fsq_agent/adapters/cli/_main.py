@@ -1387,7 +1387,14 @@ def _emit_sandbox_outcome(context: click.Context, outcome: object) -> None:
             fallback_result_exit = ExitCode.INTERNAL
         else:
             fallback_result_exit = _case_exit_code(result_status)
-        raise click.exceptions.Exit(_normalize_cli_exit_code(exit_code, fallback_result_exit))
+        normalized_exit = _normalize_cli_exit_code(exit_code, fallback_result_exit)
+        if result_status == "success" and exit_code not in _VALID_CLI_EXIT_CODES and context.obj["output"] == "human":
+            diag_details: dict[str, object] = {}
+            _attach_guest_exit_code_details(diag_details, exit_code)
+            rendered = _format_exit_code_value(diag_details, "guest")
+            if rendered is not None:
+                click.echo(f"Guest Exit Code: {rendered} (normalized to exit {normalized_exit}, {_exit_code_label(normalized_exit)})", err=True)
+        raise click.exceptions.Exit(normalized_exit)
 
 
 def _emit_human_error(error: ApplicationError, exit_code: int) -> None:

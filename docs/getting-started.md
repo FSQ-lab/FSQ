@@ -33,7 +33,7 @@ uv tool install fsq-agent
 fsq ui
 ```
 
-Recommended: `uv tool install fsq-agent` (upgrade with `uv tool upgrade fsq-agent`; matches Dragon **Set up FSQ**). Alternative: `python -m pip install --upgrade fsq-agent`.
+Recommended: `uv tool install fsq-agent` (upgrade with `uv tool upgrade fsq-agent`). Alternative: `python -m pip install --upgrade fsq-agent`.
 
 1. `fsq ui` opens **Create / Run** directly.
 2. Configure a Provider and explicitly select a model in **Settings**.

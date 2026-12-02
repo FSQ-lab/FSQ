@@ -138,7 +138,7 @@ def make_sandbox_group(*, emit_terminal: Callable[..., None], emit_error: Callab
         )
 
     @sandbox_group.command()
-    @click.option("--backend", type=_BACKENDS, required=True)
+    @click.option("--backend", type=_BACKENDS, required=True, help="Select the sandbox backend.")
     @click.option("--rw", is_flag=True, help="Allow the guest to write to the host directory.")
     @click.argument("host")
     @click.argument("guest")
@@ -149,7 +149,7 @@ def make_sandbox_group(*, emit_terminal: Callable[..., None], emit_error: Callab
         run(context, lambda: _windows_sandbox.mount_managed_windows_sandbox(current_directory=Path.cwd(), mount=mount_spec))
 
     @sandbox_group.command()
-    @click.option("--backend", type=_BACKENDS)
+    @click.option("--backend", type=_BACKENDS, help="Filter by sandbox backend.")
     @click.option("--json", "json_output", is_flag=True, help="Return a terminal JSON envelope.")
     @click.pass_context
     def status(context: click.Context, backend: str | None, json_output: bool) -> None:
@@ -159,7 +159,7 @@ def make_sandbox_group(*, emit_terminal: Callable[..., None], emit_error: Callab
         run(context, _windows_sandbox.status_managed_windows_sandbox)
 
     @sandbox_group.command()
-    @click.option("--backend", type=_BACKENDS)
+    @click.option("--backend", type=_BACKENDS, help="Filter by sandbox backend.")
     @click.option("--json", "json_output", is_flag=True, help="Return a terminal JSON envelope.")
     @click.pass_context
     def stop(context: click.Context, backend: str | None, json_output: bool) -> None:

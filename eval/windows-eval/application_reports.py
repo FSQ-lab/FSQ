@@ -55,6 +55,13 @@ def application_summary(domain, expected, cases):
     mean = sum(scores) / len(scores) if scores else None
     versions = sorted({version for row in processed for version in case_application_versions(domain, row)})
     policies = sorted({row.get("execution_goal_policy", "original_instruction/v1") for row in processed})
+    adaptation_manifests = sorted(
+        {
+            context["case_adaptation"]["manifest_sha256"]
+            for row in processed
+            if isinstance(context := row.get("goal_context"), dict) and isinstance(context.get("case_adaptation"), dict) and context["case_adaptation"].get("manifest_sha256")
+        }
+    )
     modes = sorted({row.get("session_mode", "per_case_sandbox/v1") for row in processed})
     mode_text = (
         "混合会话口径"
@@ -65,7 +72,15 @@ def application_summary(domain, expected, cases):
         if modes == ["per_app_debug_preserve/v1"]
         else "每 case 独立 Sandbox"
     )
-    policy_text = "混合口径：原始指令/应用上下文增强" if len(policies) > 1 else "应用上下文增强" if policies == ["related_apps_context_prefix/v1"] else "原始指令"
+    policy_text = (
+        "混合口径：不同指令/上下文策略"
+        if len(policies) > 1 or len(adaptation_manifests) > 1
+        else "应用及 Chrome profile 上下文增强"
+        if policies == ["related_apps_and_chrome_profile_prefix/v1"]
+        else "应用上下文增强"
+        if policies == ["related_apps_context_prefix/v1"]
+        else "原始指令"
+    )
     version_text = versions[0] if len(versions) == 1 else "混合版本：" + " / ".join(versions) if versions else "未记录"
     full_scores = sum(score == 1 for score in scores)
     state_text = "已完成" if complete else "已结束（存在未评分）" if all_processed else "未完成"
@@ -83,6 +98,7 @@ def application_summary(domain, expected, cases):
         "version_display": version_text,
         "version_state": "consistent" if len(versions) == 1 else "mixed" if versions else "not_recorded",
         "execution_goal_policies": policies,
+        "case_adaptation_manifests": adaptation_manifests,
         "session_modes": modes,
         "session_mode_display": mode_text,
         "goal_policy_display": policy_text,
@@ -98,7 +114,7 @@ def application_summary(domain, expected, cases):
         "unscored_cases": len(processed) - len(scored),
         "mean_scored_cases": mean,
         "full_app_mean": sum(scores) / total
-        if complete and len(scored) == total and len(versions) <= 1 and len(policies) <= 1 and len(modes) <= 1 and "per_app_debug_preserve/v1" not in modes
+        if complete and len(scored) == total and len(versions) <= 1 and len(policies) <= 1 and len(adaptation_manifests) <= 1 and len(modes) <= 1 and "per_app_debug_preserve/v1" not in modes
         else None,
         "source_runs_recorded_separately": len({row["source_report"] for row in matching}) > 1,
         "definition_mismatches": len(matching) - len(compatible),
@@ -151,7 +167,7 @@ def goal_context_html(row):
     if not isinstance(context, dict):
         return "<br>目标口径：原始指令"
     return (
-        "<details><summary>应用上下文增强：查看原始指令 / 实际 goal</summary>"
+        "<details><summary>执行上下文增强：查看原始指令 / 实际 goal</summary>"
         f"<p>目标应用：{escape(context['target_application'])}</p><p>原始指令：</p><pre>{escape(context['original_instruction'])}</pre>"
         f"<p>实际提交：</p><pre>{escape(context['submitted_goal'])}</pre></details>"
     )

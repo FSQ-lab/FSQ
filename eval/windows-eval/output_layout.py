@@ -156,7 +156,12 @@ def update_index(output):
             entry["fsq_error_code"] = diagnostic.get("code")
             entry["application_candidates"] = diagnostic.get("details", {}).get("candidates", [])
             entry["goal_context"] = full_result.get("goal_context")
-            entry["execution_goal_policy"] = report.get("execution_goal_policy", "original_instruction/v1")
+            context = full_result.get("goal_context")
+            entry["execution_goal_policy"] = (
+                context["policy"]
+                if isinstance(context, dict) and context.get("policy")
+                else report.get("execution_goal_policies", {}).get(key[0], report.get("execution_goal_policy", "original_instruction/v1"))
+            )
             entry["session_mode"] = full_result.get("session_mode", "per_case_sandbox/v1")
             entry["reset"] = full_result.get("reset")
             entry["sandbox_id"] = full_result.get("sandbox_id")

@@ -685,6 +685,53 @@ def test_windows_harness_classifies_main_window_timeout() -> None:
     assert category == "timeout_error"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_native_desktop(monkeypatch):
+    from fsq_agent.drivers.windows._pywinauto import PywinautoWindowsDriver
+
+    def fake_desktop(driver):
+        return getattr(driver._process_executable_path, "__self__", None)
+
+    def native_pid(driver, hwnd):
+        desktop = fake_desktop(driver)
+        window = getattr(desktop, "windows", {}).get(hwnd)
+        return window.process_id if window is not None else None
+
+    def process_ids(driver):
+        desktop = fake_desktop(driver)
+        return desktop.list_pids() if desktop is not None else []
+
+    def creation_time(driver, pid):
+        desktop = fake_desktop(driver)
+        info = getattr(desktop, "processes", {}).get(pid)
+        return 1e20 if info is not None and info["alive"] else None
+
+    def terminate(driver, pid, path, created):
+        assert creation_time(driver, pid) == created
+        app = fake_desktop(driver).make_app_cls()().connect(process=pid)
+        app.kill()
+
+    def no_windows(driver, **kwargs):
+        raise LookupError("window not found")
+
+    def specification_cls(driver):
+        def specification(criteria):
+            desktop = fake_desktop(driver)
+            if desktop is None:
+                raise LookupError("window not found")
+            return desktop.windows[criteria["handle"]]
+
+        return specification
+
+    monkeypatch.setattr(PywinautoWindowsDriver, "_window_process_id", native_pid)
+    monkeypatch.setattr(PywinautoWindowsDriver, "_list_process_ids", process_ids)
+    monkeypatch.setattr(PywinautoWindowsDriver, "_process_creation_time", creation_time)
+    monkeypatch.setattr(PywinautoWindowsDriver, "_terminate_process_identity", terminate)
+    monkeypatch.setattr(PywinautoWindowsDriver, "_is_win32_window", lambda self, hwnd: False)
+    monkeypatch.setattr(PywinautoWindowsDriver, "_list_top_windows", no_windows)
+    monkeypatch.setattr(PywinautoWindowsDriver, "_window_specification_cls", specification_cls)
+
+
 def _make_fake_windows_desktop():
     import re
 
@@ -741,7 +788,7 @@ def _make_fake_windows_desktop():
 
     class FakeDesktop:
         def __init__(self) -> None:
-            self.processes: dict[int, dict[str, Any]] = {}
+            self.processes: dict[int, dict[str, Any]] = {4: {"path": r"C:\Windows\explorer.exe", "accessible": True, "alive": True}}
             self.windows: dict[int, FakeWindowEntry] = {}
             self.active_handle: int | None = None
             self.events: list[tuple[Any, ...]] = []
@@ -971,7 +1018,7 @@ def test_pywinauto_driver_main_window_immediate_failure_includes_resolution_cont
     assert isinstance(error.value.__cause__, LookupError)
 
 
-def test_pywinauto_driver_main_window_failure_preserves_lookup_error_when_findwindows_unavailable(monkeypatch) -> None:
+def test_pywinauto_driver_main_window_failure_preserves_configuration_error_when_findwindows_unavailable(monkeypatch) -> None:
     from fsq_agent.core.harness._pywinauto_driver import PywinautoWindowsDriver
     from fsq_agent.models import ConfigurationError
 
@@ -992,7 +1039,7 @@ def test_pywinauto_driver_main_window_failure_preserves_lookup_error_when_findwi
     ) as error:
         driver._resolve_main_window()  # type: ignore[attr-defined]
 
-    assert isinstance(error.value.__cause__, LookupError)
+    assert isinstance(error.value.__cause__, ConfigurationError)
 
 
 def test_pywinauto_driver_issue_27_never_attaches_to_or_kills_edge_stable_without_title_re(monkeypatch) -> None:
@@ -1024,23 +1071,19 @@ def test_pywinauto_driver_issue_27_never_attaches_to_or_kills_edge_stable_withou
         with pytest.raises(RuntimeError, match="Failed to resolve Windows main window"):
             driver._require_window()  # type: ignore[attr-defined]
 
-        # 2. Launch Canary while Edge Stable still owns foreground focus.
+        # Missing title remains lazy until launch, then fails before starting.
         launched = driver.launch_app(WindowsLaunchAppParams())
-        assert launched["status"] == "passed"
-
-        # 3. Focus stays on Edge Stable; press_key must still target Canary (handle 602, pid 202).
-        desktop.active_handle = stable_win.handle
-        pressed = driver.press_key(WindowsPressKeyParams(key="^l"))
-        assert pressed["status"] == "passed"
-        assert [e for e in desktop.events if e[0] == "type_keys"] == [("type_keys", 602, 202, "^l")]
+        assert launched["status"] == "failed"
+        assert launched["failure_category"] == "configuration_error"
+        assert not any(e[0] in {"start", "type_keys"} for e in desktop.events)
         assert not any(e[0] == "connect" and e[1].get("active_only") for e in desktop.events)
     finally:
         driver.close()
 
-    # 4. Cleanup kills owned Canary process (202), never Edge Stable (101).
+    # No launch or ownership can be established by the missing selector.
     assert desktop.processes[stable_pid]["alive"] is True
-    assert desktop.processes[202]["alive"] is False
-    assert [e for e in desktop.events if e[0] == "kill_process"] == [("kill_process", 202)]
+    assert 202 not in desktop.processes
+    assert not any(e[0] in {"kill_process", "close_window"} for e in desktop.events)
 
 
 def test_pywinauto_driver_handles_multi_pid_resident_handoff_and_closes_only_new_window(monkeypatch) -> None:
@@ -1064,7 +1107,7 @@ def test_pywinauto_driver_handles_multi_pid_resident_handoff_and_closes_only_new
         return stub_pid
 
     desktop.on_start = on_start
-    driver = PywinautoWindowsDriver(app_path=canary_exe)
+    driver = PywinautoWindowsDriver(app_path=canary_exe, window_title_re=".*Edge Canary")
     monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
     monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
     monkeypatch.setattr(driver, "_process_executable_path", desktop.process_executable)
@@ -1099,17 +1142,17 @@ def test_pywinauto_driver_handles_multi_pid_resident_handoff_and_closes_only_new
         pytest.param("uia", 0, 0, 300, False, False, id="zero-hwnd"),
         pytest.param("uia", -1, 0, 300, False, False, id="negative-hwnd"),
         pytest.param("uia", True, 0, 300, False, False, id="boolean-hwnd"),
-        pytest.param("uia", 701, 0, None, False, True, id="missing-native-pid"),
-        pytest.param("uia", 701, 0, 0, False, True, id="zero-native-pid"),
-        pytest.param("uia", 701, 0, -1, False, True, id="negative-native-pid"),
-        pytest.param("uia", 701, 0, "300", False, True, id="string-native-pid"),
-        pytest.param("uia", 701, 0, 400, False, True, id="different-executable"),
-        pytest.param("uia", 701, 0, 500, False, True, id="unverified-executable"),
-        pytest.param("uia", 701, 300, 400, True, False, id="valid-uia-pid"),
-        pytest.param("win32", 701, 0, 300, False, False, id="no-fallback-for-win32-backend"),
+        pytest.param("uia", 701, 0, None, True, True, id="missing-native-pid"),
+        pytest.param("uia", 701, 0, 0, True, True, id="zero-native-pid"),
+        pytest.param("uia", 701, 0, -1, True, True, id="negative-native-pid"),
+        pytest.param("uia", 701, 0, "300", True, True, id="string-native-pid"),
+        pytest.param("uia", 701, 0, 400, True, True, id="different-executable"),
+        pytest.param("uia", 701, 0, 500, True, True, id="unverified-executable"),
+        pytest.param("uia", 701, 300, 400, True, True, id="valid-uia-pid"),
+        pytest.param("win32", 701, 0, 300, True, True, id="win32-zero-pid"),
     ],
 )
-def test_pywinauto_driver_launch_candidate_native_pid_fallback(monkeypatch, backend, reported_handle, reported_pid, native_pid, binds, queries_native_pid) -> None:
+def test_pywinauto_driver_candidate_pid_never_gates_binding_but_native_identity_gates_cleanup(monkeypatch, backend, reported_handle, reported_pid, native_pid, binds, queries_native_pid) -> None:
     from fsq_agent.drivers.windows import _pywinauto
 
     desktop = _make_fake_windows_desktop()
@@ -1163,15 +1206,16 @@ def test_pywinauto_driver_launch_candidate_native_pid_fallback(monkeypatch, back
             with pytest.raises(TimeoutError, match="No visible top-level window matched"):
                 driver.launch_app(WindowsLaunchAppParams())
             assert not any(event[0] == "connect" for event in desktop.events)
-        expected_pre = [existing.handle] if backend == "uia" and (not isinstance(reported_pid, int) or isinstance(reported_pid, bool) or reported_pid <= 0) else []
-        assert pre_launch_native_queries == expected_pre
+        assert pre_launch_native_queries == [existing.handle]
         assert post_launch_native_queries == ([hwnd] if queries_native_pid else [])
     finally:
         driver.close()
 
     assert desktop.processes[resident_pid]["alive"] is True
     assert existing.closed is False
-    assert (hwnd in desktop.windows) is not binds
+    verified_cleanup = binds and native_pid == resident_pid
+    assert (hwnd not in desktop.windows) is verified_cleanup
+    assert [event for event in desktop.events if event[0] == "close_window"] == ([("close_window", hwnd, resident_pid)] if verified_cleanup else [])
 
 
 def test_pywinauto_driver_native_pid_fallback_does_not_authorize_keyboard_input_without_foreground(monkeypatch) -> None:
@@ -1213,8 +1257,9 @@ def test_pywinauto_driver_native_pid_fallback_does_not_authorize_keyboard_input_
     try:
         assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
         assert [event for event in desktop.events if event[0] in {"native_pid", "connect"}] == [
-            ("native_pid", hwnd),
+            ("native_pid", unrelated.handle),
             ("connect", {"handle": hwnd}),
+            ("native_pid", hwnd),
         ]
         target = desktop.windows[hwnd]
         monkeypatch.setattr(target, "set_focus", lambda: desktop.events.append(("set_focus", hwnd)), raising=False)
@@ -1229,7 +1274,7 @@ def test_pywinauto_driver_native_pid_fallback_does_not_authorize_keyboard_input_
         driver.close()
 
 
-def test_pywinauto_driver_title_re_is_scoped_to_configured_executable_and_rebinds_after_splash(monkeypatch) -> None:
+def test_pywinauto_driver_title_re_prioritizes_new_handle_not_executable_and_rebinds_after_splash(monkeypatch) -> None:
     from fsq_agent.core.harness._pywinauto_driver import PywinautoWindowsDriver
 
     desktop = _make_fake_windows_desktop()
@@ -1296,10 +1341,10 @@ def test_pywinauto_driver_supports_application_frame_host_uwp_handoff_when_title
     finally:
         driver.close()
 
-    # Shared ApplicationFrameHost.exe must NEVER be killed; only Calculator frame window (902) closes!
+    # Generic frame-host identity grants neither process nor window cleanup authority.
     assert desktop.processes[host_pid]["alive"] is True
     assert settings_win.closed is False
-    assert 902 not in desktop.windows
+    assert 902 in desktop.windows
     assert [e for e in desktop.events if e[0] == "kill_process"] == []
 
 
@@ -1326,7 +1371,7 @@ def test_pywinauto_driver_win32_backend_omits_uia_control_type_and_preserves_win
 
     desktop = _make_fake_windows_desktop()
     notepad_exe = r"C:\Windows\System32\notepad.exe"
-    driver = PywinautoWindowsDriver(app_path=notepad_exe, backend_kind="win32")
+    driver = PywinautoWindowsDriver(app_path=notepad_exe, backend_kind="win32", window_title_re="Launched Window")
     assert driver.app_path == notepad_exe
 
     monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
@@ -1357,7 +1402,7 @@ def test_pywinauto_driver_windowless_resident_process_handoff_closes_new_window_
         return launcher_pid
 
     desktop.on_start = on_start
-    driver = PywinautoWindowsDriver(app_path=canary_exe)
+    driver = PywinautoWindowsDriver(app_path=canary_exe, window_title_re=".*Edge Canary")
     monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
     monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
     monkeypatch.setattr(driver, "_list_process_ids", desktop.list_pids)
@@ -1387,7 +1432,7 @@ def test_pywinauto_driver_minimized_pre_existing_window_is_treated_as_borrowed_o
         return launcher_pid
 
     desktop.on_start = on_start
-    driver = PywinautoWindowsDriver(app_path=edge_exe)
+    driver = PywinautoWindowsDriver(app_path=edge_exe, window_title_re=".*Edge")
     monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
     monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
     monkeypatch.setattr(driver, "_list_process_ids", desktop.list_pids)
@@ -1462,7 +1507,7 @@ def test_pywinauto_driver_async_handoff_waits_for_new_window_without_hijacking_v
     assert 701 not in desktop.windows
 
 
-def test_pywinauto_driver_never_falls_back_to_already_visible_pre_launch_window_on_timeout(monkeypatch) -> None:
+def test_pywinauto_driver_reuses_unique_already_visible_pre_launch_window_after_grace(monkeypatch) -> None:
     from types import SimpleNamespace
 
     from fsq_agent.drivers.windows import _pywinauto
@@ -1497,10 +1542,10 @@ def test_pywinauto_driver_never_falls_back_to_already_visible_pre_launch_window_
     monkeypatch.setattr(driver, "_process_executable_path", desktop.process_executable)
 
     try:
-        with pytest.raises(TimeoutError, match=r"Timed out after 2\.0 seconds resolving Windows main window"):
-            driver.launch_app(WindowsLaunchAppParams())
-        assert driver._bound_handle is None
-        assert not any(e[0] == "connect" and e[1].get("handle") == 700 for e in desktop.events)
+        assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+        assert now["t"] >= 101.0
+        assert driver._bound_handle == 700
+        assert driver._session_binding_mode == "borrowed"
     finally:
         driver.close()
 
@@ -1511,14 +1556,15 @@ def test_pywinauto_driver_never_falls_back_to_already_visible_pre_launch_window_
 @pytest.mark.parametrize(
     ("config_args", "extra_args", "expected_handle"),
     [
-        (['--user-data-dir="C:\\Temp\\fsq-iso"', "--new-window"], None, 801),
-        ([], ["--USER-DATA-DIR=C:\\Temp\\fsq-iso"], None),
+        (['--user-data-dir="C:\\Temp\\fsq-iso"', "--new-window"], None, 702),
+        ([], ["--USER-DATA-DIR=C:\\Temp\\fsq-iso"], 700),
         (["--New-Window"], None, None),
+        ([], ["--NEW-WINDOW=true"], None),
         (["--new-window"], None, 703),
-        ([], ["--user-data-dir", "C:\\Temp\\fsq-iso"], None),
+        ([], ["--user-data-dir", "C:\\Temp\\fsq-iso"], 700),
     ],
 )
-def test_pywinauto_driver_issue_86_isolated_or_new_window_flags_forbid_pre_existing_window_and_resident_pid(
+def test_pywinauto_driver_new_window_requires_new_handle_but_user_data_dir_allows_reuse(
     monkeypatch,
     config_args: list[str],
     extra_args: list[str] | None,
@@ -1531,31 +1577,19 @@ def test_pywinauto_driver_issue_86_isolated_or_new_window_flags_forbid_pre_exist
     desktop = _make_fake_windows_desktop()
     edge_exe = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
     resident_pid = desktop.add_process(edge_exe, pid=300)
-    # Minimized pre-existing window that even becomes visible mid-launch must STILL be rejected under isolated/new-window flags.
+    # Restoring a pre-existing window is insufficient only for explicit --new-window.
     minimized_existing = desktop.add_window(resident_pid, "Daily Profile - Microsoft Edge", handle=700, visible=False)
-    polls = {"count": 0}
-    isolated_state: dict[str, int] = {}
     has_user_data_dir = any("user-data-dir" in arg.lower() for arg in [*config_args, *(extra_args or [])])
 
     def on_start(d, _cmd: str) -> int:
         minimized_existing.visible = True
-        # Even if resident_pid opens an unrelated new tab/window (handle 702) when --user-data-dir is requested, it must be rejected.
-        if has_user_data_dir:
+        # A new title match in a resident process is eligible even with --user-data-dir.
+        if has_user_data_dir and expected_handle == 702:
             d.add_window(resident_pid, "Resident Window - Microsoft Edge", handle=702, visible=True)
         elif expected_handle == 703:
             # Without --user-data-dir, --new-window allows a newly created post-launch handle in the resident process after handoff exit.
             d.add_window(resident_pid, "New Window - Microsoft Edge", handle=703, visible=True, active=True)
-        launcher_alive = expected_handle == 801
-        iso_pid = d.add_process(edge_exe, pid=450, alive=launcher_alive)
-        isolated_state["pid"] = iso_pid
-        return iso_pid
-
-    def list_top_windows(**query: object) -> list:
-        if query.get("handle") is None and driver._launched:
-            polls["count"] += 1
-            if expected_handle == 801 and polls["count"] == 3:
-                desktop.add_window(isolated_state["pid"], "New tab - Microsoft Edge", handle=801, visible=True, active=True)
-        return desktop.find_top_windows(**query)
+        return d.add_process(edge_exe, pid=450, alive=True)
 
     now = {"t": 200.0}
 
@@ -1563,11 +1597,11 @@ def test_pywinauto_driver_issue_86_isolated_or_new_window_flags_forbid_pre_exist
         now["t"] += seconds
 
     desktop.on_start = on_start
-    driver = _pywinauto.PywinautoWindowsDriver(app_path=edge_exe, launch_args=config_args)
+    driver = _pywinauto.PywinautoWindowsDriver(app_path=edge_exe, window_title_re=".*Edge", launch_args=config_args)
     monkeypatch.setattr(_pywinauto, "WINDOW_READY_TIMEOUT_SECONDS", 1.5)
     monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now["t"], sleep=fake_sleep))
     monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
-    monkeypatch.setattr(driver, "_list_top_windows", list_top_windows)
+    monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
     monkeypatch.setattr(driver, "_list_process_ids", desktop.list_pids)
     monkeypatch.setattr(driver, "_process_executable_path", desktop.process_executable)
 
@@ -1610,7 +1644,7 @@ def test_pywinauto_driver_pre_launch_snapshot_uses_win32_pid_fallback_when_uia_p
         return [SimpleNamespace(handle=w.handle, visible=w.visible, process_id=0) for w in raw]
 
     desktop.on_start = on_start
-    driver = _pywinauto.PywinautoWindowsDriver(app_path=edge_exe)
+    driver = _pywinauto.PywinautoWindowsDriver(app_path=edge_exe, window_title_re=".*Edge")
     monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
     monkeypatch.setattr(driver, "_list_top_windows", list_top_windows)
     # Simulate EnumProcesses unavailable so pre-launch matching_pids relies strictly on window enumeration + Win32 PID fallback.
@@ -1686,7 +1720,7 @@ def test_pywinauto_driver_rebind_preserves_initial_binding_mode_and_restored_han
 
     now = {"t": 50.0}
     desktop.on_start = on_start_splash
-    driver = _pywinauto.PywinautoWindowsDriver(app_path=app_exe)
+    driver = _pywinauto.PywinautoWindowsDriver(app_path=app_exe, window_title_re=".*")
     monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now["t"], sleep=lambda s: now.__setitem__("t", now["t"] + s)))
     monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
     monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
@@ -1711,13 +1745,13 @@ def test_pywinauto_driver_rebind_preserves_initial_binding_mode_and_restored_han
 
     def on_start_borrow(d, _cmd: str) -> int:
         borrowed_first.visible = True
-        other_pre.visible = True
+        other_pre.visible = False
         d.active_handle = borrowed_first.handle
         return d.add_process(app_exe, pid=450, alive=False)
 
     now2 = {"t": 100.0}
     desktop2.on_start = on_start_borrow
-    driver2 = _pywinauto.PywinautoWindowsDriver(app_path=app_exe)
+    driver2 = _pywinauto.PywinautoWindowsDriver(app_path=app_exe, window_title_re=".*")
     monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now2["t"], sleep=lambda s: now2.__setitem__("t", now2["t"] + s)))
     monkeypatch.setattr(driver2, "_application_cls", desktop2.make_app_cls)
     monkeypatch.setattr(driver2, "_list_top_windows", desktop2.find_top_windows)
@@ -1728,6 +1762,7 @@ def test_pywinauto_driver_rebind_preserves_initial_binding_mode_and_restored_han
         assert driver2._bound_handle == 800
         borrowed_first.closed = True
         desktop2.windows.pop(800, None)
+        other_pre.visible = True
         with pytest.raises(RuntimeError, match="No visible top-level window matched"):
             driver2._require_window()
         # Once a verified post-launch window opens, re-resolution switches to it cleanly and closes only that new handle.
@@ -1765,7 +1800,7 @@ def test_pywinauto_driver_pending_disabled_post_launch_window_blocks_borrowing_a
             new_win_holder["ready"] = True
 
     desktop.on_start = on_start
-    driver = _pywinauto.PywinautoWindowsDriver(app_path=edge_exe)
+    driver = _pywinauto.PywinautoWindowsDriver(app_path=edge_exe, window_title_re=".*Edge")
     orig_try_connect = driver._try_connect_window_handle
 
     def gated_try_connect(app_cls, handle: int, *, wait_for: str):
@@ -1806,7 +1841,7 @@ def test_pywinauto_driver_pending_disabled_post_launch_window_blocks_borrowing_a
             desktop_hidden.active_handle = 711
 
     desktop_hidden.on_start = on_start_hidden
-    driver_hidden = _pywinauto.PywinautoWindowsDriver(app_path=edge_exe)
+    driver_hidden = _pywinauto.PywinautoWindowsDriver(app_path=edge_exe, window_title_re=".*Edge")
     monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now_hidden["t"], sleep=sleep_hidden))
     monkeypatch.setattr(driver_hidden, "_application_cls", desktop_hidden.make_app_cls)
     monkeypatch.setattr(driver_hidden, "_list_top_windows", desktop_hidden.find_top_windows)
@@ -1822,7 +1857,7 @@ def test_pywinauto_driver_pending_disabled_post_launch_window_blocks_borrowing_a
     finally:
         driver_hidden.close()
 
-    # Case C: Failed process enumeration + pywinauto is_process_running() returning False on OpenProcess PermissionError must NOT authorize borrowing.
+    # Case C: Unavailable process metadata cannot prevent borrowing or grant teardown authority.
     desktop_alive = _make_fake_windows_desktop()
     res_alive = desktop_alive.add_process(edge_exe, pid=500)
     restored_alive = desktop_alive.add_window(res_alive, "Restored Old - Microsoft Edge", handle=900, visible=False)
@@ -1840,23 +1875,24 @@ def test_pywinauto_driver_pending_disabled_post_launch_window_blocks_borrowing_a
 
     now_alive = {"t": 50.0}
     desktop_alive.on_start = on_start_alive
-    driver_alive = _pywinauto.PywinautoWindowsDriver(app_path=edge_exe)
+    driver_alive = _pywinauto.PywinautoWindowsDriver(app_path=edge_exe, window_title_re=".*Edge")
     monkeypatch.setattr(_pywinauto, "WINDOW_READY_TIMEOUT_SECONDS", 2.0)
     monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now_alive["t"], sleep=lambda s: now_alive.__setitem__("t", now_alive["t"] + s)))
     monkeypatch.setattr(driver_alive, "_application_cls", lambda: AccessDeniedApp)
     monkeypatch.setattr(driver_alive, "_list_top_windows", desktop_alive.find_top_windows)
     monkeypatch.setattr(driver_alive, "_list_process_ids", list)
-    monkeypatch.setattr(driver_alive, "_query_win32_process_exited", lambda _pid: None)
     monkeypatch.setattr(driver_alive, "_process_executable_path", desktop_alive.process_executable)
     try:
-        with pytest.raises(TimeoutError):
-            driver_alive.launch_app(WindowsLaunchAppParams())
-        assert driver_alive._bound_handle is None
+        assert driver_alive.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+        assert driver_alive._bound_handle == 900
+        assert now_alive["t"] >= 51.0
     finally:
         driver_alive.close()
+    assert not restored_alive.closed
+    assert not any(e[0] in {"kill_process", "close_window"} for e in desktop_alive.events)
 
 
-def test_pywinauto_driver_isolated_profile_rejects_host_frame_backed_by_resident_pid(monkeypatch) -> None:
+def test_pywinauto_driver_profile_flag_does_not_authenticate_or_filter_host_frames_and_ambiguity(monkeypatch) -> None:
     from types import SimpleNamespace
 
     from fsq_agent.drivers.windows import _pywinauto
@@ -1870,8 +1906,7 @@ def test_pywinauto_driver_isolated_profile_rejects_host_frame_backed_by_resident
     post_launch_helper_Holder: dict[str, int] = {}
 
     def on_start(d, _cmd: str) -> int:
-        # Frame 950 has resident_pid (whose path becomes unreadable post-launch) AND an unrelated new helper child PID:
-        # neither matched_new_pid nor title_fallback may admit it!
+        # Backing PID availability does not participate in the common title selector.
         desktop.processes[resident_pid]["accessible"] = False
         post_launch_helper_Holder["pid"] = d.add_process(helper_exe, pid=610, alive=True)
         d.add_window(host_pid, "Hosted Browser", handle=950, visible=True, active=True)
@@ -1890,20 +1925,14 @@ def test_pywinauto_driver_isolated_profile_rejects_host_frame_backed_by_resident
     monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
     monkeypatch.setattr(driver, "_list_process_ids", desktop.list_pids)
     monkeypatch.setattr(driver, "_process_executable_path", desktop.process_executable)
-    monkeypatch.setattr(
-        driver,
-        "_host_frame_core_window_pids",
-        lambda hwnd: [resident_pid, post_launch_helper_Holder["pid"]] if hwnd == 950 else [],
-    )
     try:
-        with pytest.raises(TimeoutError):
-            driver.launch_app(WindowsLaunchAppParams())
-        assert driver._bound_handle is None
+        assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+        assert driver._bound_handle == 950
     finally:
         driver.close()
 
     # Inverse transition: pre-launch resident PID path unreadable during snapshot (only in _pre_existing_all_pids),
-    # then readable during launch — must STILL be rejected for both direct and host-frame windows under --user-data-dir.
+    # then readable during launch: both direct and host-frame matches count toward ambiguity.
     desktop_inv = _make_fake_windows_desktop()
     inv_res_pid = desktop_inv.add_process(app_exe, pid=305, accessible=False)
     inv_host_pid = desktop_inv.add_process(host_exe, pid=605)
@@ -1927,16 +1956,15 @@ def test_pywinauto_driver_isolated_profile_rejects_host_frame_backed_by_resident
     monkeypatch.setattr(driver_inv, "_list_top_windows", desktop_inv.find_top_windows)
     monkeypatch.setattr(driver_inv, "_list_process_ids", desktop_inv.list_pids)
     monkeypatch.setattr(driver_inv, "_process_executable_path", desktop_inv.process_executable)
-    monkeypatch.setattr(driver_inv, "_host_frame_core_window_pids", lambda hwnd: [inv_res_pid] if hwnd == 952 else [])
     try:
-        with pytest.raises(TimeoutError):
+        with pytest.raises(TimeoutError, match="Ambiguous"):
             driver_inv.launch_app(WindowsLaunchAppParams())
         assert driver_inv._bound_handle is None
     finally:
         driver_inv.close()
 
 
-def test_pywinauto_driver_multi_candidate_nonblocking_probe_and_direct_priority(monkeypatch) -> None:
+def test_pywinauto_driver_multi_candidate_nonblocking_probe_and_no_host_frame_priority(monkeypatch) -> None:
     from types import SimpleNamespace
 
     from fsq_agent.drivers.windows import _pywinauto
@@ -1955,7 +1983,7 @@ def test_pywinauto_driver_multi_candidate_nonblocking_probe_and_direct_priority(
         return pid
 
     desktop_ready.on_start = on_start_ready
-    driver_ready = _pywinauto.PywinautoWindowsDriver(app_path=app_exe)
+    driver_ready = _pywinauto.PywinautoWindowsDriver(app_path=app_exe, window_title_re=".*")
     orig_ready_connect = driver_ready._try_connect_window_handle
 
     def unready_prefix_connect(app_cls, handle: int, *, wait_for: str):
@@ -1979,7 +2007,7 @@ def test_pywinauto_driver_multi_candidate_nonblocking_probe_and_direct_priority(
     finally:
         driver_ready.close()
 
-    # 2. Direct window appearing during host_frame probe still takes priority over host_frame fallback.
+    # 2. Direct and hosted windows use identical rules: two ready matches are ambiguous.
     desktop_prio = _make_fake_windows_desktop()
     host_exe = r"C:\Windows\System32\ApplicationFrameHost.exe"
     prio_host_pid = desktop_prio.add_process(host_exe, pid=630)
@@ -1989,12 +2017,12 @@ def test_pywinauto_driver_multi_candidate_nonblocking_probe_and_direct_priority(
     def on_start_prio(d, _cmd: str) -> int:
         pid = d.add_process(app_exe, pid=370, alive=True)
         prio_state["pid"] = pid
-        prio_state["hidden_direct"] = d.add_window(pid, "Direct Main", handle=940, visible=False, active=False)
+        prio_state["hidden_direct"] = d.add_window(pid, "Direct Main", handle=940, visible=True, active=False)
         d.add_window(prio_host_pid, "Fallback Hosted Window", handle=949, visible=True, active=True)
         return pid
 
     desktop_prio.on_start = on_start_prio
-    driver_prio = _pywinauto.PywinautoWindowsDriver(app_path=app_exe)
+    driver_prio = _pywinauto.PywinautoWindowsDriver(app_path=app_exe, window_title_re=".*")
     orig_prio_connect = driver_prio._try_connect_window_handle
 
     def prio_connect(app_cls, handle: int, *, wait_for: str):
@@ -2009,12 +2037,12 @@ def test_pywinauto_driver_multi_candidate_nonblocking_probe_and_direct_priority(
     monkeypatch.setattr(driver_prio, "_list_top_windows", desktop_prio.find_top_windows)
     monkeypatch.setattr(driver_prio, "_list_process_ids", desktop_prio.list_pids)
     monkeypatch.setattr(driver_prio, "_process_executable_path", desktop_prio.process_executable)
-    monkeypatch.setattr(driver_prio, "_host_frame_core_window_pids", lambda hwnd: [370] if hwnd == 949 else [])
     monkeypatch.setattr(driver_prio, "_try_connect_window_handle", prio_connect)
     try:
-        assert driver_prio.launch_app(WindowsLaunchAppParams())["status"] == "passed"
-        assert driver_prio._bound_handle == 940
-        assert driver_prio._owns_process is True
+        with pytest.raises(TimeoutError, match="Ambiguous"):
+            driver_prio.launch_app(WindowsLaunchAppParams())
+        assert driver_prio._bound_handle is None
+        assert driver_prio._owns_process is False
     finally:
         driver_prio.close()
 
@@ -2037,7 +2065,7 @@ def test_pywinauto_driver_win32_backend_binds_newly_launched_minimized_window_an
         desktop.active_handle = 980
 
     desktop.on_start = on_start
-    driver = _pywinauto.PywinautoWindowsDriver(app_path=app_exe, backend_kind="win32")
+    driver = _pywinauto.PywinautoWindowsDriver(app_path=app_exe, backend_kind="win32", window_title_re="Minimized Win32 Launch")
     monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
     monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
     monkeypatch.setattr(driver, "_list_process_ids", desktop.list_pids)
@@ -2080,6 +2108,8 @@ def test_pywinauto_driver_try_connect_window_handle_nonblocking_and_preserves_wi
             return self._enabled
 
     def fake_find_element(**kwargs: Any):
+        assert "app" not in kwargs
+        assert "process" not in kwargs
         target_handle = kwargs.get("handle")
         if target_handle == 7777:
             raise pywinauto_fw.ElementNotFoundError({"handle": 7777})
@@ -2091,13 +2121,15 @@ def test_pywinauto_driver_try_connect_window_handle_nonblocking_and_preserves_wi
     class _NativeSpecApp:
         def __init__(self, backend: str = "uia") -> None:
             self.backend_name = backend
-            self.process = 4242
+            self.process = 0
 
         def connect(self, **_kwargs: Any) -> "_NativeSpecApp":
             return self
 
         def window(self, **kwargs: Any):
-            spec = pywinauto_app.WindowSpecification({"handle": kwargs["handle"], "backend": self.backend_name})
+            # Application.window normally includes app/process criteria. These must
+            # not reintroduce a PID filter when probing an explicit native handle.
+            spec = pywinauto_app.WindowSpecification({"handle": kwargs["handle"], "backend": self.backend_name, "app": self})
             monkeypatch.setattr(spec.backend, "generic_wrapper_class", lambda elem: _FakeWrapper(elem.handle))
             return spec
 
@@ -2107,6 +2139,8 @@ def test_pywinauto_driver_try_connect_window_handle_nonblocking_and_preserves_wi
 
     driver_fast = PywinautoWindowsDriver(app_path=r"C:\Apps\Demo\demo.exe")
     driver_slow = PywinautoWindowsDriver(app_path=r"C:\Apps\Demo\demo.exe")
+    monkeypatch.setattr(driver_fast, "_window_specification_cls", lambda: pywinauto_app.WindowSpecification)
+    monkeypatch.setattr(driver_slow, "_window_specification_cls", lambda: pywinauto_app.WindowSpecification)
     try:
         # 1. Concurrent lock-free execution: slow probe on driver_slow (0.35s) must NOT block non-blocking probe on driver_fast.
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -2139,6 +2173,20 @@ def test_pywinauto_driver_try_connect_window_handle_nonblocking_and_preserves_wi
         assert isinstance(bound_spec, pywinauto_app.WindowSpecification)
         child_spec = driver_fast._child_window(window=bound_spec, auto_id="SearchBox", control_type="Edit")
         assert isinstance(child_spec, pywinauto_app.WindowSpecification)
+        assert bound_spec.app is None
+        assert "app" not in child_spec.criteria[0]
+        assert "process" not in child_spec.criteria[0]
+        process_spec = pywinauto_app.WindowSpecification({"handle": 9999, "backend": "uia", "process": 0})
+        driver_fast._check_window_ready(process_spec, "exists visible enabled")
+
+        class _PidUnavailableApp(_NativeSpecApp):
+            def connect(self, **_kwargs: Any):
+                raise PermissionError("native PID lookup unavailable")
+
+        pidless = driver_fast._try_connect_window_handle(_PidUnavailableApp, 9999, wait_for="exists visible enabled")
+        assert pidless is not None
+        assert isinstance(pidless[1], pywinauto_app.WindowSpecification)
+        assert pidless[1].app is None
 
         # 3. Title-re WindowSpecification on a hidden/minimized window does NOT fall into pywinauto's 5s wrapper_object() wait.
         hidden_calls: list[dict[str, Any]] = []
@@ -2181,7 +2229,7 @@ def test_pywinauto_driver_cleanup_surfaces_disposal_failure_and_keeps_executor_c
 
     desktop = _make_fake_windows_desktop()
     notepad_exe = r"C:\Windows\System32\notepad.exe"
-    driver = PywinautoWindowsDriver(app_path=notepad_exe)
+    driver = PywinautoWindowsDriver(app_path=notepad_exe, window_title_re="Launched Window")
     monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
     monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
     monkeypatch.setattr(driver, "_list_process_ids", desktop.list_pids)

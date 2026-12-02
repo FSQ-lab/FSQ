@@ -1,0 +1,93 @@
+{
+  "policy": "related_apps_and_chrome_profile_prefix/v1",
+  "profile_directory": "C:\\Users\\WDAGUtilityAccount\\waa-chrome-profile",
+  "profile_name": "Default",
+  "instruction_prefix": "Benchmark environment: Chrome setup has prepared the existing user-data directory {profile_directory}, profile Default. Complete the task in this same profile and preserve its prepared tabs, history, cookies, account state, and settings except for changes explicitly requested by the original task. Do not create another user-data directory or profile, switch profiles, or use Guest or Incognito to work around a launch or window-selection failure. Prefer the already prepared Chrome window. If launching or relaunching Chrome is necessary, keep --user-data-dir={profile_directory} and --profile-directory=Default; --new-window is allowed only with this same profile. If this environment cannot be reached, report the failure rather than substituting a clean profile.",
+  "cases": {
+    "06fe7178-4491-4589-810f-2e2bc9502122-wos": {
+      "source_sha256": "b0fc0e2593ea430707ce25546a890436227389d5d9dc446cca3328bf94331d48",
+      "task": "Restore the last closed tab",
+      "reason": "The closed tab and session history belong to the profile prepared by setup."
+    },
+    "7a5a7856-f1b6-42a4-ade9-1ca81ca0f263-wos": {
+      "source_sha256": "92cfbc90c53ec32926bb8dcfeb9fa6b2eced642011ee917e6349509fed9d8a60",
+      "task": "Bookmark the current page",
+      "reason": "The prepared page and the evaluated Bookmarks file must belong to the same profile."
+    },
+    "b070486d-e161-459b-aa2b-ef442d973b92-wos": {
+      "source_sha256": "deafcc531803d0d854588d7f35577ce603d98cfc5afee12affab5eb1ba624aeb",
+      "task": "Show Tamiflu side effects",
+      "reason": "The task starts from a prepared browser page and its active-tab/CDP context."
+    },
+    "e1e75309-3ddb-4d09-92ec-de869c928143-wos": {
+      "source_sha256": "0e291cf4917ca490785e2df641bada7cbd77ede1fe83ac4ecf1ff7e14e894a41",
+      "task": "Save the current page as a desktop PDF",
+      "reason": "A replacement profile loses the prepared page that must be exported."
+    },
+    "7b6c7e24-c58a-49fc-a5bb-d57b80e5b4c3-wos": {
+      "source_sha256": "220b90c74c0486ffd38dbe417e350eb147eb18d6b2c1003212319cbbb2acb85a",
+      "task": "Remove Amazon tracking data",
+      "reason": "The requested deletion and the evaluated Cookies database must refer to the prepared profile."
+    },
+    "82bc8d6a-36eb-4d2d-8801-ef714fb1e55a-wos": {
+      "source_sha256": "55e0ace5720b05d2e471047cd1f7d500c2a4864029cfe3ecf8870e7a0deaf45f",
+      "task": "Find a Mumbai to Stockholm flight",
+      "reason": "The search must continue in the prepared browser and active-tab/CDP context."
+    },
+    "bb5e4c0d-f964-439c-97b6-bdb9747de3f4-wos": {
+      "source_sha256": "b11c98a1b16ed1367b817622168f7a7533dc73fbb2f008abb2f1b255588177a4",
+      "task": "Set Bing as the default search engine",
+      "reason": "The search setting is evaluated in the prepared profile Preferences."
+    },
+    "121ba48f-9e17-48ce-9bc6-a4fb17a7ebba-wos": {
+      "source_sha256": "62811b372f3559c297918963ce1bd0adebb5aa794c084b821a78ebe61b24c8ff",
+      "task": "Add the Dota 2 soundtrack to the Steam cart",
+      "reason": "The prepared Steam page, cookies and cart context must not be replaced by a clean profile."
+    },
+    "030eeff7-b492-4218-b312-701ec99ee0cc-wos": {
+      "source_sha256": "1aea109dfae0a641821fcb87c589d0395364263a76bfd24571ac61671c064afb",
+      "task": "Enable Do Not Track",
+      "reason": "The observed failure changed another profile while the evaluator read the prepared profile Preferences."
+    },
+    "44ee5668-ecd5-4366-a6ce-c1c9b8d4e938-wos": {
+      "source_sha256": "60e746d7c564e3364b2cb85059a6e3a353b037529cfe5ba2d89cecbde6892b13",
+      "task": "Delete YouTube browsing history",
+      "reason": "The seeded History database and the deletion must belong to the same profile."
+    },
+    "a96b564e-dbe9-42c3-9ccf-b4498073438a-wos": {
+      "source_sha256": "8dcb71d9d70ea40537b42fe79c6b3c7bfef765e2f8f98204abd8a5387606c1ad",
+      "task": "Open the Banter community discussion",
+      "reason": "The task continues from the prepared website/session and active-tab/CDP context."
+    },
+    "af630914-714e-4a24-a7bb-f9af687d3b91-wos": {
+      "source_sha256": "8276430f541cf2a31c678809b675464c622ee94c0d6cc45c971d210eb05c3113",
+      "task": "Set the largest default font size",
+      "reason": "Font preferences are evaluated in the prepared profile."
+    },
+    "99146c54-4f37-4ab8-9327-5f3291665e1e-wos": {
+      "source_sha256": "175b927a23bd7e23e82a173e868d568dae9d43a2fd10621ce004cf5546460233",
+      "task": "Delete site data when Chrome closes",
+      "reason": "The on-exit site-data setting must be changed in the profile inspected by the evaluator."
+    },
+    "2ae9ba84-3a0d-4d4c-8338-3a1478dc5fe3-wos": {
+      "source_sha256": "5194b61df342cf8179abb79d24444b4eaae843368d31cb51e96ff200e2b8f5e1",
+      "task": "Rename the Chrome profile to Thomas",
+      "reason": "Rename the existing evaluated profile rather than creating or switching to a different profile."
+    },
+    "9656a811-9b5b-4ddf-99c7-5117bcef0626-wos": {
+      "source_sha256": "11c98f99870772dd69a5b81095adcc9172332265bd0817805d71c571fd274965",
+      "task": "Enable the unsafe-site warning feature",
+      "reason": "The safety preference must be changed in the profile inspected by the evaluator."
+    },
+    "480bcfea-d68f-4aaa-a0a9-2589ef319381-wos": {
+      "source_sha256": "c52f2fce96f7f0c9f375dd20503601ba6427a22393a8bea661ee9085af85fb1b",
+      "task": "Enable the performance metrics heads-up display",
+      "reason": "Browser experiments and restart behavior must remain in the prepared user-data directory."
+    },
+    "35253b65-1c19-4304-8aa4-6884b8218fc0-wos": {
+      "source_sha256": "8910368fb7f1d5a54e5594e978e932fe2814379effa4064f3d2d9da25ef7c618",
+      "task": "Create a desktop shortcut for the current site",
+      "reason": "The shortcut must reference the prepared current page, not a clean replacement browser session."
+    }
+  }
+}

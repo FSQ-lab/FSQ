@@ -17,12 +17,29 @@ Can you make my computer bring back the last tab I shut down?
 但**实际传给 FSQ 的 goal 已增加上下文，不再声称等于原始指令**。这不是核心 API 的
 独立应用参数，也不保证模型一定消除歧义。未知应用或多个不同相关应用明确报错，不猜入口。
 每 case 的 `goal_context` 同时记录原始 related_apps、规范应用名、原始指令和提交 goal；
-run manifest 标记 `execution_goal_policy=related_apps_context_prefix/v1`。
+基础策略为 `related_apps_context_prefix/v1`；Chrome 的新增 profile 上下文见下节。
 应用 HTML/JSON 展示执行口径和两份目标；混合新旧口径不计算整体应用均分。
 旧报告保持原始指令口径，不回填或改造历史分数。
 恢复标签页 case 的单项实测已验证此前缀可通过该次应用选择阶段，但不代表任务通过。
 按用户要求，2026-12-01 的旧 Chrome 批次、诊断和单项验证记录已删除；
 Chrome 后续从全新的增强口径批次生成报告，不混入旧分数。
+
+## Chrome case profile 约束（2026-12-02 起）
+
+已检查全部 17 条 Chrome case，在 eval 本地增加任务说明覆盖，不修改 WAA 原始文件、
+setup JSON 或评分规则。说明明确使用 setup 已准备的 profile；启动失败时不能通过
+新建 profile、Guest 或 Incognito 替代原环境。确需重新启动时保留同一个
+`--user-data-dir` 和 `--profile-directory=Default`。
+
+- [逐条修改说明](CASE_ADAPTATIONS.md)：17 个 case ID、任务、修改点和修改原因。
+- [本地覆盖清单](chrome_case_overrides.json)：原文件 SHA256、通用英文说明和逐条原因。
+- 新策略为 `related_apps_and_chrome_profile_prefix/v1`；
+  非 Chrome 的原指令处理方式保持不变。
+- runner 预检原始文件哈希；guest 验证指定 profile 与默认 getter 路径指向同一目录。
+  实际提交的完整 goal、适配说明及覆盖文件哈希保存在每条 `goal_context`。
+- 报告使用每条 case 的实际策略，混合新旧口径不输出完整应用均分。
+  这是指令层约束，不是 FSQ 技术层锁定；
+  后续用户授权的单条实测结果见 [修改说明](CASE_ADAPTATIONS.md)。
 
 ## 每个应用完成后的简报
 

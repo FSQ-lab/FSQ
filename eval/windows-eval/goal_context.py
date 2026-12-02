@@ -5,9 +5,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from pathlib import Path
 
 GOAL_POLICY = "related_apps_context_prefix/v1"
+CHROME_GOAL_POLICY = "related_apps_and_chrome_profile_prefix/v1"
+CHROME_OVERRIDES = Path(__file__).with_name("chrome_case_overrides.json")
 APPLICATIONS = {
     "chrome": "Google Chrome",
     "google_chrome": "Google Chrome",
@@ -27,7 +32,7 @@ APPLICATIONS = {
 }
 
 
-def build_goal_context(config):
+def build_goal_context(config, *, case_sha256=None):
     instruction = config["instruction"]
     related = config.get("related_apps")
     if not isinstance(instruction, str) or not instruction.strip():
@@ -44,10 +49,38 @@ def build_goal_context(config):
     if len(names) != 1:
         raise ValueError("Multiple distinct related_apps require an explicit entry-application decision")
     application = names[0]
-    return {
+    context = {
         "policy": GOAL_POLICY,
         "related_apps": list(related),
         "target_application": application,
         "original_instruction": instruction,
         "submitted_goal": f"Target application: {application}.\n\n{instruction}",
     }
+    if application == "Google Chrome" and "id" in config:
+        contents = CHROME_OVERRIDES.read_bytes()
+        overrides = json.loads(contents)
+        if overrides["policy"] != CHROME_GOAL_POLICY:
+            raise ValueError("Unsupported Chrome case override policy")
+        entry = overrides["cases"].get(config["id"])
+        if entry is None:
+            raise ValueError("Original Chrome case has no reviewed override")
+        if not isinstance(case_sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", case_sha256) or case_sha256.lower() != entry["source_sha256"]:
+            raise ValueError("Original Chrome case hash does not match the reviewed override")
+        prefix = overrides["instruction_prefix"].format(profile_directory=overrides["profile_directory"])
+        adapted = prefix + "\n\n" + instruction
+        context.update(
+            policy=CHROME_GOAL_POLICY,
+            profile_directory=overrides["profile_directory"],
+            profile_name=overrides["profile_name"],
+            adapted_instruction=adapted,
+            submitted_goal=f"Target application: {application}.\n\n{adapted}",
+            case_adaptation={
+                "manifest": CHROME_OVERRIDES.name,
+                "manifest_sha256": hashlib.sha256(contents).hexdigest(),
+                "case_id": config["id"],
+                "source_sha256": case_sha256.lower(),
+                "changes": ["instruction.profile_context"],
+                "reason": entry["reason"],
+            },
+        )
+    return context

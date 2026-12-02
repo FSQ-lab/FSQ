@@ -77,6 +77,31 @@ def test_html_does_not_execute_status_text(tmp_path):
     assert "<script>bad</script>" not in html and "&lt;script&gt;" in html
 
 
+def test_index_uses_actual_case_goal_policy_instead_of_legacy_run_policy(tmp_path):
+    from goal_context import CHROME_GOAL_POLICY, GOAL_POLICY
+
+    directory = tmp_path / "runs" / "20261202-chrome"
+    report = recorded_run(directory)
+    (directory / "notepad").rename(directory / "chrome")
+    report["execution_goal_policy"] = GOAL_POLICY
+    report["selected"][0]["domain"] = "chrome"
+    result = report["results"][0]
+    result["domain"] = "chrome"
+    result["goal_context"] = {
+        "policy": CHROME_GOAL_POLICY,
+        "target_application": "Google Chrome",
+        "original_instruction": "Original",
+        "submitted_goal": "Prepared profile context. Original",
+        "case_adaptation": {"manifest_sha256": "a" * 64},
+    }
+    save_report(directory, report)
+    summary = update_index(tmp_path)
+    assert summary["cases"][0]["execution_goal_policy"] == CHROME_GOAL_POLICY
+    app = next(app for app in summary["applications"] if app["domain"] == "chrome")
+    assert app["case_adaptation_manifests"] == ["a" * 64]
+    assert "profile" in app["goal_policy_display"]
+
+
 def test_auxiliary_paths_accept_new_and_legacy_but_not_external(tmp_path):
     runtime = tmp_path / ".runtime" / "snapshot"
     legacy = tmp_path / "output" / "snapshot"

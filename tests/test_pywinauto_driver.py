@@ -147,7 +147,7 @@ def test_launch_app_restores_iconic_hwnd_and_sets_focus_after_binding(monkeypatc
         def kill(self) -> None:
             events.append("app_kill")
 
-    driver = PywinautoWindowsDriver(app_path=exe_path)
+    driver = PywinautoWindowsDriver(app_path=exe_path, window_title_re="Demo")
     monkeypatch.setattr(driver, "_application_cls", lambda: _FakeApp)
     monkeypatch.setattr(driver, "_snapshot_pre_launch_state", lambda _norm: (set(), set(), set(), set()))
     monkeypatch.setattr(driver, "_list_top_windows", lambda **kwargs: [window])
@@ -1275,6 +1275,9 @@ def _make_uwp_fake_desktop() -> Any:
                     return self
 
                 def connect(self, **kwargs: Any) -> _FakeApp:
+                    if "process" in kwargs:
+                        self.process = int(kwargs["process"])
+                        return self
                     if "handle" in kwargs:
                         win = desktop.windows.get(int(kwargs["handle"]))
                         if win is None:
@@ -1300,7 +1303,7 @@ def _make_uwp_fake_desktop() -> Any:
     return _FakeDesktop()
 
 
-def test_pywinauto_driver_binds_uwp_host_frame_without_title_re_via_new_core_window_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pywinauto_driver_binds_uwp_host_frame_by_title_not_core_window_pid(monkeypatch: pytest.MonkeyPatch) -> None:
     desktop = _make_uwp_fake_desktop()
     calc_exe = r"C:\Windows\System32\calc.exe"
     calc_app_exe = r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator\CalculatorApp.exe"
@@ -1320,12 +1323,13 @@ def test_pywinauto_driver_binds_uwp_host_frame_without_title_re_via_new_core_win
         return stub_pid
 
     desktop.on_start = on_start
-    driver = PywinautoWindowsDriver(app_path=calc_exe, window_title_re=None)
+    driver = PywinautoWindowsDriver(app_path=calc_exe, window_title_re="计算器")
     monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
     monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
     monkeypatch.setattr(driver, "_list_process_ids", desktop.alive_pids)
     monkeypatch.setattr(driver, "_process_executable_path", desktop.process_executable)
-    monkeypatch.setattr(driver, "_host_frame_core_window_pids", lambda hwnd: list(core_window_pids.get(hwnd, [])))
+    monkeypatch.setattr(driver, "_window_specification_cls", lambda: lambda criteria: desktop.windows[criteria["handle"]])
+    monkeypatch.setattr(driver, "_window_process_id", lambda hwnd: desktop.windows[hwnd].process_id)
 
     try:
         assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
@@ -1338,11 +1342,514 @@ def test_pywinauto_driver_binds_uwp_host_frame_without_title_re_via_new_core_win
 
     assert desktop.processes[host_pid]["alive"] is True
     assert settings_win.closed is False
-    assert 902 not in desktop.windows
+    assert 902 in desktop.windows  # Generic hosting does not authenticate the target.
+
+
+@pytest.fixture
+def pid_free_session(monkeypatch: pytest.MonkeyPatch):
+    """All desktop, process, clock and activation operations stay in memory."""
+    desktop = _make_uwp_fake_desktop()
+    exe = r"C:\Apps\Demo\demo.exe"
+    desktop.add_process(r"C:\Windows\explorer.exe", pid=100)
+    driver = PywinautoWindowsDriver(app_path=exe, window_title_re="Demo")
+    now = [100.0]
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)))
+    monkeypatch.setattr(_pywinauto, "WINDOW_READY_TIMEOUT_SECONDS", 3.0)
+    monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
+    monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
+    monkeypatch.setattr(driver, "_list_process_ids", desktop.alive_pids)
+    monkeypatch.setattr(driver, "_process_executable_path", desktop.process_executable)
+    monkeypatch.setattr(driver, "_window_process_id", lambda hwnd: desktop.windows[hwnd].process_id if hwnd in desktop.windows else None)
+    monkeypatch.setattr(driver, "_window_handle_exists", lambda hwnd: hwnd in desktop.windows)
+    monkeypatch.setattr(driver, "_window_specification_cls", lambda: lambda criteria: desktop.windows[criteria["handle"]])
+    monkeypatch.setattr(driver, "_is_win32_window", lambda _hwnd: False)
+    monkeypatch.setattr(driver, "_process_creation_time", lambda pid: desktop.processes[pid].get("created", 1e20) if desktop.processes[pid]["alive"] else None)
+
+    def terminate(pid, _path, created):
+        current = driver._process_creation_time(pid)
+        if current is None:
+            raise PermissionError("creation identity unavailable")
+        if current != created:
+            return
+        app = desktop.make_app_cls()().connect(process=pid)
+        app.kill()
+
+    monkeypatch.setattr(driver, "_terminate_process_identity", terminate)
+    try:
+        yield desktop, driver, now, exe
+    finally:
+        driver.close()
+
+
+def test_cleanup_never_closes_unrelated_title_matched_hosted_app(pid_free_session) -> None:
+    desktop, driver, _now, exe = pid_free_session
+    desktop.add_process(r"C:\Windows\System32\ApplicationFrameHost.exe", pid=300)
+    desktop.add_process(r"C:\Apps\UnrelatedHostedApp.exe", pid=400)
+
+    def start(d, _cmd):
+        d.add_window(300, "Demo", handle=701)  # Actually belongs to the unrelated hosted app.
+        return d.add_process(exe, pid=200, alive=False)
+
+    desktop.on_start = start
+    assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+    assert driver._bound_handle == 701
+    driver.kill_app(_pywinauto.WindowsKillAppParams())
+    assert 701 in desktop.windows
+    assert not any(e[0] in {"kill_process", "close_window"} for e in desktop.events)
+
+
+@pytest.mark.parametrize("cleanup", ["kill_app", "close"])
+def test_owned_process_cleanup_survives_missing_bound_window(pid_free_session, cleanup: str) -> None:
+    desktop, driver, _now, exe = pid_free_session
+
+    def start(d, _cmd):
+        d.add_window(200, "Demo", handle=701)
+        return d.add_process(exe, pid=200)
+
+    desktop.on_start = start
+    assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+    assert driver._owns_process
+    desktop.windows.pop(701)
+    if cleanup == "close":
+        driver.close()
+    else:
+        driver.kill_app(_pywinauto.WindowsKillAppParams())
+    assert ("kill_process", 200) in desktop.events
+    assert not desktop.processes[200]["alive"]
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_launch_readiness_failure_cleans_only_independently_verified_process(pid_free_session, monkeypatch: pytest.MonkeyPatch, verified: bool) -> None:
+    desktop, driver, _now, exe = pid_free_session
+    desktop.on_start = lambda d, _cmd: d.add_process(exe, pid=200)
+    if not verified:
+        monkeypatch.setattr(driver, "_process_creation_time", lambda _pid: None)
+    with pytest.raises(TimeoutError, match="title_re='Demo'"):
+        driver.launch_app(WindowsLaunchAppParams())
+    assert desktop.processes[200]["alive"] is not verified
+    assert [e for e in desktop.events if e[0] == "kill_process"] == ([("kill_process", 200)] if verified else [])
+
+
+@pytest.mark.parametrize("identity", ["reused_pid", "unavailable", "predates_launch"])
+def test_process_cleanup_requires_original_creation_identity(pid_free_session, monkeypatch: pytest.MonkeyPatch, identity: str) -> None:
+    desktop, driver, _now, exe = pid_free_session
+
+    def start(d, _cmd):
+        d.add_window(200, "Demo", handle=701)
+        return d.add_process(exe, pid=200)
+
+    desktop.on_start = start
+    if identity == "predates_launch":
+        monkeypatch.setattr(driver, "_process_creation_time", lambda _pid: 1.0)
+    assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+    desktop.windows.pop(701)
+    if identity == "reused_pid":
+        desktop.processes[200]["created"] = 2e20
+    elif identity == "unavailable":
+        monkeypatch.setattr(driver, "_process_creation_time", lambda _pid: None)
+    if identity == "unavailable":
+        with pytest.raises(PermissionError, match="identity unavailable"):
+            driver.close()
+        assert driver._cleanup_process_identity is not None
+        # Restore metadata only after checking the failed cleanup retained ownership.
+        monkeypatch.setattr(driver, "_process_creation_time", lambda _pid: 1e20)
+    else:
+        driver.close()
+    assert desktop.processes[200]["alive"]
+    assert not any(e[0] in {"kill_process", "close_window"} for e in desktop.events)
+
+
+def test_failed_owned_process_cleanup_retains_identity_for_retry(pid_free_session, monkeypatch: pytest.MonkeyPatch) -> None:
+    desktop, driver, _now, exe = pid_free_session
+    desktop.on_start = lambda d, _cmd: d.add_process(exe, pid=200)
+    terminate = driver._terminate_process_identity
+    monkeypatch.setattr(driver, "_terminate_process_identity", lambda *args: (_ for _ in ()).throw(PermissionError("termination denied")))
+    with pytest.raises(TimeoutError):
+        driver.launch_app(WindowsLaunchAppParams())
+    assert driver._launched
+    assert driver._owns_process
+    assert desktop.processes[200]["alive"]
+    monkeypatch.setattr(driver, "_terminate_process_identity", terminate)
+    driver.kill_app(_pywinauto.WindowsKillAppParams())
+    assert not desktop.processes[200]["alive"]
+
+
+@pytest.mark.parametrize("scenario", ["verified", "reused_pid", "different_executable", "metadata_denied", "gone", "open_denied", "timeout"])
+def test_native_process_termination_revalidates_same_handle_without_host_calls(monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
+    import sys
+
+    events = []
+    handle = object()
+    exe = r"C:\Apps\Demo\demo.exe"
+
+    def open_process(flags, inherit, pid):
+        assert flags == 0x1000 | 0x0001 | 0x00100000
+        assert inherit is False
+        assert pid == 200
+        if scenario in {"gone", "open_denied"}:
+            exc = OSError("native open failure")
+            exc.winerror = 87 if scenario == "gone" else 5
+            raise exc
+        return handle
+
+    def times(candidate):
+        assert candidate is handle
+        if scenario == "metadata_denied":
+            raise PermissionError("metadata denied")
+        return {"CreationTime": SimpleNamespace(timestamp=lambda: 101.0 if scenario == "reused_pid" else 100.0)}
+
+    def path(candidate, module):
+        assert candidate is handle
+        assert module == 0
+        return r"C:\Apps\Other.exe" if scenario == "different_executable" else exe
+
+    def terminate(candidate, exit_code):
+        assert candidate is handle
+        assert exit_code == 0
+        events.append("terminate")
+
+    def close(candidate):
+        assert candidate is handle
+        events.append("close")
+
+    def wait(candidate, timeout):
+        assert candidate is handle
+        assert timeout == 5000
+        return 258 if scenario == "timeout" else 0
+
+    monkeypatch.setitem(sys.modules, "win32api", SimpleNamespace(OpenProcess=open_process, TerminateProcess=terminate, CloseHandle=close))
+    monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(GetProcessTimes=times, GetModuleFileNameEx=path))
+    monkeypatch.setitem(sys.modules, "win32event", SimpleNamespace(WaitForSingleObject=wait, WAIT_OBJECT_0=0))
+    driver = PywinautoWindowsDriver()
+    try:
+        if scenario in {"metadata_denied", "open_denied", "timeout"}:
+            with pytest.raises((OSError, RuntimeError)):
+                driver._terminate_process_identity(200, _pywinauto._normalize_windows_executable_path(exe), 100.0)
+        else:
+            driver._terminate_process_identity(200, _pywinauto._normalize_windows_executable_path(exe), 100.0)
+    finally:
+        driver.close()
+    assert ("terminate" in events) is (scenario in {"verified", "timeout"})
+    assert ("close" in events) is (scenario not in {"gone", "open_denied"})
+
+
+@pytest.mark.parametrize("title", [None, "", "  "])
+def test_pid_free_launch_requires_title_before_backend_or_start(monkeypatch: pytest.MonkeyPatch, title: str | None) -> None:
+    driver = PywinautoWindowsDriver(app_path=r"C:\Apps\Demo.exe", window_title_re=title)
+    monkeypatch.setattr(driver, "_application_cls", lambda: pytest.fail("backend accessed before configuration check"))
+    try:
+        result = driver.launch_app(WindowsLaunchAppParams())
+        assert result["status"] == "failed"
+        assert result["failure_category"] == "configuration_error"
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize("pid_lookup", ["none", "raises", "foreign", "owned"])
+@pytest.mark.parametrize("backend", ["uia", "win32"])
+def test_pid_free_binding_does_not_require_pid_or_executable_identity(pid_free_session, monkeypatch: pytest.MonkeyPatch, pid_lookup: str, backend: str) -> None:
+    desktop, driver, _now, exe = pid_free_session
+    driver.backend_kind = backend
+
+    def start(d, _cmd):
+        d.add_process(exe, pid=200)
+        d.add_window(0, "Demo", handle=701)
+        return 200
+
+    def native_pid(_hwnd):
+        if pid_lookup == "raises":
+            raise PermissionError("PID inspection unavailable")
+        return {"none": None, "foreign": 100, "owned": 200}[pid_lookup]
+
+    desktop.on_start = start
+    monkeypatch.setattr(driver, "_window_process_id", native_pid)
+    assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+    assert driver._bound_handle == 701
+    driver.press_key(WindowsPressKeyParams(key="1"))
+    assert ("type_keys", 701, 0, "1") in desktop.events
+    if pid_lookup == "owned":
+        driver.close()
+    else:
+        with pytest.raises(RuntimeError, match="cleanup is incomplete"):
+            driver.close()
+        assert driver._cleanup_process_identity is not None
+    # Native identity, not Application.process (UIA 0), is cleanup authority.
+    assert [event for event in desktop.events if event[0] == "kill_process"] == ([("kill_process", 200)] if pid_lookup == "owned" else [])
+    assert not any(event[0] == "close_window" for event in desktop.events)
+    if pid_lookup != "owned":
+        # Release only the fake window; fixture cleanup can then use independent
+        # process proof without manufacturing window attribution.
+        desktop.windows.pop(701)
+
+
+@pytest.mark.parametrize("launch_args", [[], ["--user-data-dir=C:\\Temp\\profile"], ["--USER-DATA-DIR", "C:\\Temp\\profile"]])
+@pytest.mark.parametrize("launcher_alive", [True, False])
+def test_pid_free_borrows_unique_visible_window_after_grace_without_launcher_exit(pid_free_session, launch_args, launcher_alive) -> None:
+    desktop, driver, now, exe = pid_free_session
+    desktop.add_process(exe, pid=300)
+    borrowed = desktop.add_window(300, "Demo", handle=700)
+    driver.launch_args = launch_args
+    desktop.on_start = lambda d, _cmd: d.add_process(exe, pid=200, alive=launcher_alive)
+    assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+    assert now[0] >= 101.5
+    assert driver._bound_handle == 700
+    assert driver._session_binding_mode == "borrowed"
+    driver.kill_app(_pywinauto.WindowsKillAppParams())
+    driver.close()
+    assert not borrowed.closed
+    assert desktop.processes[300]["alive"]
+    assert not any(event[0] in {"kill_process", "close_window"} for event in desktop.events)
+
+
+@pytest.mark.parametrize("flag", ["--NEW-WINDOW", "--New-Window=true"])
+def test_pid_free_new_window_flag_never_borrows(pid_free_session, flag: str) -> None:
+    desktop, driver, _now, exe = pid_free_session
+    desktop.add_process(exe, pid=300)
+    borrowed = desktop.add_window(300, "Demo", handle=700)
+    desktop.on_start = lambda d, _cmd: d.add_process(exe, pid=200, alive=False)
+    with pytest.raises(TimeoutError, match="title_re='Demo'"):
+        driver.launch_app(WindowsLaunchAppParams(extra_args=[flag]))
+    assert not borrowed.closed
+    assert not any(event[0] in {"kill_process", "close_window"} for event in desktop.events)
+
+
+@pytest.mark.parametrize("pre_existing", [False, True])
+def test_pid_free_multiple_ready_handles_are_ambiguous(pid_free_session, pre_existing: bool) -> None:
+    desktop, driver, _now, exe = pid_free_session
+    desktop.add_process(exe, pid=300)
+
+    def add_matches():
+        desktop.add_window(300, "Demo A", handle=701)
+        desktop.add_window(300, "Demo B", handle=702)
+
+    if pre_existing:
+        add_matches()
+
+    def start(d, _cmd):
+        if not pre_existing:
+            add_matches()
+        return d.add_process(exe, pid=200, alive=False)
+
+    desktop.on_start = start
+    with pytest.raises(TimeoutError, match=r"[Aa]mbiguous"):
+        driver.launch_app(WindowsLaunchAppParams())
+    assert driver._bound_handle is None
+    assert not any(event[0] in {"set_focus", "kill_process", "close_window"} for event in desktop.events)
+
+
+def test_pid_free_deduplicates_hwnd_and_new_match_beats_existing(pid_free_session, monkeypatch: pytest.MonkeyPatch) -> None:
+    desktop, driver, now, exe = pid_free_session
+    desktop.add_process(exe, pid=300)
+    old = desktop.add_window(300, "Demo Old", handle=700)
+
+    def start(d, _cmd):
+        d.add_window(300, "Demo New", handle=701)
+        return d.add_process(exe, pid=200, alive=False)
+
+    desktop.on_start = start
+    monkeypatch.setattr(driver, "_list_top_windows", lambda **query: desktop.find_top_windows(**query) * 2)
+    assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+    assert now[0] == 100.0
+    assert driver._bound_handle == 701
+    driver.close()
+    assert not old.closed
+    assert ("close_window", 701, 300) in desktop.events
+    assert desktop.processes[300]["alive"]
+
+
+@pytest.mark.parametrize("cleanup", ["kill_app", "close"])
+@pytest.mark.parametrize("identity_change", ["pid", "path", "unavailable", "unavailable_path", "missing_window_identity"])
+def test_pid_free_cleanup_rechecks_native_identity(pid_free_session, monkeypatch: pytest.MonkeyPatch, identity_change: str, cleanup: str) -> None:
+    desktop, driver, _now, exe = pid_free_session
+
+    def start(d, _cmd):
+        d.add_window(200, "Demo", handle=701)
+        return d.add_process(exe, pid=200)
+
+    desktop.on_start = start
+    assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+    process_identity = driver._cleanup_process_identity
+    window_identity = driver._cleanup_window_identity
+    assert process_identity is not None
+    if identity_change == "pid":
+        monkeypatch.setattr(driver, "_window_process_id", lambda _hwnd: 100)
+    elif identity_change == "path":
+        desktop.processes[200]["exe"] = r"C:\Apps\Other.exe"
+    elif identity_change == "unavailable":
+        monkeypatch.setattr(driver, "_window_process_id", lambda _hwnd: None)
+    elif identity_change == "unavailable_path":
+        monkeypatch.setattr(driver, "_process_executable_path", lambda _pid: None)
+    else:
+        driver._cleanup_window_identity = None
+    if cleanup == "close":
+        with pytest.raises(RuntimeError, match="cleanup is incomplete"):
+            driver.close()
+    else:
+        with pytest.raises(RuntimeError, match="cleanup is incomplete"):
+            driver.kill_app(_pywinauto.WindowsKillAppParams())
+    assert desktop.processes[200]["alive"]
+    assert not any(event[0] in {"kill_process", "close_window"} for event in desktop.events)
+    assert driver._launched
+    assert driver._owns_process
+    assert driver._cleanup_process_identity == process_identity
+    monkeypatch.setattr(driver, "_window_process_id", lambda hwnd: desktop.windows[hwnd].process_id)
+    monkeypatch.setattr(driver, "_process_executable_path", desktop.process_executable)
+    desktop.processes[200]["exe"] = exe
+    driver._cleanup_window_identity = window_identity
+    assert driver.kill_app(_pywinauto.WindowsKillAppParams())["status"] == "passed"
+    assert not desktop.processes[200]["alive"]
+    assert driver._cleanup_process_identity is None
+
+
+@pytest.mark.parametrize("metadata", ["verified", "no_native_pid", "no_process_path", "no_process_enumeration"])
+def test_pid_free_windowless_resident_process_never_becomes_owned(pid_free_session, monkeypatch: pytest.MonkeyPatch, metadata: str) -> None:
+    desktop, driver, _now, exe = pid_free_session
+    desktop.add_process(exe, pid=300)
+
+    def start(d, _cmd):
+        d.add_window(300, "Demo", handle=701)
+        # A launcher may report an already running process; start() is not ownership.
+        return 300
+
+    desktop.on_start = start
+    if metadata == "no_native_pid":
+        monkeypatch.setattr(driver, "_window_process_id", lambda _hwnd: None)
+    elif metadata == "no_process_path":
+        monkeypatch.setattr(driver, "_process_executable_path", lambda _pid: None)
+    elif metadata == "no_process_enumeration":
+        monkeypatch.setattr(driver, "_list_process_ids", list)
+    assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+    assert driver._bound_handle == 701
+    assert not driver._owns_process
+    driver.kill_app(_pywinauto.WindowsKillAppParams())
+    driver.close()
+    assert desktop.processes[300]["alive"]
+    assert not any(event[0] == "kill_process" for event in desktop.events)
+    assert (701 not in desktop.windows) is (metadata in {"verified", "no_process_enumeration"})
+
+
+def test_pid_free_owned_cleanup_is_independent_of_unrelated_windowless_process_inspection(pid_free_session, monkeypatch: pytest.MonkeyPatch) -> None:
+    desktop, driver, _now, exe = pid_free_session
+    desktop.add_process(r"C:\Apps\Elevated.exe", pid=400)
+    original_path = desktop.process_executable
+
+    def process_path(pid):
+        if pid == 400:
+            raise PermissionError("unrelated elevated process")
+        return original_path(pid)
+
+    def start(d, _cmd):
+        d.add_window(200, "Demo", handle=701)
+        return d.add_process(exe, pid=200)
+
+    desktop.on_start = start
+    monkeypatch.setattr(driver, "_process_executable_path", process_path)
+    assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+    driver.close()
+    assert ("kill_process", 200) in desktop.events
+    assert not desktop.processes[200]["alive"]
+    assert desktop.processes[400]["alive"]
+
+
+@pytest.mark.parametrize("owns_process", [False, True])
+@pytest.mark.parametrize("uncertainty", ["pid", "unavailable", "sdk_pid", "path", "unavailable_path"])
+def test_pid_free_cleanup_rechecks_identity_after_sdk_reconnect(pid_free_session, monkeypatch: pytest.MonkeyPatch, owns_process: bool, uncertainty: str) -> None:
+    desktop, driver, _now, exe = pid_free_session
+    if not owns_process:
+        desktop.add_process(exe, pid=200)
+
+    def start(d, _cmd):
+        d.add_window(200, "Demo", handle=701)
+        if owns_process:
+            d.add_process(exe, pid=200)
+        return 200
+
+    desktop.on_start = start
+    assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+    process_identity = driver._cleanup_process_identity
+    base_app = desktop.make_app_cls()
+
+    class _ChangedIdentityApp(base_app):
+        def connect(self, **kwargs):
+            result = super().connect(**kwargs)
+            if uncertainty == "pid":
+                desktop.windows[701].process_id = 100
+            elif uncertainty == "unavailable":
+                monkeypatch.setattr(driver, "_window_process_id", lambda _hwnd: None)
+            elif uncertainty == "sdk_pid":
+                result.process = 100
+                # The window-only cleanup path does not trust SDK process metadata.
+                if not owns_process:
+                    monkeypatch.setattr(driver, "_window_process_id", lambda _hwnd: None)
+            elif uncertainty == "path":
+                desktop.processes[200]["exe"] = r"C:\Apps\Other.exe"
+            else:
+                monkeypatch.setattr(driver, "_process_executable_path", lambda _pid: None)
+            return result
+
+    monkeypatch.setattr(driver, "_application_cls", lambda: _ChangedIdentityApp)
+    if owns_process:
+        with pytest.raises(RuntimeError, match="cleanup is incomplete"):
+            driver.close()
+        assert driver._launched
+        assert driver._cleanup_process_identity == process_identity
+    else:
+        driver.close()
+    assert desktop.processes[200]["alive"]
+    assert not any(event[0] in {"kill_process", "close_window"} for event in desktop.events)
+    if owns_process:
+        monkeypatch.setattr(driver, "_application_cls", lambda: base_app)
+        monkeypatch.setattr(driver, "_window_process_id", lambda hwnd: desktop.windows[hwnd].process_id)
+        monkeypatch.setattr(driver, "_process_executable_path", desktop.process_executable)
+        desktop.windows[701].process_id = 200
+        desktop.processes[200]["exe"] = exe
+        assert driver.kill_app(_pywinauto.WindowsKillAppParams())["status"] == "passed"
+        assert not desktop.processes[200]["alive"]
+        assert driver._cleanup_process_identity is None
+
+
+def test_pid_free_rebinds_replacement_hwnd_without_pid_inspection(pid_free_session, monkeypatch: pytest.MonkeyPatch) -> None:
+    desktop, driver, _now, exe = pid_free_session
+
+    def start(d, _cmd):
+        d.add_window(0, "Demo Splash", handle=701)
+        return d.add_process(exe, pid=200)
+
+    desktop.on_start = start
+    monkeypatch.setattr(driver, "_window_process_id", lambda _hwnd: None)
+    assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
+    desktop.windows.pop(701)
+    desktop.add_window(0, "Demo Main", handle=702)
+    driver.press_key(WindowsPressKeyParams(key="2"))
+    assert driver._bound_handle == 702
+    assert ("type_keys", 702, 0, "2") in desktop.events
+    with pytest.raises(RuntimeError, match="cleanup is incomplete"):
+        driver.close()
+    assert driver._cleanup_process_identity is not None
+    assert not any(event[0] in {"kill_process", "close_window"} for event in desktop.events)
+    desktop.windows.pop(702)
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_pid_free_title_only_attachment_is_unique_and_borrowed(pid_free_session, monkeypatch: pytest.MonkeyPatch, ambiguous: bool) -> None:
+    desktop, driver, _now, _exe = pid_free_session
+    driver.app_path = None
+    desktop.add_window(0, "Demo", handle=701)
+    if ambiguous:
+        desktop.add_window(0, "Demo Other", handle=702)
+    monkeypatch.setattr(driver, "_window_process_id", lambda _hwnd: pytest.fail("title attachment must not inspect PID"))
+    if ambiguous:
+        with pytest.raises(RuntimeError, match="Ambiguous"):
+            driver.press_key(WindowsPressKeyParams(key="2"))
+    else:
+        assert driver.press_key(WindowsPressKeyParams(key="2"))["status"] == "passed"
+        assert ("type_keys", 701, 0, "2") in desktop.events
+    driver.close()
+    assert not any(event[0] in {"kill_process", "close_window"} for event in desktop.events)
     assert [e for e in desktop.events if e[0] == "kill_process"] == []
 
 
-def test_pywinauto_driver_uwp_host_frame_prefers_target_exe_core_window_over_other_new_uwp(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pywinauto_driver_uwp_host_frame_selects_explicit_title_among_other_new_uwp(monkeypatch: pytest.MonkeyPatch) -> None:
     desktop = _make_uwp_fake_desktop()
     uwp_target_exe = r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad\Notepad.exe"
     other_uwp_exe = r"C:\Program Files\WindowsApps\Microsoft.WindowsStore\WinStore.App.exe"
@@ -1364,12 +1871,12 @@ def test_pywinauto_driver_uwp_host_frame_prefers_target_exe_core_window_over_oth
         return launcher_pid
 
     desktop.on_start = on_start
-    driver = PywinautoWindowsDriver(app_path=uwp_target_exe, window_title_re=None)
+    driver = PywinautoWindowsDriver(app_path=uwp_target_exe, window_title_re=".*Notepad")
     monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
     monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
     monkeypatch.setattr(driver, "_list_process_ids", desktop.alive_pids)
     monkeypatch.setattr(driver, "_process_executable_path", desktop.process_executable)
-    monkeypatch.setattr(driver, "_host_frame_core_window_pids", lambda hwnd: list(core_window_pids.get(hwnd, [])))
+    monkeypatch.setattr(driver, "_window_process_id", lambda hwnd: desktop.windows[hwnd].process_id)
 
     try:
         assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
@@ -1379,14 +1886,14 @@ def test_pywinauto_driver_uwp_host_frame_prefers_target_exe_core_window_over_oth
 
     assert 901 in desktop.windows
     assert 903 in desktop.windows
-    assert 902 not in desktop.windows
+    assert 902 in desktop.windows
 
 
 @pytest.mark.parametrize(
     "scenario",
     ["no_core_window", "host_pid_only", "pre_existing_backing_pid", "ambiguous_new_backing_pids"],
 )
-def test_pywinauto_driver_rejects_unverified_or_ambiguous_uwp_host_frame_without_title_re(
+def test_pywinauto_driver_rejects_uwp_launch_without_title_regardless_of_core_pid(
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
 ) -> None:
@@ -1407,7 +1914,6 @@ def test_pywinauto_driver_rejects_unverified_or_ambiguous_uwp_host_frame_without
     monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
     monkeypatch.setattr(driver, "_list_process_ids", desktop.alive_pids)
     monkeypatch.setattr(driver, "_process_executable_path", desktop.process_executable)
-    monkeypatch.setattr(driver, "_host_frame_core_window_pids", lambda hwnd: list(core_window_pids.get(hwnd, [])))
 
     driver._launched = True
     driver._launched_pid = 501
@@ -1433,7 +1939,7 @@ def test_pywinauto_driver_rejects_unverified_or_ambiguous_uwp_host_frame_without
         core_window_pids[903] = [store_pid]
 
     try:
-        with pytest.raises(LookupError, match="No visible top-level window matched"):
+        with pytest.raises(LookupError, match="window_title_re"):
             driver._select_target_window(desktop.make_app_cls(), wait_for="exists visible")
     finally:
         driver.close()
@@ -1446,14 +1952,13 @@ def test_pywinauto_driver_uwp_host_frame_respects_explicit_window_title_re_filte
     frame_host_exe = r"C:\Windows\System32\ApplicationFrameHost.exe"
 
     host_pid = desktop.add_process(frame_host_exe, pid=500)
-    store_pid = desktop.add_process(store_exe, pid=530, alive=True)
+    desktop.add_process(store_exe, pid=530, alive=True)
     desktop.add_window(host_pid, "Microsoft Store", handle=902)
 
     driver = PywinautoWindowsDriver(app_path=calc_exe, window_title_re=r".*(?:Calculator|计算器).*")
     monkeypatch.setattr(driver, "_application_cls", desktop.make_app_cls)
     monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
     monkeypatch.setattr(driver, "_process_executable_path", desktop.process_executable)
-    monkeypatch.setattr(driver, "_host_frame_core_window_pids", lambda hwnd: [store_pid] if hwnd == 902 else [])
 
     driver._launched = True
     driver._launched_pid = 501
@@ -1487,7 +1992,7 @@ def test_pywinauto_driver_uwp_host_frame_allows_title_fallback_when_explicit_tit
     monkeypatch.setattr(driver, "_list_top_windows", desktop.find_top_windows)
     monkeypatch.setattr(driver, "_list_process_ids", desktop.alive_pids)
     monkeypatch.setattr(driver, "_process_executable_path", desktop.process_executable)
-    monkeypatch.setattr(driver, "_host_frame_core_window_pids", lambda _hwnd: [])
+    monkeypatch.setattr(driver, "_window_process_id", lambda hwnd: desktop.windows[hwnd].process_id)
 
     try:
         assert driver.launch_app(WindowsLaunchAppParams())["status"] == "passed"
@@ -1498,4 +2003,4 @@ def test_pywinauto_driver_uwp_host_frame_allows_title_fallback_when_explicit_tit
 
     assert desktop.processes[host_pid]["alive"] is True
     assert settings_win.closed is False
-    assert 902 not in desktop.windows
+    assert 902 in desktop.windows

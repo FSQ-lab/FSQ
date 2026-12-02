@@ -5,7 +5,6 @@ import json
 import ntpath
 import os
 import subprocess
-import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +12,7 @@ from contextlib import suppress
 from functools import cache
 from math import ceil, hypot
 from pathlib import Path
+from time import time as _wall_time
 from typing import Any, TypeVar
 from xml.etree import ElementTree
 
@@ -54,7 +54,6 @@ DEFAULT_WINDOWS_WAIT_TIMEOUT_SECONDS = 10.0
 WINDOW_READY_TIMEOUT_SECONDS = 30.0
 WINDOW_LAUNCH_WAIT_FOR = "exists visible enabled"
 _WINDOW_READY_POLL_SECONDS = 0.200
-_STILL_ACTIVE_EXIT_CODE = 259
 _BORROWED_REUSE_HANDOFF_GRACE_SECONDS = 2.0
 _FOREGROUND_WAIT_SECONDS = 0.250
 _FOREGROUND_POLL_SECONDS = 0.010
@@ -123,8 +122,6 @@ WINDOWS_SNAPSHOT_POLICY = TreeCompactionPolicy(
 )
 _T = TypeVar("_T")
 _WindowRect = tuple[int, int, int, int]
-_HOST_FRAME_EXECUTABLE = "applicationframehost.exe"
-_UWP_CORE_WINDOW_CLASS = "windows.ui.core.corewindow"
 
 
 class _PopupWindowDisappearedError(RuntimeError):
@@ -139,19 +136,8 @@ def _normalize_windows_executable_path(raw_path: str) -> str:
     return ntpath.normpath(expanded.replace("/", "\\")).casefold()
 
 
-def _parse_launch_window_isolation_flags(launch_args: list[str]) -> tuple[bool, bool]:
-    requires_new_window = False
-    requires_isolated_profile = False
-    for raw_arg in launch_args:
-        if not isinstance(raw_arg, str):
-            continue
-        normalized_arg = raw_arg.strip().strip('"').casefold()
-        if normalized_arg == "--new-window" or normalized_arg.startswith("--new-window="):
-            requires_new_window = True
-        elif normalized_arg == "--user-data-dir" or normalized_arg.startswith("--user-data-dir="):
-            requires_new_window = True
-            requires_isolated_profile = True
-    return requires_new_window, requires_isolated_profile
+def _requires_post_launch_window(launch_args: list[str]) -> bool:
+    return any(arg.strip().strip('"').casefold().split("=", 1)[0] == "--new-window" for arg in launch_args)
 
 
 @cache
@@ -191,10 +177,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         self._pre_existing_pids: set[int] = set()
         self._pre_existing_all_pids: set[int] = set()
         self._requires_new_window: bool = False
-        self._requires_isolated_profile: bool = False
         self._session_binding_mode: str | None = None
         self._borrowed_single_window_handle: int | None = None
         self._owns_process: bool = False
+        self._ownership_snapshot_complete: bool = False
+        self._cleanup_window_identity: tuple[int, str] | None = None
+        self._cleanup_process_identity: tuple[int, str, float] | None = None
         self._snapshot_secret_values: tuple[str, ...] = ()
         self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fsq-pywinauto")
 
@@ -229,19 +217,22 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         app_path = self.app_path
         if not app_path:
             return self._failed("configuration_error", "Windows app path is not configured.")
+        if not self.window_title_re:
+            return self._failed("configuration_error", "Windows window_title_re must be non-empty before launching app_path.")
         if self._launched:
             self._cleanup_owned_target()
         application_cls = self._application_cls()
         target_norm = _normalize_windows_executable_path(app_path)
         pre_all_handles, pre_visible_non_iconic_handles, pre_matching_pids, pre_all_pids = self._snapshot_pre_launch_state(target_norm)
         launch_args = [*self.launch_args, *(params.extra_args or [])]
-        requires_new_window, requires_isolated_profile = _parse_launch_window_isolation_flags(launch_args)
+        requires_new_window = _requires_post_launch_window(launch_args)
         cmd = subprocess.list2cmdline([app_path, *launch_args])
+        launch_started_at = _wall_time()
         started = application_cls(backend=self.backend_kind).start(cmd)
         started_pid = getattr(started, "process", None)
         self._app = started
         self._launched = True
-        self._launched_pid = started_pid if isinstance(started_pid, int) else None
+        self._launched_pid = started_pid if isinstance(started_pid, int) and not isinstance(started_pid, bool) and started_pid > 0 else None
         self._launched_at = time.monotonic()
         self._bound_handle = None
         self._pre_existing_handles = pre_all_handles
@@ -249,11 +240,13 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         self._pre_existing_pids = pre_matching_pids
         self._pre_existing_all_pids = pre_all_pids
         self._requires_new_window = requires_new_window
-        self._requires_isolated_profile = requires_isolated_profile
         self._session_binding_mode = None
         self._borrowed_single_window_handle = None
-        self._owns_process = len(pre_matching_pids) == 0
+        self._owns_process = False
+        self._cleanup_window_identity = None
+        self._cleanup_process_identity = None
         try:
+            self._record_launched_process_ownership(launch_started_at)
             window = self._resolve_main_window(wait=True, wait_for=WINDOW_LAUNCH_WAIT_FOR)
             self._ensure_window_foreground(window)
         except BaseException:
@@ -284,6 +277,8 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             else:
                 self._app = connected
                 if handle is not None:
+                    if handle != self._bound_handle:
+                        self._record_cleanup_ownership(handle)
                     self._bound_handle = handle
                 if owns_process is False:
                     self._owns_process = False
@@ -298,49 +293,32 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         if self.app_path:
             if not self._launched:
                 raise LookupError("Configured Windows application has not been launched.")
+            if not self.window_title_re:
+                raise LookupError("Configured Windows app_path requires a non-empty window_title_re.")
             if self._bound_handle is not None:
                 rebound = self._try_connect_window_handle(application_cls, self._bound_handle, wait_for=wait_for)
                 if rebound is not None:
                     return rebound[0], rebound[1], self._bound_handle, None
                 self._bound_handle = None
-            target_norm = _normalize_windows_executable_path(self.app_path)
-            new_direct_candidates, restored_pre_existing_candidates, host_frame_candidates, has_hidden_post_launch_candidates = self._enumerate_launch_window_candidates(target_norm)
-            verified_host_frames = [] if new_direct_candidates else self._resolve_verified_host_frame_candidates(host_frame_candidates, target_norm)
-            has_post_launch_candidates = bool(new_direct_candidates or verified_host_frames or has_hidden_post_launch_candidates)
-
-            if new_direct_candidates:
-                for hwnd, pid in new_direct_candidates:
-                    resolved = self._try_connect_window_handle(application_cls, hwnd, wait_for=wait_for)
-                    if resolved is not None:
-                        self._session_binding_mode = "post_launch"
-                        self._borrowed_single_window_handle = None
-                        borrowed = pid in self._pre_existing_pids or pid in self._pre_existing_all_pids
-                        return resolved[0], resolved[1], hwnd, (False if borrowed else None)
-            elif verified_host_frames:
-                for hwnd in verified_host_frames:
-                    resolved = self._try_connect_window_handle(application_cls, hwnd, wait_for=wait_for)
-                    if resolved is not None:
-                        refreshed_direct, _, _, _ = self._enumerate_launch_window_candidates(target_norm)
-                        if not refreshed_direct:
-                            self._session_binding_mode = "post_launch"
-                            self._borrowed_single_window_handle = None
-                            return resolved[0], resolved[1], hwnd, False
-                        break
-
+            new_handles, pre_existing_handles = self._enumerate_launch_window_candidates()
+            resolved = self._unique_ready_window(application_cls, new_handles, wait_for=wait_for)
+            if resolved is not None:
+                self._session_binding_mode = "post_launch"
+                self._borrowed_single_window_handle = None
+                return resolved[0], resolved[1], resolved[2], None
             if self._session_binding_mode == "borrowed":
                 borrowed_hwnd = self._borrowed_single_window_handle
-                if borrowed_hwnd is not None and any(hwnd == borrowed_hwnd for hwnd, _pid in restored_pre_existing_candidates):
+                if borrowed_hwnd is not None and borrowed_hwnd in pre_existing_handles:
                     resolved = self._try_connect_window_handle(application_cls, borrowed_hwnd, wait_for=wait_for)
                     if resolved is not None:
                         return resolved[0], resolved[1], borrowed_hwnd, False
-            elif self._session_binding_mode is None and not has_post_launch_candidates and restored_pre_existing_candidates and self._can_borrow_restored_pre_existing_window():
-                for hwnd, _pid in restored_pre_existing_candidates:
-                    resolved = self._try_connect_window_handle(application_cls, hwnd, wait_for=wait_for)
-                    if resolved is not None:
-                        self._session_binding_mode = "borrowed"
-                        self._borrowed_single_window_handle = hwnd
-                        return resolved[0], resolved[1], hwnd, False
-            raise LookupError("No visible top-level window matched the configured Windows executable.")
+            elif self._session_binding_mode is None and not new_handles and self._can_borrow_pre_existing_window():
+                resolved = self._unique_ready_window(application_cls, pre_existing_handles, wait_for=wait_for)
+                if resolved is not None:
+                    self._session_binding_mode = "borrowed"
+                    self._borrowed_single_window_handle = resolved[2]
+                    return resolved[0], resolved[1], resolved[2], False
+            raise LookupError("No visible top-level window matched the configured Windows title and readiness.")
 
         if self.window_title_re:
             connected, window = self._connect_window_by_title_re(application_cls, wait_for=wait_for)
@@ -349,100 +327,47 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         raise LookupError("Neither Windows app_path nor window_title_re is configured.")
 
     def _connect_window_by_title_re(self, application_cls: Any, *, wait_for: str) -> tuple[object, object]:
-        window_kwargs: dict[str, Any] = {"title_re": self.window_title_re}
-        if self.backend_kind == "uia":
-            window_kwargs["control_type"] = "Window"
-        try:
-            connected = application_cls(backend=self.backend_kind).connect(title_re=self.window_title_re)
-            window = connected.window(**window_kwargs)
-            self._check_window_ready(window, wait_for)
-        except Exception as primary_error:
-            if self.backend_kind != "uia" or sys.platform != "win32":
-                raise
-            try:
-                iconic_candidates = [getattr(elem, "handle", None) for elem in self._list_top_windows(title_re=self.window_title_re, control_type="Window", visible_only=False)]
-            except ConfigurationError:
-                raise primary_error from None
-            for hwnd in iconic_candidates:
-                if isinstance(hwnd, int) and self._is_win32_window(hwnd) and self._is_window_iconic(hwnd) and self._is_win32_window_visible(hwnd):
-                    resolved = self._try_connect_window_handle(application_cls, hwnd, wait_for=wait_for)
-                    if resolved is not None:
-                        return resolved
-            raise
-        return connected, window
+        new_handles, pre_existing_handles = self._enumerate_launch_window_candidates()
+        resolved = self._unique_ready_window(application_cls, new_handles + pre_existing_handles, wait_for=wait_for)
+        if resolved is None:
+            raise LookupError("Title-matched window not found or not ready.")
+        return resolved[0], resolved[1]
 
-    def _is_candidate_top_window_visible_or_minimized(self, elem: Any, hwnd: int) -> bool:
-        elem_visible = getattr(elem, "visible", None)
-        if callable(elem_visible):
-            elem_visible = self._safe_call(elem_visible)
-        if elem_visible is True:
-            return True
-        if self._is_win32_window(hwnd):
-            return self._is_window_iconic(hwnd) or self._is_win32_window_visible(hwnd)
-        return elem_visible is not False
+    def _unique_ready_window(self, application_cls: Any, handles: list[int], *, wait_for: str) -> tuple[object, object, int] | None:
+        ready = []
+        for hwnd in handles:
+            resolved = self._try_connect_window_handle(application_cls, hwnd, wait_for=wait_for)
+            if resolved is not None:
+                ready.append((resolved[0], resolved[1], hwnd))
+        if len(ready) > 1:
+            raise LookupError(f"Ambiguous Windows main window: {len(ready)} eligible handles matched title_re={self.window_title_re!r}.")
+        return ready[0] if ready else None
 
-    def _is_win32_candidate_visible(self, elem: Any, hwnd: int) -> bool:
-        elem_visible = getattr(elem, "visible", None)
-        if callable(elem_visible):
-            elem_visible = self._safe_call(elem_visible)
-        if elem_visible is not None:
-            return bool(elem_visible)
-        if self._is_win32_window(hwnd):
-            return self._is_win32_window_visible(hwnd)
-        return True
-
-    def _enumerate_launch_window_candidates(
-        self,
-        target_norm: str,
-    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]], bool]:
-        new_direct_candidates: list[tuple[int, int]] = []
-        restored_pre_existing_candidates: list[tuple[int, int]] = []
-        host_frame_candidates: list[tuple[int, int]] = []
-        has_hidden_post_launch_candidates = False
+    def _enumerate_launch_window_candidates(self) -> tuple[list[int], list[int]]:
+        new_handles: list[int] = []
+        pre_existing_handles: list[int] = []
+        seen: set[int] = set()
         top_query: dict[str, Any] = {"title_re": self.window_title_re, "visible_only": False}
         if self.backend_kind == "uia":
             top_query["control_type"] = "Window"
         for elem in self._list_top_windows(**top_query):
             hwnd = getattr(elem, "handle", None)
-            if not isinstance(hwnd, int):
+            if not isinstance(hwnd, int) or isinstance(hwnd, bool) or hwnd <= 0 or hwnd in seen:
                 continue
-            is_eligible_visibility = self._is_candidate_top_window_visible_or_minimized(elem, hwnd) if self.backend_kind == "uia" else self._is_win32_candidate_visible(elem, hwnd)
-            pid = self._resolve_window_candidate_pid(elem, hwnd)
-            if pid is None:
+            if not self._window_handle_exists(hwnd):
                 continue
-            is_started_pid = self._launched_pid is not None and pid == self._launched_pid
-            exe_norm = self._safe_normalized_process_path(pid)
-            if is_started_pid or exe_norm == target_norm:
-                is_resident_pid = pid in self._pre_existing_pids or pid in self._pre_existing_all_pids
-                if self._requires_isolated_profile and is_resident_pid and not is_started_pid:
-                    continue
-                if hwnd not in self._pre_existing_handles:
-                    if is_eligible_visibility:
-                        new_direct_candidates.append((hwnd, pid))
-                    else:
-                        has_hidden_post_launch_candidates = True
-                elif is_eligible_visibility and not self._requires_new_window and hwnd not in self._pre_existing_visible_non_iconic_handles and self._is_window_visible_and_non_iconic(elem, hwnd):
-                    restored_pre_existing_candidates.append((hwnd, pid))
-            elif exe_norm is not None and ntpath.basename(exe_norm) == _HOST_FRAME_EXECUTABLE and hwnd not in self._pre_existing_handles:
-                if is_eligible_visibility:
-                    host_frame_candidates.append((hwnd, pid))
-                elif self._resolve_verified_host_frame_candidates([(hwnd, pid)], target_norm):
-                    has_hidden_post_launch_candidates = True
-        return new_direct_candidates, restored_pre_existing_candidates, host_frame_candidates, has_hidden_post_launch_candidates
+            seen.add(hwnd)
+            # Keep hidden/disabled new matches pending: readiness is probed separately.
+            (pre_existing_handles if hwnd in self._pre_existing_handles else new_handles).append(hwnd)
+        return new_handles, pre_existing_handles
 
-    def _resolve_window_candidate_pid(self, elem: Any, hwnd: int) -> int | None:
-        pid = getattr(elem, "process_id", None)
-        if self.backend_kind == "uia":
-            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-                if isinstance(hwnd, bool) or hwnd <= 0:
-                    return None
-                pid = self._window_process_id(hwnd)
-                if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-                    return None
-            return pid
-        if isinstance(pid, int) and not isinstance(pid, bool):
-            return pid
-        return None
+    def _safe_window_process_id(self, hwnd: int) -> int | None:
+        # Cleanup metadata is independent of UIA identity and never gates selection.
+        try:
+            pid = self._window_process_id(hwnd)
+        except Exception:  # noqa: BLE001 - unavailable identity cannot grant ownership.
+            return None
+        return pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
 
     def _is_window_visible_and_non_iconic(self, elem: Any, hwnd: int) -> bool:
         elem_visible = getattr(elem, "visible", None)
@@ -456,57 +381,14 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             return self._is_win32_window_visible(hwnd)
         return elem_visible is True
 
-    def _can_borrow_restored_pre_existing_window(self) -> bool:
-        if self._requires_new_window or self._requires_isolated_profile:
+    def _can_borrow_pre_existing_window(self) -> bool:
+        if self._requires_new_window:
             return False
         if self._launched_at is not None and WINDOW_READY_TIMEOUT_SECONDS > 0:
             grace = min(_BORROWED_REUSE_HANDOFF_GRACE_SECONDS, WINDOW_READY_TIMEOUT_SECONDS * 0.5)
             if (time.monotonic() - self._launched_at) < grace:
                 return False
-        return self._is_launched_process_exited()
-
-    def _is_launched_process_exited(self) -> bool:
-        pid = self._launched_pid
-        if pid is None or pid <= 0:
-            return False
-        active_pids = self._list_process_ids()
-        if active_pids:
-            return pid not in active_pids
-        win32_exited = self._query_win32_process_exited(pid)
-        if win32_exited is not None:
-            return win32_exited
-        try:
-            self._process_executable_path(pid)
-        except LookupError:
-            return True
-        except Exception:  # noqa: BLE001 - access denial or unavailable Win32 query never proves exit.
-            return False
-        return False
-
-    def _query_win32_process_exited(self, pid: int) -> bool | None:
-        try:
-            import win32api
-            import win32con
-            import win32process
-        except ImportError:
-            return None
-        query_flag = getattr(win32con, "PROCESS_QUERY_LIMITED_INFORMATION", 0x1000)
-        try:
-            handle = win32api.OpenProcess(query_flag, 0, pid)
-        except Exception as exc:  # noqa: BLE001
-            winerror = getattr(exc, "winerror", None)
-            if winerror == 87:
-                return True
-            return None
-        if not handle:
-            return None
-        try:
-            exit_code = win32process.GetExitCodeProcess(handle)
-        except Exception:  # noqa: BLE001
-            return None
-        finally:
-            win32api.CloseHandle(handle)
-        return isinstance(exit_code, int) and exit_code != _STILL_ACTIVE_EXIT_CODE
+        return True
 
     def _effective_wait_for(self, wait_for: str, hwnd: int) -> str:
         if self._is_win32_window(hwnd) and self._is_window_iconic(hwnd):
@@ -516,8 +398,18 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _try_connect_window_handle(self, application_cls: Any, handle: int, *, wait_for: str) -> tuple[object, object] | None:
         try:
-            connected = application_cls(backend=self.backend_kind).connect(handle=handle)
-            window = connected.window(handle=handle)
+            connected = application_cls(backend=self.backend_kind)
+            try:
+                connected = connected.connect(handle=handle)
+                window = connected.window(handle=handle)
+            except Exception:  # noqa: BLE001 - SDK Application binding can require unavailable PID metadata.
+                window = self._window_specification_cls()({"handle": handle, "backend": self.backend_kind})
+            spec_query = self._window_specification_query(window)
+            if spec_query is not None:
+                # Preserve the SDK specification (and child lookup), but do not
+                # carry Application.process back into HWND-bound observations/input.
+                window.criteria = [spec_query[0]]
+                window.app = None
             effective_wait = self._effective_wait_for(wait_for, handle)
             self._check_window_ready(window, effective_wait)
         except Exception:  # noqa: BLE001 - candidate handle may have closed or become hidden mid-probe.
@@ -533,10 +425,18 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         query = dict(criteria[0])
         query.setdefault("backend", getattr(backend, "name", self.backend_kind))
         app = getattr(window, "app", None)
-        if app is not None and "app" in query:
+        if "handle" in query:
+            query.pop("app", None)
+            query.pop("process", None)
+        elif app is not None and "app" in query:
             query["process"] = app.process
             del query["app"]
         return query, wrapper_cls
+
+    def _window_specification_cls(self) -> Any:
+        from pywinauto.application import WindowSpecification
+
+        return WindowSpecification
 
     def _check_window_ready(self, window: Any, wait_for: str) -> None:
         spec_query = self._window_specification_query(window)
@@ -563,54 +463,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 return
         window.wait(wait_for, timeout=0)
 
-    def _resolve_verified_host_frame_candidates(
-        self,
-        candidates: list[tuple[int, int]],
-        target_norm: str,
-    ) -> list[int]:
-        if not candidates:
-            return []
-        direct_match: list[int] = []
-        new_backing_pid_match: list[int] = []
-        title_fallback: list[int] = []
-        for hwnd, host_pid in candidates:
-            core_pids = [pid for pid in self._host_frame_core_window_pids(hwnd) if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and pid != host_pid]
-            matched_direct = False
-            matched_new_pid = False
-            rejected_isolated_resident = False
-            for child_pid in core_pids:
-                is_started_child = self._launched_pid is not None and child_pid == self._launched_pid
-                is_pre_launch_resident = child_pid in self._pre_existing_pids or child_pid in self._pre_existing_all_pids
-                is_target_exe = self._safe_normalized_process_path(child_pid) == target_norm
-                if self._requires_isolated_profile and not is_started_child and (child_pid in self._pre_existing_pids or (is_target_exe and is_pre_launch_resident)):
-                    rejected_isolated_resident = True
-                    continue
-                if is_started_child or is_target_exe:
-                    matched_direct = True
-                    break
-                if not is_pre_launch_resident:
-                    matched_new_pid = True
-            if rejected_isolated_resident and not matched_direct:
-                continue
-            if matched_direct:
-                direct_match.append(hwnd)
-            elif matched_new_pid:
-                new_backing_pid_match.append(hwnd)
-            elif self.window_title_re:
-                title_fallback.append(hwnd)
-        if direct_match:
-            return direct_match
-        if new_backing_pid_match:
-            if self.window_title_re or len(new_backing_pid_match) == 1:
-                return new_backing_pid_match
-            return []
-        return title_fallback
-
     def _snapshot_pre_launch_state(self, target_norm: str) -> tuple[set[int], set[int], set[int], set[int]]:
         all_handles: set[int] = set()
         visible_non_iconic_handles: set[int] = set()
         matching_pids: set[int] = set()
         all_pids: set[int] = set()
+        self._ownership_snapshot_complete = True
         snapshot_query: dict[str, Any] = {"visible_only": False}
         if self.backend_kind == "uia":
             snapshot_query["control_type"] = "Window"
@@ -620,20 +478,68 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 all_handles.add(hwnd)
                 if self._is_window_visible_and_non_iconic(elem, hwnd):
                     visible_non_iconic_handles.add(hwnd)
-                pid = self._resolve_window_candidate_pid(elem, hwnd)
+                pid = self._safe_window_process_id(hwnd)
+                if pid is None:
+                    self._ownership_snapshot_complete = False
             else:
-                raw_pid = getattr(elem, "process_id", None)
-                pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0 else None
+                pid = None
+                self._ownership_snapshot_complete = False
             if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
                 all_pids.add(pid)
-                if self._safe_normalized_process_path(pid) == target_norm:
+                path = self._safe_normalized_process_path(pid)
+                if path is None:
+                    self._ownership_snapshot_complete = False
+                elif path == target_norm:
                     matching_pids.add(pid)
-        for pid in self._list_process_ids():
+        try:
+            process_ids = self._list_process_ids()
+        except Exception:  # noqa: BLE001 - optional ownership metadata must not block launch.
+            process_ids = []
+        if not process_ids:
+            self._ownership_snapshot_complete = False
+        for pid in process_ids:
             if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
                 all_pids.add(pid)
-                if pid not in matching_pids and self._safe_normalized_process_path(pid) == target_norm:
-                    matching_pids.add(pid)
+                if pid not in matching_pids:
+                    path = self._safe_normalized_process_path(pid)
+                    # Enumeration still proves this PID pre-existed even if its
+                    # executable is inaccessible. Only unknown window ownership
+                    # prevents proving the absence of pre-existing target windows.
+                    if path == target_norm:
+                        matching_pids.add(pid)
         return all_handles, visible_non_iconic_handles, matching_pids, all_pids
+
+    def _record_cleanup_ownership(self, hwnd: int) -> None:
+        self._cleanup_window_identity = None
+        self._owns_process = False
+        if not self._launched or not self.app_path or hwnd in self._pre_existing_handles or self._session_binding_mode == "borrowed":
+            return
+        pid = self._safe_window_process_id(hwnd)
+        path = self._safe_normalized_process_path(pid) if pid is not None else None
+        target = _normalize_windows_executable_path(self.app_path)
+        # A selector match is not executable authentication or teardown authority.
+        # A generic ApplicationFrameHost is not independent target attribution.
+        if pid is None or path != target:
+            return
+        self._cleanup_window_identity = (pid, path)
+        self._owns_process = self._cleanup_process_identity is not None and self._cleanup_process_identity[:2] == (pid, path)
+
+    def _record_launched_process_ownership(self, launch_started_at: float) -> None:
+        pid = self._launched_pid
+        if pid is None or not self.app_path or not self._ownership_snapshot_complete or pid in self._pre_existing_all_pids or self._pre_existing_pids:
+            return
+        target = _normalize_windows_executable_path(self.app_path)
+        created = self._safe_process_creation_time(pid)
+        if created is not None and created >= launch_started_at and self._safe_normalized_process_path(pid) == target:
+            self._cleanup_process_identity = (pid, target, created)
+            self._owns_process = True
+
+    def _safe_process_creation_time(self, pid: int) -> float | None:
+        try:
+            created = self._process_creation_time(pid)
+        except Exception:  # noqa: BLE001 - unavailable identity never establishes ownership.
+            return None
+        return created if isinstance(created, float) and created > 0 else None
 
     def _safe_normalized_process_path(self, pid: int) -> str | None:
         try:
@@ -658,17 +564,34 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         if self._session_binding_mode == "borrowed":
             self._reset_launch_state()
             return
-        if self._owns_process and self._app is not None:
-            kill = getattr(self._app, "kill", None)
-            if callable(kill):
-                kill()
-        elif self._bound_handle is not None and self._bound_handle not in self._pre_existing_handles and self._window_handle_exists(self._bound_handle):
-            application_cls = self._application_cls()
-            connected = application_cls(backend=self.backend_kind).connect(handle=self._bound_handle)
-            window = connected.window(handle=self._bound_handle)
-            close_fn = getattr(window, "close", None)
-            if callable(close_fn):
-                close_fn()
+        hwnd = self._bound_handle
+        identity = self._cleanup_window_identity
+        process_identity = self._cleanup_process_identity
+        window_exists = hwnd is not None and self._window_handle_exists(hwnd)
+        if process_identity is not None:
+            pid, path, created = process_identity
+            # A vanished/not-yet-bound HWND does not discard independent process
+            # ownership. A still-present HWND must retain its native identity,
+            # including after SDK reconnect, just as on the window-only path.
+            if not window_exists:
+                self._terminate_process_identity(pid, path, created)
+            elif identity == (pid, path) and self._safe_window_process_id(hwnd) == pid and self._safe_normalized_process_path(pid) == path:
+                owned = self._application_cls()(backend=self.backend_kind).connect(process=pid)
+                if getattr(owned, "process", None) == pid and self._safe_window_process_id(hwnd) == pid and self._safe_normalized_process_path(pid) == path:
+                    self._terminate_process_identity(pid, path, created)
+                else:
+                    raise RuntimeError("Owned Windows process cleanup is incomplete: identity could not be verified after SDK reconnect.")
+            else:
+                raise RuntimeError("Owned Windows process cleanup is incomplete: bound window identity could not be verified.")
+        elif window_exists and hwnd not in self._pre_existing_handles and identity is not None:
+            pid = self._safe_window_process_id(hwnd)
+            if pid == identity[0] and self._safe_normalized_process_path(pid) == identity[1]:
+                application_cls = self._application_cls()
+                connected = application_cls(backend=self.backend_kind).connect(handle=hwnd)
+                window = connected.window(handle=hwnd)
+                close_fn = getattr(window, "close", None)
+                if callable(close_fn) and self._safe_window_process_id(hwnd) == pid and self._safe_normalized_process_path(pid) == identity[1]:
+                    close_fn()
         self._reset_launch_state()
 
     def _reset_launch_state(self) -> None:
@@ -682,10 +605,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         self._pre_existing_pids = set()
         self._pre_existing_all_pids = set()
         self._requires_new_window = False
-        self._requires_isolated_profile = False
         self._session_binding_mode = None
         self._borrowed_single_window_handle = None
         self._owns_process = False
+        self._ownership_snapshot_complete = False
+        self._cleanup_window_identity = None
+        self._cleanup_process_identity = None
 
     @_windows_driver_tool("clickOn", description="Click a Windows control or explicit screen point.")
     def click_on(self, params: WindowsClickOnParams) -> dict[str, object]:
@@ -1207,6 +1132,40 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         finally:
             win32api.CloseHandle(handle)
 
+    def _process_creation_time(self, pid: int) -> float:
+        import win32api
+        import win32process
+
+        handle = win32api.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        try:
+            return win32process.GetProcessTimes(handle)["CreationTime"].timestamp()
+        finally:
+            win32api.CloseHandle(handle)
+
+    def _terminate_process_identity(self, pid: int, path: str, created: float) -> None:
+        import win32api
+        import win32event
+        import win32process
+
+        # Revalidate and terminate through the SAME native process handle, so a
+        # PID recycled after SDK reconnect cannot redirect termination.
+        try:
+            handle = win32api.OpenProcess(0x1000 | 0x0001 | 0x00100000, False, pid)  # QUERY | TERMINATE | SYNCHRONIZE
+        except Exception as exc:
+            if getattr(exc, "winerror", None) == 87:  # ERROR_INVALID_PARAMETER: process no longer exists.
+                return
+            raise
+        try:
+            if win32process.GetProcessTimes(handle)["CreationTime"].timestamp() != created:
+                return
+            if _normalize_windows_executable_path(win32process.GetModuleFileNameEx(handle, 0)) != path:
+                return
+            win32api.TerminateProcess(handle, 0)
+            if win32event.WaitForSingleObject(handle, 5000) != win32event.WAIT_OBJECT_0:
+                raise RuntimeError("Owned Windows process termination did not complete.")
+        finally:
+            win32api.CloseHandle(handle)
+
     def _mouse_module(self) -> Any:
         if not self._has_window_target():
             raise RuntimeError("Windows mouse actions require a configured target window.")
@@ -1494,37 +1453,6 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         if not thread_id or pid.value <= 0:
             return None
         return int(pid.value)
-
-    def _host_frame_core_window_pids(self, hwnd: int) -> list[int]:
-        if os.name != "nt" or not isinstance(hwnd, int) or isinstance(hwnd, bool) or hwnd <= 0:
-            return []
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.windll.user32
-        enum_child_windows = user32.EnumChildWindows
-        enum_child_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        enum_child_windows.argtypes = [wintypes.HWND, enum_child_proc, wintypes.LPARAM]
-        enum_child_windows.restype = wintypes.BOOL
-        get_class_name = user32.GetClassNameW
-        get_class_name.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-        get_class_name.restype = ctypes.c_int
-        class_buf = ctypes.create_unicode_buffer(256)
-        found: list[int] = []
-        seen: set[int] = set()
-
-        def _callback(child_hwnd: int, _lparam: int) -> bool:
-            length = get_class_name(child_hwnd, class_buf, len(class_buf))
-            if length > 0 and class_buf.value.casefold() == _UWP_CORE_WINDOW_CLASS:
-                child_pid = self._window_process_id(int(child_hwnd))
-                if child_pid is not None and child_pid not in seen:
-                    seen.add(child_pid)
-                    found.append(child_pid)
-            return True
-
-        with suppress(OSError):
-            enum_child_windows(hwnd, enum_child_proc(_callback), 0)
-        return found
 
     def _win32_window_rect(self, hwnd: int) -> _WindowRect | None:
         if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:

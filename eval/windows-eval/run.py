@@ -15,7 +15,7 @@ from pathlib import Path
 from application_reports import emit_application_result
 from chrome_artifact import load_chrome_artifact, provision_chrome
 from diagnostics import SandboxFailure, error_evidence
-from goal_context import GOAL_POLICY
+from goal_context import CHROME_OVERRIDES, build_goal_context
 from native_rules import case_coverage
 from notepad_artifact import load_artifact, provision_notepad
 from output_layout import auxiliary_directory, create_run_directory, save_report, update_index, write_json
@@ -163,6 +163,7 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
         "verify_session_reuse": getattr(args, "verify_session_reuse", False),
         "session_mode": session_mode,
         "reset_between_cases": getattr(args, "reset_between_cases", False) or getattr(args, "verify_session_reuse", False),
+        "case_overrides_sha256": sha256(CHROME_OVERRIDES) if domain == "chrome" else None,
         "cases": [],
     }
     (directory / "compatibility.ps1").write_text(COMPATIBILITY, encoding="utf-8")
@@ -308,6 +309,8 @@ def main():
     session_mode = selected_session_mode(args)
     suite = CaseSuite(args.waa_repo, args.variant)
     selected = suite.select(smoke=args.smoke, domains=args.domain, ids=args.case_id)
+    goal_policies = {case.domain: build_goal_context(case.load(), case_sha256=case.identity()["sha256"])["policy"] for case in selected}
+    unique_goal_policies = set(goal_policies.values())
     if getattr(args, "verify_session_reuse", False) and (not args.execute or args.diagnose_applications or len(selected) != 2 or len({c.domain for c in selected}) != 1):
         raise ValueError("Reuse verification requires --execute and exactly two cases from one app")
     if args.diagnose_applications and (not args.execute or len(selected) != 1 or args.guest_bootstrap or args.notepad_artifact or args.chrome_artifact):
@@ -333,7 +336,9 @@ def main():
     report = {
         "task_id": "WAA-SANDBOX-001",
         "scoring_implementation": "native-repair/v2",
-        "execution_goal_policy": GOAL_POLICY,
+        "execution_goal_policy": next(iter(unique_goal_policies)) if len(unique_goal_policies) == 1 else "mixed_execution_goals/v1",
+        "execution_goal_policies": goal_policies,
+        "eval_data_sources": {CHROME_OVERRIDES.name: sha256(CHROME_OVERRIDES)},
         "mode": mode,
         "session_mode": session_mode,
         "close_sandbox": getattr(args, "close_sandbox", False),

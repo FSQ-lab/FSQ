@@ -18,7 +18,7 @@ from pathlib import Path
 
 from cli_evidence import project as project_cli
 from fsq_evidence import export_run_evidence
-from goal_context import build_goal_context
+from goal_context import CHROME_GOAL_POLICY, CHROME_OVERRIDES, build_goal_context
 from guest_readiness import check_guest_readiness
 from native_rules import BlockedRule, NativeEnvironment, case_coverage, evaluate, require_guest
 from session_reset import DEBUG_MODE, HOME, RESET_MODE, AppBaseline, GuestProcesses, ResetFailure, checked_tree, is_reparse, require_case_reset, reset_contract, reset_os_details
@@ -178,7 +178,15 @@ def run_case(spec):
             inventory = PlatformRuntimeService().list_applications(platform="windows", windows_catalogue=catalogue, force_refresh=True)
             return {**application_diagnostics(inventory, catalogue), **baseline}
         stage = "goal_context"
-        baseline["goal_context"] = build_goal_context(config)
+        context = build_goal_context(config, case_sha256=spec["case_sha256"])
+        baseline["goal_context"] = context
+        if context["policy"] == CHROME_GOAL_POLICY:
+            if spec.get("case_overrides_sha256") and sha256(CHROME_OVERRIDES) != spec["case_overrides_sha256"]:
+                raise ValueError("Chrome case overrides changed after the host request")
+            profile = HOME / "waa-chrome-profile"
+            original_profile = HOME / "AppData" / "Local" / "Google" / "Chrome" / "User Data"
+            if Path(context["profile_directory"]) != profile or not profile.is_dir() or not original_profile.is_dir() or not original_profile.samefile(profile):
+                raise BlockedRule("chrome_profile_context_unavailable", "environment")
         stage = "fsq_config_staging"
         destination = Path.home() / ".fsq"
         stage_guest_configuration(Path(r"C:\fsq_config"), destination)

@@ -41,7 +41,9 @@ async def create_case(
     event_sink: CaseCreateEventSink | None = None,
     settings_loader: SettingsLoader = load_workspace_platform_settings,
     agent_factory: AgentFactory | None = None,
+    defer_publication: bool = False,
 ) -> CaseCreateResult:
+    """Record the Goal; trusted adapters may defer publication until host recovery."""
     normalized_goal = " ".join(request.goal.split())
     if request.udid is not None and request.platform != "ios":
         raise ApplicationError(
@@ -94,7 +96,7 @@ async def create_case(
                 event_sink=event_sink,
                 record=True,
                 case_name=request.case_name,
-                publication_directory=getattr(getattr(settings, "cases", None), "dir", None),
+                publication_directory=None if defer_publication else getattr(getattr(settings, "cases", None), "dir", None),
             )
         )
     except (asyncio.CancelledError, KeyboardInterrupt) as exc:
@@ -181,7 +183,7 @@ def save_recorded_case(request: CaseSaveRequest) -> CaseSaveResult:
 
     draft = False
     try:
-        metadata = json.loads(request.candidate_path.with_name("recording.json").read_text())
+        metadata = json.loads(request.candidate_path.with_name("recording.json").read_text(encoding="utf-8"))
         if not isinstance(metadata, dict) or not isinstance(metadata.get("draft"), bool):
             raise ConfigurationError("Invalid recording metadata.")
         draft = metadata["draft"]

@@ -11,14 +11,18 @@ import yaml
 from fsq_agent.config import (
     AndroidWorkspaceTarget,
     MacOSWorkspaceTarget,
+    WindowsWorkspaceTarget,
     WorkspaceConfig,
     WorkspaceInitResult,
     WorkspacePlatformCreateInput,
     add_workspace_platform,
     create_workspace,
+    create_workspace_at_root,
     inspect_registered_workspace,
     list_workspace_registry,
+    load_quick_test_workspace_settings,
     load_registered_workspace,
+    seed_sandbox_quick_test_workspace,
     update_workspace_platform,
 )
 from fsq_agent.config._user_provider import _register_workspace
@@ -563,3 +567,128 @@ def test_create_workspace_rejects_macos_app_path_that_is_not_bundle_or_executabl
         ).status
         == "available"
     )
+
+
+@pytest.mark.parametrize("initial_root", ["absent", "lease_only", "registered"])
+def test_sandbox_quick_test_seed_publishes_canonical_guest_target(tmp_path: Path, initial_root: str) -> None:
+    user_root = tmp_path / "user"
+    root = (user_root / "quick-test").resolve()
+    lease = root / "wsb-sandbox.json"
+    if initial_root != "absent":
+        if initial_root == "registered":
+            user_root.mkdir()
+            create_workspace_at_root(
+                root_path=root,
+                name="quick-test",
+                platforms=[WorkspacePlatformCreateInput(platform="android", target=AndroidWorkspaceTarget(app_id="com.example.app"))],
+                user_config_root=user_root,
+            )
+        else:
+            root.mkdir(parents=True)
+        lease.write_bytes(b"untouched lease")
+
+    target = WindowsWorkspaceTarget(app_path=tmp_path / "guest-installation" / "OnlyInGuest.EXE", window_title_re="Example", launch_args='--title "Guest App"')
+    assert not target.app_path.exists()
+
+    revision = seed_sandbox_quick_test_workspace(target, user_root)
+
+    config_path = root / ".fsq/config/config.windows.yaml"
+    assert revision == _revision(config_path)
+    assert list_workspace_registry(user_root) == [WorkspaceRegistryEntry(name="quick-test", root_path=root)]
+    assert load_workspace_config(root, "windows") == (WorkspaceConfig(version=2, name="quick-test", root_path=root, platform="windows", target=target), root, config_path)
+    assert (root / ".fsq/runs/windows").is_dir()
+    assert (root / "cases/windows").is_dir()
+    assert (root / "knowledge/windows/project.md").read_bytes() == b""
+    if initial_root != "absent":
+        assert lease.read_bytes() == b"untouched lease"
+    if initial_root == "registered":
+        assert load_registered_workspace("quick-test", "android", user_root).target == AndroidWorkspaceTarget(app_id="com.example.app")
+    with pytest.raises(ConfigurationError, match="Windows application path does not exist"):
+        load_registered_workspace("quick-test", "windows", user_root)
+
+
+@pytest.mark.parametrize("operation", ["create", "add", "quick-test"])
+def test_native_windows_workspace_seed_still_requires_host_executable(tmp_path: Path, operation: str) -> None:
+    user_root = tmp_path / "user"
+    user_root.mkdir()
+    target = WindowsWorkspaceTarget(app_path=tmp_path / "missing.exe")
+    root = user_root / "quick-test"
+    if operation == "add":
+        create_workspace_at_root(
+            root_path=root,
+            name="quick-test",
+            platforms=[WorkspacePlatformCreateInput(platform="android", target=AndroidWorkspaceTarget(app_id="com.example.app"))],
+            user_config_root=user_root,
+        )
+
+    if operation == "create":
+        with pytest.raises(ConfigurationError, match="Windows application path does not exist"):
+            create_workspace_at_root(root_path=root, name="quick-test", platforms=[WorkspacePlatformCreateInput(platform="windows", target=target)], user_config_root=user_root)
+    elif operation == "add":
+        with pytest.raises(ConfigurationError, match="Windows application path does not exist"):
+            add_workspace_platform(name="quick-test", platform="windows", target=target, env={}, user_config_root=user_root)
+    else:
+        with pytest.raises(ConfigurationError, match="Windows application path does not exist"):
+            load_quick_test_workspace_settings("windows", target, user_root)
+
+    assert not (root / ".fsq/config/config.windows.yaml").exists()
+    assert root.exists() == (operation == "add")
+
+
+def test_sandbox_quick_test_seed_preserves_native_winner_and_returns_no_revision(tmp_path: Path) -> None:
+    user_root = tmp_path / "user"
+    native_app = tmp_path / "native.exe"
+    native_app.touch()
+    native_target = WindowsWorkspaceTarget(app_path=native_app)
+    load_quick_test_workspace_settings("windows", native_target, user_root)
+    root = user_root / "quick-test"
+    config_path = root / ".fsq/config/config.windows.yaml"
+    winner = b"# native writer\n" + config_path.read_bytes()
+    config_path.write_bytes(winner)
+    registry = (user_root / "config.yaml").read_bytes()
+
+    assert seed_sandbox_quick_test_workspace(WindowsWorkspaceTarget(app_path=tmp_path / "guest.exe"), user_root) is None
+
+    assert config_path.read_bytes() == winner
+    assert (user_root / "config.yaml").read_bytes() == registry
+    assert load_registered_workspace("quick-test", "windows", user_root).target == native_target
+
+
+@pytest.mark.parametrize("absolute", [True, False])
+def test_sandbox_quick_test_seed_still_checks_executable_path_shape(tmp_path: Path, absolute: bool) -> None:
+    user_root = tmp_path / "user"
+    target = WindowsWorkspaceTarget(app_path=tmp_path / "not-executable.txt" if absolute else Path("relative.exe"))
+
+    with pytest.raises(ConfigurationError, match=r"absolute \.exe"):
+        seed_sandbox_quick_test_workspace(target, user_root)
+
+    assert list_workspace_registry(user_root) == []
+    assert not (user_root / "quick-test").exists()
+
+
+@pytest.mark.parametrize(("damage", "message"), [("name", "identity is conflicting"), ("launch_args", "Windows workspace launch arguments")])
+def test_sandbox_quick_test_seed_validates_existing_windows_config_without_replacing_it(tmp_path: Path, damage: str, message: str) -> None:
+    user_root = tmp_path / "user"
+    user_root.mkdir()
+    native_app = tmp_path / "native.exe"
+    native_app.touch()
+    root = user_root / "quick-test"
+    create_workspace_at_root(
+        root_path=root,
+        name="quick-test",
+        platforms=[WorkspacePlatformCreateInput(platform="windows", target=WindowsWorkspaceTarget(app_path=native_app))],
+        user_config_root=user_root,
+    )
+    config_path = root / ".fsq/config/config.windows.yaml"
+    config = yaml.safe_load(config_path.read_bytes())
+    if damage == "name":
+        config["name"] = "other-workspace"
+    else:
+        config["target"]["launch_args"] = '--title "unmatched'
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    existing = config_path.read_bytes()
+
+    with pytest.raises(ConfigurationError, match=message):
+        seed_sandbox_quick_test_workspace(WindowsWorkspaceTarget(app_path=tmp_path / "guest.exe"), user_root)
+
+    assert config_path.read_bytes() == existing

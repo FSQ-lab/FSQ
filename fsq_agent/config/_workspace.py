@@ -3,6 +3,7 @@
 
 import hashlib
 import os
+import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from fsq_agent.models import (
 SUPPORTED_PLATFORMS = ("android", "web", "windows", "macos", "ios")
 WORKSPACE_CONFIG_DIRECTORY = Path(".fsq/config")
 _QUICK_TEST_WORKSPACE = "quick-test"
+_QUICK_TEST_SANDBOX_LEASE = "wsb-sandbox.json"
 WEB_CHANNEL_EXECUTABLE_NAMES = {
     "chromium": {"chromium", "chromium.exe", "chromium-browser"},
     "chrome": {"chrome", "chrome.exe", "google chrome", "google-chrome", "google-chrome-stable"},
@@ -287,6 +289,17 @@ def _select_workspace_root(selected: Path, name: str) -> tuple[Path, bool]:
     return final_root, selected_is_empty
 
 
+def _exact_workspace_root_is_empty(root: Path, *, allow_sandbox_lease: bool) -> bool:
+    entries = root.iterdir()
+    entry = next(entries, None)
+    if entry is None:
+        return True
+    if not allow_sandbox_lease or entry.name != _QUICK_TEST_SANDBOX_LEASE or next(entries, None) is not None:
+        return False
+    info = entry.lstat()
+    return stat.S_ISREG(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def _require_unregistered_workspace(name: str, root: Path, registered: Sequence[WorkspaceRegistryEntry]) -> None:
     if any(entry.name.casefold() == name.casefold() for entry in registered):
         raise ConfigurationError("A workspace with this name is already registered.", context={"name": name, "workspace_failure": "identity_conflict"})
@@ -325,33 +338,64 @@ def find_quick_test_workspace(user_config_root: str | Path | None = None) -> Wor
     return entry
 
 
+def seed_sandbox_quick_test_workspace(target: WindowsWorkspaceTarget, user_config_root: Path) -> str | None:
+    """Seed the exact Quick Test Workspace using a Windows executable verified in the guest.
+
+    An existing Windows platform is validated, never replaced; only a new publication returns a revision.
+    """
+    (config, _, _, revision), seeded = _initialize_quick_test_workspace("windows", target, user_config_root, guest_verified_windows_target=True)
+    if seeded:
+        return revision
+    saved_target = config.target
+    if isinstance(saved_target, WindowsWorkspaceTarget) and saved_target.launch_args:
+        _parse_windows_launch_args(saved_target.launch_args)
+    return None
+
+
 def _quick_test_workspace_snapshot(platform: str, target: object, user_config_root: str | Path | None) -> tuple[WorkspaceConfig, Path, Path, str]:
+    if target is not None:
+        snapshot, _ = _initialize_quick_test_workspace(platform, target, user_config_root)
+        return snapshot
+    root = _quick_test_root(user_config_root)
+    entry = find_quick_test_workspace(user_config_root)
+    if entry is None:
+        raise ConfigurationError("The Quick Test Workspace is not registered.", context={"workspace_failure": "identity_unavailable"})
+    _validate_quick_test_layout(root, platform)
+    return _read_quick_test_platform(root, platform, entry.name)
+
+
+def _initialize_quick_test_workspace(
+    platform: str, target: object, user_config_root: str | Path | None, *, guest_verified_windows_target: bool = False
+) -> tuple[tuple[WorkspaceConfig, Path, Path, str], bool]:
     user_root = _user_config_root(user_config_root)
     root = _quick_test_root(user_root)
-    if target is None:
-        entry = find_quick_test_workspace(user_root)
-        if entry is None:
-            raise ConfigurationError("The Quick Test Workspace is not registered.", context={"workspace_failure": "identity_unavailable"})
-        _validate_quick_test_layout(root, platform)
-        return _read_quick_test_platform(root, platform, entry.name)
     with _user_config_lock(user_root):
         entry = find_quick_test_workspace(user_root)
         config_path = _workspace_config_path(root, platform)
         name = entry.name if entry is not None else _QUICK_TEST_WORKSPACE
         if entry is not None:
             _validate_quick_test_layout(root, platform)
-        if entry is None or (not config_path.exists() and not config_path.is_symlink()):
-            seed = WorkspacePlatformCreateInput(platform=platform, target=target, env={})
-            if isinstance(seed.target, WindowsWorkspaceTarget) and seed.target.launch_args:
-                _parse_windows_launch_args(seed.target.launch_args)
-            if entry is None:
-                create_workspace_at_root(root_path=root, name=name, platforms=[seed], user_config_root=user_root)
-            else:
-                if inspect_registered_workspace(name, user_root, validate_target_paths=False).status == "unavailable":
-                    raise ConfigurationError("The registered Quick Test Workspace identity is unavailable.", context={"workspace_failure": "identity_unavailable"})
-                add_workspace_platform(name=name, platform=platform, target=seed.target, env={}, user_config_root=user_root)
+            if config_path.exists() or config_path.is_symlink():
+                return _read_quick_test_platform(root, platform, name), False
 
-        return _read_quick_test_platform(root, platform, name)
+        seed = WorkspacePlatformCreateInput(platform=platform, target=target, env={})
+        if isinstance(seed.target, WindowsWorkspaceTarget) and seed.target.launch_args:
+            _parse_windows_launch_args(seed.target.launch_args)
+        if entry is None:
+            _create_workspace_at_root(
+                root_path=root,
+                name=name,
+                platforms=[seed],
+                user_config_root=user_root,
+                allow_sandbox_lease=True,
+                guest_verified_windows_target=guest_verified_windows_target,
+            )
+        else:
+            if inspect_registered_workspace(name, user_root, validate_target_paths=False).status == "unavailable":
+                raise ConfigurationError("The registered Quick Test Workspace identity is unavailable.", context={"workspace_failure": "identity_unavailable"})
+            _add_workspace_platform(name=name, platform=platform, target=seed.target, env={}, user_config_root=user_root, guest_verified_windows_target=guest_verified_windows_target)
+
+        return _read_quick_test_platform(root, platform, name), True
 
 
 def _read_quick_test_platform(root: Path, platform: str, name: str) -> tuple[WorkspaceConfig, Path, Path, str]:
@@ -447,6 +491,8 @@ def _create_workspace(
     platforms: Sequence[WorkspacePlatformCreateInput],
     user_config_root: str | Path | None = None,
     exact_root: bool = False,
+    allow_sandbox_lease: bool = False,
+    guest_verified_windows_target: bool = False,
 ) -> WorkspaceStatus:
     if not platforms:
         raise ConfigurationError("Workspace requires at least one platform configuration.")
@@ -472,14 +518,17 @@ def _create_workspace(
         raise ConfigurationError("Invalid workspace configuration.", context={"errors": exc.errors(include_input=False)}) from exc
     normalized_name = validation_configs[0].name
     for config in validation_configs:
-        _validate_target_paths(config)
+        _validate_target_paths(config, guest_verified_windows_target=guest_verified_windows_target)
 
     created_paths: list[Path] = []
     with _workspace_mutation_lock(normalized_name, user_config_root, selected):
         try:
-            if exact_root and next(selected.iterdir(), None) is not None:
-                raise ConfigurationError("The exact workspace root must be empty.", context={"workspace_failure": "identity_conflict"})  # noqa: TRY301 -- ordinary transaction rollback.
-            final_root, selected_is_empty = _select_workspace_root(selected, normalized_name)
+            if exact_root:
+                if not _exact_workspace_root_is_empty(selected, allow_sandbox_lease=allow_sandbox_lease):
+                    raise ConfigurationError("The exact workspace root must be empty.", context={"workspace_failure": "identity_conflict"})  # noqa: TRY301 -- ordinary transaction rollback.
+                final_root, selected_is_empty = selected, True
+            else:
+                final_root, selected_is_empty = _select_workspace_root(selected, normalized_name)
             registered = list_workspace_registry(user_config_root)
             _require_unregistered_workspace(normalized_name, final_root, registered)
             configs = [config.model_copy(update={"root_path": final_root}) for config in validation_configs]
@@ -510,7 +559,7 @@ def _create_workspace(
         except Exception:
             _rollback_created_paths(created_paths)
             raise
-    return inspect_registered_workspace(normalized_name, user_config_root)
+    return inspect_registered_workspace(normalized_name, user_config_root, validate_target_paths=not guest_verified_windows_target)
 
 
 def create_workspace_at_root(
@@ -521,6 +570,18 @@ def create_workspace_at_root(
     user_config_root: str | Path | None = None,
 ) -> WorkspaceStatus:
     """Create at exactly an absent or empty root, under the ordinary transaction."""
+    return _create_workspace_at_root(root_path=root_path, name=name, platforms=platforms, user_config_root=user_config_root)
+
+
+def _create_workspace_at_root(
+    *,
+    root_path: Path,
+    name: str,
+    platforms: Sequence[WorkspacePlatformCreateInput],
+    user_config_root: str | Path | None,
+    allow_sandbox_lease: bool = False,
+    guest_verified_windows_target: bool = False,
+) -> WorkspaceStatus:
     root = root_path.expanduser()
     if not root.is_absolute() or any(parent.is_symlink() for parent in (root, *root.parents)) or not root.parent.is_dir():
         raise ConfigurationError("The exact workspace root is unsafe or unavailable.", context={"workspace_failure": "unsafe_root"})
@@ -530,7 +591,15 @@ def create_workspace_at_root(
             if not root.exists():
                 root.mkdir()
                 created = True
-            return _create_workspace(selected_path=root, name=name, platforms=platforms, user_config_root=user_config_root, exact_root=True)
+            return _create_workspace(
+                selected_path=root,
+                name=name,
+                platforms=platforms,
+                user_config_root=user_config_root,
+                exact_root=True,
+                allow_sandbox_lease=allow_sandbox_lease,
+                guest_verified_windows_target=guest_verified_windows_target,
+            )
         except Exception:
             if created:
                 try:
@@ -547,6 +616,18 @@ def add_workspace_platform(
     target: object,
     env: Mapping[str, str],
     user_config_root: str | Path | None = None,
+) -> WorkspaceConfig:
+    return _add_workspace_platform(name=name, platform=platform, target=target, env=env, user_config_root=user_config_root)
+
+
+def _add_workspace_platform(
+    *,
+    name: str,
+    platform: str,
+    target: object,
+    env: Mapping[str, str],
+    user_config_root: str | Path | None,
+    guest_verified_windows_target: bool = False,
 ) -> WorkspaceConfig:
     with _workspace_mutation_lock(name, user_config_root):
         entry = _find_registry_entry(name, user_config_root)
@@ -572,7 +653,7 @@ def add_workspace_platform(
             )
         except ValidationError as exc:
             raise ConfigurationError("Invalid workspace platform configuration.", context={"errors": exc.errors(include_input=False)}) from exc
-        _validate_target_paths(candidate)
+        _validate_target_paths(candidate, guest_verified_windows_target=guest_verified_windows_target)
         created_paths: list[Path] = []
         try:
             for directory in (
@@ -647,7 +728,7 @@ def _workspace_yaml_bytes(config: WorkspaceConfig) -> bytes:
     return yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False).encode("utf-8")
 
 
-def _validate_target_paths(config: WorkspaceConfig) -> None:
+def _validate_target_paths(config: WorkspaceConfig, *, guest_verified_windows_target: bool = False) -> None:
     target = config.target
     path: Path | None = None
     description = "target path"
@@ -657,6 +738,13 @@ def _validate_target_paths(config: WorkspaceConfig) -> None:
     elif isinstance(target, WindowsWorkspaceTarget):
         path = target.app_path
         description = "Windows application path"
+        if guest_verified_windows_target:
+            if not path.is_absolute() or path.suffix.casefold() != ".exe":
+                raise ConfigurationError(
+                    "A guest Windows application path must identify an absolute .exe path.",
+                    context={"path": str(path), "workspace_failure": "configuration_conflict"},
+                )
+            return
     elif isinstance(target, MacOSWorkspaceTarget) and target.app_path is not None:
         path = target.app_path
         description = "macOS application path"

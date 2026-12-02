@@ -4,19 +4,23 @@
 from __future__ import annotations
 
 import codecs
+import contextlib
 import ctypes
 import json
 import os
 import re
 import shutil
 import site
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Literal, NoReturn
+from uuid import uuid4
 from xml.sax.saxutils import escape as _xml_escape
 
 import yaml
@@ -33,14 +37,17 @@ from fsq_agent.application import (
     require_initialized_workspace,
 )
 from fsq_agent.config import (
-    WorkspaceRegistryEntry,
     inspect_registered_workspace,
     list_workspace_registry,
     load_user_provider_config,
     load_windows_application_catalogue,
-    register_existing_workspace_root,
+    seed_sandbox_quick_test_workspace,
 )
-from fsq_agent.models import ConfigurationError
+from fsq_agent.models import ConfigurationError, WindowsWorkspaceTarget
+
+from ._wsb_case_publication import publish_sandbox_case
+from ._wsb_lease import Lease, WsbSlot, _environment_ids, slot_lock, start_managed_slot
+from ._wsb_workspace import WINDOWS_CONFIG, clear_workspace_mirror, harvest_workspace, record_workspace, replay_run_input, stage_replay_sources, stage_workspace
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -57,6 +64,8 @@ _GUEST_SITE_PACKAGES = r"C:\fsq_site"
 _GUEST_PACKAGE_ROOT = r"C:\fsq_pkg"
 _GUEST_HOST_FSQ_SNAPSHOT = r"C:\fsq_user_cfg"
 _GUEST_CASE_FILE_DIR = rf"{_GUEST_OUT_DIR}\case_src"
+_RUN_CASE_INPUT_DIR = "run_inputs"
+_GUEST_RUN_CASE_DIR = rf"{_GUEST_CASE_FILE_DIR}\{_RUN_CASE_INPUT_DIR}"
 _GUEST_AUTO_APP_DIR = r"C:\fsq_app"
 _GUEST_RECORDED_STAGING_FILE = "recovered_recorded.fsq.yaml"
 _SETUP_STDERR_MAX_CHARS = 1200
@@ -232,7 +241,7 @@ def _normalize_site_packages_dirs(site_packages: Path | Sequence[Path] | None) -
     return tuple(site_packages)
 
 
-def _render_sitecustomize_source(*, guest_site_dirs: Sequence[str] = (_GUEST_SITE_PACKAGES,)) -> str:
+def _render_sitecustomize_source(*, guest_site_dirs: Sequence[str] = (_GUEST_SITE_PACKAGES,), guest_workspace_root: str = _GUEST_WORKSPACE_ROOT) -> str:
     guest_vc_dlls = rf"{_GUEST_OUT_DIR}\vc_dlls"
     site_dirs_tuple = tuple(guest_site_dirs) if guest_site_dirs else (_GUEST_SITE_PACKAGES,)
     dll_dirs: list[str] = [guest_vc_dlls]
@@ -264,7 +273,7 @@ if hasattr(os, "add_dll_directory"):
             except OSError:
                 pass
 _SANDBOX_MOUNT_CANONICAL = {{
-    os.path.normcase({_GUEST_WORKSPACE_ROOT!r}): {_GUEST_WORKSPACE_ROOT!r},
+    os.path.normcase({guest_workspace_root!r}): {guest_workspace_root!r},
     os.path.normcase({_GUEST_QUICK_TEST_ROOT!r}): {_GUEST_QUICK_TEST_ROOT!r},
 }}
 _orig_is_symlink = pathlib.Path.is_symlink
@@ -323,7 +332,7 @@ else:
 """
 
 
-def _render_guest_bootstrap_source() -> str:
+def _render_guest_bootstrap_source(*, guest_out_dir: str = _GUEST_OUT_DIR, guest_snapshot: str = _GUEST_HOST_FSQ_SNAPSHOT) -> str:
     return f"""# Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
@@ -332,10 +341,13 @@ import pathlib
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
+from runpy import run_path
 
-OUT_DIR = pathlib.Path({_GUEST_OUT_DIR!r})
-SNAPSHOT_FSQ = pathlib.Path({_GUEST_HOST_FSQ_SNAPSHOT!r})
+OUT_DIR = pathlib.Path({guest_out_dir!r})
+SNAPSHOT_FSQ = pathlib.Path({guest_snapshot!r})
 GUEST_FSQ = pathlib.Path.home() / ".fsq"
+
 
 def _sync_user_config() -> None:
     GUEST_FSQ.mkdir(parents=True, exist_ok=True)
@@ -353,13 +365,40 @@ def _sync_user_config() -> None:
 
 def main() -> int:
     spec = json.loads((OUT_DIR / "command.json").read_text(encoding="utf-8"))
-    _sync_user_config()
-    cmd = [sys.executable, "-m", "fsq_agent.cli", *spec["cli_args"]]
+    reused = spec.get("sandbox_reused")
+    job_script = SNAPSHOT_FSQ.parent / "_run_job.py"
+    helpers = run_path(str(job_script)) if reused is True else {{}}
+    cancel_file = OUT_DIR / "cancel.marker"
+    if reused is None:
+        cmd = [sys.executable, "-m", "fsq_agent.cli", *spec["cli_args"]]
+    else:
+        entry = (
+            "from fsq_agent.execution import sandbox_run_provenance\\n"
+            "from fsq_agent.adapters.cli import main\\n"
+        )
+        if reused is True:
+            entry += (
+                "from runpy import run_path\\n"
+                "from pathlib import Path\\n"
+                "from fsq_agent.adapters.cli._main import _DEFER_CASE_PUBLICATION\\n"
+                "_DEFER_CASE_PUBLICATION.set(True)\\n"
+                "run_path(" + repr(str(job_script)) + ")['watch_guest_cancellation'](Path(" + repr(str(cancel_file)) + "))\\n"
+            )
+        entry += "with sandbox_run_provenance(" + repr(reused) + "): main()"
+        cmd = [sys.executable, "-c", entry, *spec["cli_args"]]
     stdout_path = OUT_DIR / "guest_stdout.jsonl"
     stderr_path = OUT_DIR / "guest_stderr.log"
-    with stdout_path.open("w", encoding="utf-8", buffering=1) as out_stream, stderr_path.open("w", encoding="utf-8", buffering=1) as err_stream:
-        proc = subprocess.Popen(cmd, cwd=spec["cwd"], stdout=out_stream, stderr=err_stream, text=True, encoding="utf-8")
-        rc = proc.wait()
+    config_scope = helpers["isolated_guest_user_config"](GUEST_FSQ) if reused is True else nullcontext()
+    with config_scope:
+        _sync_user_config()
+        with stdout_path.open("w", encoding="utf-8", buffering=1) as out_stream, stderr_path.open("w", encoding="utf-8", buffering=1) as err_stream:
+            if reused is True:
+                rc = helpers["run_guest_command"](cmd, cwd=spec["cwd"], stdout=out_stream, stderr=err_stream, cancel_file=cancel_file)
+            else:
+                proc = subprocess.Popen(cmd, cwd=spec["cwd"], stdout=out_stream, stderr=err_stream, text=True, encoding="utf-8")
+                rc = proc.wait()
+    if reused is True:
+        (OUT_DIR / "cleanup.marker").touch()
     (OUT_DIR / "exit_code.txt").write_text(str(rc), encoding="utf-8")
     (OUT_DIR / "done.marker").write_text("done\\n", encoding="utf-8")
     return rc
@@ -401,6 +440,7 @@ class SandboxCommandSpec:
     save_case: str | bool | None = None
     sandbox_spec: QuickTestSandboxSpec | None = None
     user_config_root: Path | None = None
+    cli_wsb: bool = False
 
 
 @dataclass(frozen=True)
@@ -438,33 +478,72 @@ def execute_in_windows_sandbox(
     cancel_check: Callable[[], bool] | None = None,
     timeout_seconds: float = 1800.0,
 ) -> SandboxExecutionOutcome:
-    if sys.platform != "win32":
-        raise _sandbox_unavailable(
-            "Windows Sandbox execution requires a Windows host.",
-            "Run --sandbox wsb on an unlocked Windows 11 host with Windows Sandbox enabled.",
-        )
+    wsb_executable = _require_wsb_executable()
+    host_user_root = (spec.user_config_root or Path.home() / ".fsq").expanduser().absolute()
+    with slot_lock():
+        if cancel_check is not None and cancel_check():
+            return SandboxExecutionOutcome(130, None, "")
+        return _execute_in_locked_sandbox(spec, wsb_executable, host_user_root, event_callback=event_callback, cancel_check=cancel_check, timeout_seconds=timeout_seconds)
 
-    wsb_executable = _resolve_wsb_executable()
-    host_user_root = (spec.user_config_root or Path.home() / ".fsq").expanduser().resolve()
 
+def _execute_in_locked_sandbox(
+    spec: SandboxCommandSpec,
+    wsb_executable: Path,
+    host_user_root: Path,
+    *,
+    event_callback: Callable[[dict[str, object]], None] | None,
+    cancel_check: Callable[[], bool] | None,
+    timeout_seconds: float,
+) -> SandboxExecutionOutcome:
     if spec.kind in {"case_create", "case_test"}:
         workspace, workspace_name = _resolve_initialized_host_workspace(spec.current_directory, spec.user_config_root)
         host_mount_root = workspace
         guest_mount_root = _GUEST_WORKSPACE_ROOT
-        quick_test_was_registered = True
     else:
-        host_mount_root, quick_test_was_registered = _prepare_quick_test_host_root(host_user_root)
+        host_mount_root, _ = _prepare_quick_test_host_root(host_user_root)
         workspace_name = "quick-test"
         guest_mount_root = _GUEST_QUICK_TEST_ROOT
         host_mount_root.mkdir(parents=True, exist_ok=True)
+    lease_file = host_user_root / "quick-test" / "wsb-sandbox.json"
+    if _is_subpath(host_user_root, host_mount_root) or (spec.kind in {"case_create", "case_test"} and _is_subpath(lease_file, host_mount_root)):
+        raise _sandbox_unavailable("The Workspace contains private host FSQ state.", "Use a separate Workspace or the standalone `fsq quick-test run` command.")
 
-    _ensure_no_running_sandboxes(wsb_executable)
+    slot = _wsb_slot(host_user_root, wsb_executable) if spec.cli_wsb else None
+    if slot is None:
+        _ensure_no_running_sandboxes(wsb_executable)
+    elif spec.kind == "quick_test_replay":
+        slot.reconcile()
+        _ensure_no_running_sandboxes(wsb_executable)
 
     resolved_mounts, guest_app, mount_rebases = resolve_sandbox_mounts_and_guest_app(
         app=spec.app,
         current_directory=spec.current_directory,
         sandbox_spec=spec.sandbox_spec,
     )
+    if slot is None or spec.kind == "quick_test_replay":
+        _wsb_slot(host_user_root, wsb_executable).validate_mounts(resolved_mounts)
+    if slot is not None and spec.kind != "quick_test_replay":
+        automatic_app_mount = bool(resolved_mounts) and (spec.sandbox_spec is None or not spec.sandbox_spec.mounts)
+        lease = slot.acquire(mounts=resolved_mounts, setup=spec.sandbox_spec, prefer_existing_app_mount=automatic_app_mount)
+        if lease is not None:
+            if automatic_app_mount and guest_app is not None:
+                parent = resolved_mounts[0].host
+                selected = next(mount for mount in lease.mounts if mount.readonly and parent.is_relative_to(mount.host))
+                relative = parent.relative_to(selected.host)
+                guest_app = str(PureWindowsPath(selected.guest, *relative.parts, PureWindowsPath(guest_app).name))
+            return _execute_attached(
+                spec,
+                wsb_executable,
+                slot,
+                lease,
+                host_user_root=host_user_root,
+                host_mount_root=host_mount_root,
+                workspace_name=workspace_name,
+                guest_app=guest_app,
+                event_callback=event_callback,
+                cancel_check=cancel_check,
+                timeout_seconds=timeout_seconds,
+            )
     python_base, site_packages_dirs, package_root = _discover_python_mounts()
     external_case_files, guest_cli_args = _build_guest_cli_args(
         spec,
@@ -473,29 +552,55 @@ def execute_in_windows_sandbox(
         guest_app=guest_app,
     )
     path_rebases: list[tuple[str, Path]] = [(guest_mount_root, host_mount_root), *mount_rebases]
+    if spec.kind == "quick_test_replay":
+        path_rebases.append((_GUEST_RUN_CASE_DIR, host_mount_root / ".fsq" / "runs" / "windows"))
     for guest_case_path, host_case_path in external_case_files:
         path_rebases.append((guest_case_path, host_case_path))
 
     win_cfg_path = host_mount_root / ".fsq" / "config" / "config.windows.yaml"
-    original_win_cfg_bytes = win_cfg_path.read_bytes() if win_cfg_path.is_file() else None
+    legacy = spec.kind in {"case_create", "case_test"}
+    original_win_cfg_bytes = win_cfg_path.read_bytes() if legacy and win_cfg_path.is_file() else None
     rewrote_host_win_cfg = False
 
     sandbox_id: str | None = None
     connect_proc: subprocess.Popen[bytes] | None = None
     exec_proc: subprocess.Popen[bytes] | None = None
 
-    staging_dir = Path(tempfile.mkdtemp(prefix="fsq-wsb-")).resolve()
-    snapshot_fsq_dir = staging_dir / "user_cfg"
+    staging_root = Path(tempfile.mkdtemp(prefix="fsq-wsb-")).resolve()
+    staging_dir = staging_root / "control"
+    snapshot_fsq_dir = staging_root / "user_cfg"
+    mirror = staging_root / "workspace" if not legacy else None
+    workspace_recorded = False
+    platform_revision: str | None = None
+    terminal_record: dict[str, object] | None = None
     restore_error: ApplicationError | None = None
     active_exception: BaseException | None = None
     recovered_candidate_bytes: bytes | None = None
     try:
+        include_workspace_entry = legacy
+        if mirror is not None:
+            mirror.mkdir()
+            if spec.kind == "quick_test_run":
+                staged = stage_workspace(mirror, host_mount_root, host_user_root, guest_mount_root, quick=True)
+                include_workspace_entry = staged.ready
+                platform_revision = staged.platform_revision
+            elif spec.kind == "quick_test_replay":
+                sources = spec.case_paths or ((spec.case_path,) if spec.case_path is not None else ())
+                contained = [
+                    source
+                    for path in sources
+                    if (source := _resolve_host_case_path_for_sandbox(path, workspace_root=host_mount_root, current_directory=spec.current_directory)) is not None
+                    and source.is_relative_to(host_mount_root)
+                ]
+                stage_replay_sources(mirror, host_mount_root, contained, run_inputs=staging_dir / "case_src" / _RUN_CASE_INPUT_DIR)
+            record_workspace(staging_root, mirror, host_mount_root)
+            workspace_recorded = True
         _prepare_guest_user_config_snapshot(
             host_user_root=host_user_root,
             snapshot_dir=snapshot_fsq_dir,
             workspace_name=workspace_name,
             guest_mount_root=guest_mount_root,
-            include_workspace_entry=(spec.kind not in {"quick_test_run", "quick_test_replay"} or quick_test_was_registered),
+            include_workspace_entry=include_workspace_entry,
         )
         _stage_sandbox_files(
             staging_dir=staging_dir,
@@ -505,19 +610,11 @@ def execute_in_windows_sandbox(
             python_base=python_base,
             site_packages=site_packages_dirs,
             external_case_files=external_case_files,
+            sandbox_reused=False if spec.cli_wsb else None,
         )
         if spec.sandbox_spec is not None and spec.sandbox_spec.setup:
             _write_sandbox_setup_scripts(staging_dir, spec.sandbox_spec.setup)
-        if spec.kind in {"quick_test_run", "quick_test_replay"} and (spec.launch_args or spec.window_title_re is not None):
-            guest_target_spec: dict[str, object] = {}
-            if spec.launch_args:
-                guest_target_spec["launch_args"] = list(spec.launch_args)
-            if spec.window_title_re is not None:
-                guest_target_spec["window_title_re"] = spec.window_title_re
-            (staging_dir / "_guest_spec.json").write_text(
-                json.dumps({"target": guest_target_spec}, ensure_ascii=False),
-                encoding="utf-8",
-            )
+        _stage_guest_target_spec(spec, staging_dir)
         if original_win_cfg_bytes is not None:
             _rewrite_workspace_config_root_path(win_cfg_path, guest_mount_root)
             rewrote_host_win_cfg = True
@@ -531,7 +628,7 @@ def execute_in_windows_sandbox(
             site_packages=site_packages_dirs,
             package_root=package_root,
             snapshot_fsq_dir=snapshot_fsq_dir,
-            host_mount_root=host_mount_root,
+            host_mount_root=mirror if mirror is not None else host_mount_root,
             guest_mount_root=guest_mount_root,
         )
 
@@ -600,34 +697,42 @@ def execute_in_windows_sandbox(
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     _copy_rebased_text_artifact(staged_md, dest, path_rebases=path_rebases, xml_escape=False)
                     result_payload["markdown_summary_path"] = str(dest)
-        if spec.kind == "quick_test_run" and spec.save_case is not None and spec.save_case is not False:
-            recovered_candidate_bytes = _recover_sandbox_recorded_case_bytes(
-                staging_dir=staging_dir,
-                terminal_record=terminal_record,
-                mounts=resolved_mounts,
-            )
     except BaseException as exc:
         active_exception = exc
         raise
     finally:
         _terminate_process_safely(exec_proc)
         _terminate_process_safely(connect_proc)
-        if sandbox_id is not None:
-            _stop_sandbox_instance(wsb_executable, sandbox_id)
-        if rewrote_host_win_cfg or (original_win_cfg_bytes is None and win_cfg_path.is_file()):
-            try:
-                _restore_host_workspace_config(
-                    win_cfg_path=win_cfg_path,
-                    original_bytes=original_win_cfg_bytes,
-                    host_mount_root=host_mount_root,
-                )
-            except ApplicationError as err:
-                restore_error = err
-        _cleanup_staging_dir_best_effort(staging_dir)
+        try:
+            if sandbox_id is not None:
+                _stop_sandbox_instance(wsb_executable, sandbox_id)
+        finally:
+            _cleanup_staging_dir_best_effort(snapshot_fsq_dir)
+            if rewrote_host_win_cfg:
+                try:
+                    _restore_host_workspace_config(win_cfg_path=win_cfg_path, original_bytes=original_win_cfg_bytes, host_mount_root=host_mount_root)
+                except ApplicationError as err:
+                    restore_error = err
+        try:
+            if mirror is not None and workspace_recorded:
+                try:
+                    if spec.kind == "quick_test_run":
+                        revision = platform_revision or _publish_quick_workspace_config(mirror, host_user_root, mount_rebases)
+                        _restore_platform_revision(terminal_record, revision)
+                finally:
+                    harvest_workspace(staging_root)
+                if spec.kind == "quick_test_run" and spec.save_case not in (None, False):
+                    recovered_candidate_bytes = _recover_sandbox_recorded_case_bytes(
+                        staging_dir=staging_dir,
+                        terminal_record=terminal_record,
+                        mounts=resolved_mounts,
+                    )
+        except ApplicationError as err:
+            restore_error = err
+        else:
+            _cleanup_staging_dir_best_effort(staging_root)
     if restore_error is not None and active_exception is None:
         raise restore_error
-    if spec.kind == "quick_test_run" and not quick_test_was_registered and win_cfg_path.is_file():
-        _register_quick_test_on_host_best_effort(host_mount_root, host_user_root)
 
     return SandboxExecutionOutcome(
         exit_code=exit_code,
@@ -635,6 +740,329 @@ def execute_in_windows_sandbox(
         stderr_text=stderr_text,
         recovered_candidate_bytes=recovered_candidate_bytes,
     )
+
+
+def _require_wsb_executable() -> Path:
+    if sys.platform != "win32":
+        raise _sandbox_unavailable(
+            "Windows Sandbox execution requires a Windows host.",
+            "Run Windows Sandbox on an unlocked Windows 11 host with Windows Sandbox enabled.",
+        )
+    return _resolve_wsb_executable()
+
+
+def _wsb_slot(user_root: Path, wsb_executable: Path) -> WsbSlot:
+    return WsbSlot(user_root, wsb_executable, partial(_run_wsb_command, wsb_executable), recover=_recover_attached_workspace)
+
+
+def _recover_attached_workspace(lease: Lease) -> None:
+    snapshots = lease.staging_dir / "snapshots"
+    _safe_wsb_directory(snapshots)
+    _cleanup_staging_dir_best_effort(snapshots)
+    harvest_workspace(lease.staging_dir)
+
+
+def start_managed_windows_sandbox(*, current_directory: Path, app: str | None, sandbox_spec: QuickTestSandboxSpec, ttl_seconds: int, reset: bool) -> dict[str, object]:
+    wsb_executable = _require_wsb_executable()
+    mounts, _, _ = resolve_sandbox_mounts_and_guest_app(app=app, current_directory=current_directory, sandbox_spec=sandbox_spec)
+    return start_managed_slot(Path.home() / ".fsq", wsb_executable, mounts=mounts, setup=sandbox_spec, ttl_seconds=ttl_seconds, reset=reset)
+
+
+def _launch_with_mounts(wsb_executable: Path, mounts: Sequence[QuickTestSandboxMount]) -> str:
+    return _start_sandbox_instance(wsb_executable, mounts=mounts)
+
+
+def mount_managed_windows_sandbox(*, current_directory: Path, mount: QuickTestSandboxMount) -> dict[str, object]:
+    wsb_executable = _require_wsb_executable()
+    mounts, _, _ = resolve_sandbox_mounts_and_guest_app(app=None, current_directory=current_directory, sandbox_spec=QuickTestSandboxSpec(mounts=[mount]))
+    with slot_lock():
+        return _wsb_slot(Path.home() / ".fsq", wsb_executable).mount(mounts[0])
+
+
+def status_managed_windows_sandbox() -> dict[str, object]:
+    wsb_executable = _require_wsb_executable()
+    with slot_lock():
+        return _wsb_slot(Path.home() / ".fsq", wsb_executable).status()
+
+
+def stop_managed_windows_sandbox() -> dict[str, object]:
+    wsb_executable = _require_wsb_executable()
+    with slot_lock():
+        return _wsb_slot(Path.home() / ".fsq", wsb_executable).stop()
+
+
+def reconcile_managed_windows_sandbox() -> str | None:
+    user_root = Path.home() / ".fsq"
+    if sys.platform != "win32" or not (user_root / "quick-test" / "wsb-sandbox.json").exists():
+        return None
+    try:
+        with slot_lock():
+            status = _wsb_slot(user_root, _require_wsb_executable()).reconcile()
+    except ApplicationError:
+        status = None
+    if status is None or status.state == "stale":
+        return "FSQ-managed Sandbox state could not be reconciled; check `fsq sandbox status` after restoring WSB availability."
+    return None
+
+
+def _runtime_signature(runtime: tuple[Path, tuple[Path, ...], Path | None]) -> bytes:
+    base, sites, package = runtime
+    return json.dumps([str(base), [str(path) for path in sites], str(package) if package else None]).encode("utf-8")
+
+
+def _ensure_warm_runtime(lease: Lease, runtime: tuple[Path, tuple[Path, ...], Path | None]) -> None:
+    try:
+        matched = (lease.staging_dir / "runtime.json").read_bytes() == _runtime_signature(runtime)
+    except OSError:
+        matched = False
+    if not matched:
+        raise _sandbox_unavailable("The running Sandbox uses a different or unavailable FSQ runtime.", "Rebuild it with `fsq sandbox start --backend wsb --reset`.")
+
+
+def _prepare_warm_sandbox(wsb_executable: Path, spec: QuickTestSandboxSpec, lease: Lease) -> None:
+    runtime = _discover_python_mounts()
+    python_base, site_dirs, package_root = runtime
+    control = lease.staging_dir / "control"
+    snapshots = lease.staging_dir / "snapshots"
+    quick_workspace = lease.staging_dir / "quick-workspace"
+    case_workspace = lease.staging_dir / "case-workspace"
+    for folder in (control / "runs", snapshots, quick_workspace, case_workspace):
+        folder.mkdir(parents=True)
+    _stage_sandbox_runtime(control, python_base, site_dirs)
+    # Load the process-tree supervisor without importing the FSQ CLI in both guest processes.
+    shutil.copyfile(Path(__file__).with_name("_wsb_guest.py"), snapshots / "_run_job.py")
+    _share_sandbox_folders(
+        wsb_executable,
+        sandbox_id=lease.wsb_id,
+        staging_dir=control,
+        python_base=python_base,
+        site_packages=site_dirs,
+        package_root=package_root,
+        snapshot_fsq_dir=snapshots,
+        host_mount_root=quick_workspace,
+        guest_mount_root=_GUEST_QUICK_TEST_ROOT,
+    )
+    _share_wsb_folder(wsb_executable, lease.wsb_id, case_workspace, _GUEST_WORKSPACE_ROOT, writable=True)
+    connect_proc = _connect_and_background_sandbox_window(wsb_executable, sandbox_id=lease.wsb_id)
+    try:
+        _wait_for_existing_login_session(wsb_executable, sandbox_id=lease.wsb_id)
+        _run_wsb_command(wsb_executable, ["exec", "--id", lease.wsb_id, "-r", "System", "-c", rf"{_GUEST_OUT_DIR}\_setup.cmd", "--raw"], timeout=30.0)
+        if spec.setup:
+            _run_sandbox_setup_commands(wsb_executable, sandbox_id=lease.wsb_id, commands=spec.setup, timeout_seconds=spec.setup_timeout_seconds, staging_dir=control)
+        (lease.staging_dir / "runtime.json").write_bytes(_runtime_signature(runtime))
+    except BaseException:
+        _terminate_process_safely(connect_proc)
+        raise
+    finally:
+        for setup_file in control.glob("_setup*"):
+            setup_file.unlink()
+
+
+def _stage_guest_target_spec(spec: SandboxCommandSpec, staging_dir: Path) -> None:
+    if spec.kind not in {"quick_test_run", "quick_test_replay"} or not (spec.launch_args or spec.window_title_re is not None):
+        return
+    target: dict[str, object] = {}
+    if spec.launch_args:
+        target["launch_args"] = list(spec.launch_args)
+    if spec.window_title_re is not None:
+        target["window_title_re"] = spec.window_title_re
+    (staging_dir / "_guest_spec.json").write_text(json.dumps({"target": target}, ensure_ascii=False), encoding="utf-8")
+
+
+def _execute_attached(
+    spec: SandboxCommandSpec,
+    wsb_executable: Path,
+    slot: WsbSlot,
+    lease: Lease,
+    *,
+    host_user_root: Path,
+    host_mount_root: Path,
+    workspace_name: str,
+    guest_app: str | None,
+    event_callback: Callable[[dict[str, object]], None] | None,
+    cancel_check: Callable[[], bool] | None,
+    timeout_seconds: float,
+) -> SandboxExecutionOutcome:
+    run_seq = uuid4().hex
+    staging_dir = lease.staging_dir / "control" / "runs" / run_seq
+    snapshot = lease.staging_dir / "snapshots" / run_seq
+    guest_out_dir = rf"{_GUEST_OUT_DIR}\runs\{run_seq}"
+    quick = spec.kind == "quick_test_run"
+    guest_workspace = _GUEST_QUICK_TEST_ROOT if quick else _GUEST_WORKSPACE_ROOT
+    mirror = lease.staging_dir / ("quick-workspace" if quick else "case-workspace")
+    workspace_staging = False
+    workspace_recorded = False
+    platform_revision: str | None = None
+    exec_proc: subprocess.Popen[bytes] | None = None
+    exit_code = 5
+    status_result: dict[str, object] | None = None
+    last_run_id: str | None = None
+    healthy = True
+    rebases = [(mount.guest, mount.host) for mount in lease.mounts]
+    try:
+        runtime = _discover_python_mounts()
+        _ensure_warm_runtime(lease, runtime)
+        python_base, site_dirs, package_root = runtime
+        staging_dir.mkdir()
+        if _is_subpath(lease.staging_dir, host_mount_root) or _is_subpath(host_mount_root, lease.staging_dir):
+            raise _sandbox_unavailable("The Workspace overlaps private host Sandbox staging.", "Use a separate Workspace outside the managed Sandbox state.")
+        selected_case = _resolve_host_case_path_for_sandbox(spec.case_path, workspace_root=host_mount_root, current_directory=spec.current_directory) if spec.case_path is not None else None
+        workspace_staging = True
+        staged = stage_workspace(
+            mirror,
+            host_mount_root,
+            host_user_root,
+            guest_workspace,
+            quick=quick,
+            case_path=selected_case,
+            app_path_rebases=[(str(mount.host), mount.guest) for mount in lease.mounts],
+        )
+        platform_revision = staged.platform_revision
+        healthy = False  # The journal must be durable before this mirror can be reused.
+        record_workspace(lease.staging_dir, mirror, host_mount_root)
+        healthy = True
+        workspace_recorded = True
+        _prepare_guest_user_config_snapshot(
+            host_user_root=host_user_root,
+            snapshot_dir=snapshot,
+            workspace_name=workspace_name,
+            guest_mount_root=guest_workspace,
+            include_workspace_entry=staged.ready,
+        )
+        external_cases, cli_args = _build_guest_cli_args(spec, host_mount_root=host_mount_root, guest_mount_root=guest_workspace, guest_app=guest_app)
+        external_cases = [(path.replace(_GUEST_OUT_DIR, guest_out_dir, 1), host) for path, host in external_cases]
+        cli_args = [arg.replace(_GUEST_OUT_DIR, guest_out_dir, 1) if arg.startswith(_GUEST_OUT_DIR + "\\") else arg for arg in cli_args]
+        _stage_sandbox_files(
+            staging_dir=staging_dir,
+            guest_cwd=_GUEST_OUT_DIR if quick else guest_workspace,
+            guest_cli_args=cli_args,
+            include_package_root=package_root is not None,
+            python_base=python_base,
+            site_packages=site_dirs,
+            external_case_files=external_cases,
+            guest_out_dir=guest_out_dir,
+            guest_snapshot=rf"{_GUEST_HOST_FSQ_SNAPSHOT}\{run_seq}",
+            guest_workspace_root=guest_workspace,
+            sandbox_reused=True,
+        )
+        _stage_guest_target_spec(spec, staging_dir)
+        exec_proc = subprocess.Popen(  # noqa: S603
+            [str(wsb_executable), "exec", "--id", lease.wsb_id, "-r", "ExistingLogin", "-d", r"C:\Windows", "-c", rf"cmd.exe /d /c {guest_out_dir}\_user_run.cmd"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        exit_code, status_result, stderr_text = _stream_and_collect_guest_result(
+            staging_dir=staging_dir,
+            exec_proc=exec_proc,
+            host_mount_root=host_mount_root,
+            guest_mount_root=guest_workspace,
+            extra_path_rebases=[*rebases, *external_cases],
+            event_callback=event_callback,
+            cancel_check=cancel_check,
+            cooperative_cancel=True,
+            timeout_seconds=timeout_seconds,
+        )
+        payload = status_result.get("result") if status_result is not None else None
+        if isinstance(payload, dict) and isinstance(payload.get("run_id"), str):
+            last_run_id = payload["run_id"]
+    finally:
+        try:
+            if exec_proc is not None:
+                healthy = _finish_guest_invocation(staging_dir, exec_proc)
+            _cleanup_staging_dir_best_effort(snapshot)
+            if snapshot.exists():
+                healthy = False
+            if healthy and workspace_recorded:
+                try:
+                    if quick:
+                        revision = platform_revision or _publish_quick_workspace_config(mirror, host_user_root, rebases)
+                        _restore_platform_revision(status_result, revision)
+                finally:
+                    harvest_workspace(lease.staging_dir, clear=spec.kind != "case_create")
+                if spec.kind == "case_create":
+                    try:
+                        if status_result is not None and exit_code in (0, 130):
+                            # A late interrupt can exit 130 after Case Create emitted its frozen success.
+                            completed = status_result.get("result")
+                            if status_result.get("type") == "result" and isinstance(completed, dict) and completed.get("status") == "success":
+                                exit_code = publish_sandbox_case(host_workspace=host_mount_root, staged_workspace=mirror, terminal_record=status_result, case_name=spec.case_name)
+                    finally:
+                        clear_workspace_mirror(mirror)
+            elif workspace_staging and not workspace_recorded and healthy:
+                clear_workspace_mirror(mirror)
+        except BaseException:
+            healthy = False
+            raise
+        finally:
+            slot.finish(lease, last_run_id=last_run_id, healthy=healthy)
+    if not healthy and exit_code != 130:
+        raise _sandbox_unavailable("Windows Sandbox invocation cleanup could not be verified.", "Check `fsq sandbox status` before retrying.", details={"stage": "guest_cleanup"})
+    recovered = None
+    if quick and spec.save_case not in (None, False):
+        recovered = _recover_sandbox_recorded_case_bytes(staging_dir=staging_dir, terminal_record=status_result, mounts=lease.mounts)
+    _cleanup_staging_dir_best_effort(staging_dir)
+    return SandboxExecutionOutcome(exit_code, status_result, stderr_text, recovered)
+
+
+def _finish_guest_invocation(staging_dir: Path, exec_proc: subprocess.Popen[bytes]) -> bool:
+    marker = staging_dir / "cleanup.marker"
+    try:
+        cancel_marker = staging_dir / "cancel.marker"
+        if not marker.is_file() and not cancel_marker.is_file() and exec_proc.poll() is None:
+            cancel_marker.touch()
+            deadline = time.monotonic() + 25
+            while not marker.is_file() and exec_proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+        if not marker.is_file():
+            return False
+        if exec_proc.poll() is None:
+            try:
+                exec_proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                return False
+        return True
+    finally:
+        _terminate_process_safely(exec_proc)
+
+
+def _safe_wsb_directory(path: Path) -> Path:
+    for entry in (path, *path.parents):
+        if _is_wsb_redirection(entry):
+            raise _sandbox_unavailable("Windows Sandbox Workspace staging encountered a redirected directory.", "Remove the conflicting redirection and retry.")
+    return path
+
+
+def _is_wsb_redirection(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _is_regular_wsb_file(path: Path) -> bool:
+    info = path.lstat()
+    return stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def _publish_quick_workspace_config(mirror: Path, user_root: Path, rebases: Sequence[tuple[str, Path]]) -> str | None:
+    staged_config = mirror / WINDOWS_CONFIG
+    _safe_wsb_directory(staged_config.parent)
+    if not staged_config.exists() and not staged_config.is_symlink():
+        return None
+    if not _is_regular_wsb_file(staged_config):
+        raise _sandbox_unavailable("The guest Quick Test configuration is not an ordinary file.", "Inspect Windows Sandbox staging.")
+    raw = yaml.safe_load(staged_config.read_bytes())
+    target = raw.get("target") if isinstance(raw, dict) else None
+    for guest, host in rebases:
+        target = _rebase_guest_paths(target, guest_mount_root=guest, host_mount_root=host)
+    return seed_sandbox_quick_test_workspace(WindowsWorkspaceTarget.model_validate(target), user_root)
+
+
+def _restore_platform_revision(terminal_record: dict[str, object] | None, revision: str | None) -> None:
+    payload = terminal_record.get("result") if terminal_record is not None else None
+    if revision is not None and isinstance(payload, dict) and "platform_revision" in payload:
+        payload["platform_revision"] = revision
 
 
 def _cleanup_staging_dir_best_effort(staging_dir: Path) -> None:
@@ -1008,7 +1436,8 @@ def _build_guest_cli_args(
                 )
             if _is_subpath(resolved_case, host_mount_root):
                 rel = resolved_case.relative_to(host_mount_root)
-                guest_case_args.append(str(Path(guest_mount_root) / rel))
+                run_input = replay_run_input(rel)
+                guest_case_args.append(str(Path(_GUEST_RUN_CASE_DIR) / run_input) if run_input is not None else str(Path(guest_mount_root) / rel))
             else:
                 staged_rel = f"{idx:03d}_{resolved_case.name}" if len(raw_paths) > 1 else resolved_case.name
                 guest_case_str = rf"{_GUEST_CASE_FILE_DIR}\{staged_rel}"
@@ -1171,15 +1600,19 @@ def _stage_sandbox_files(
     site_packages: Path | Sequence[Path] | None = None,
     external_case_file: Path | None = None,
     external_case_files: Sequence[tuple[str, Path]] = (),
+    guest_out_dir: str = _GUEST_OUT_DIR,
+    guest_snapshot: str = _GUEST_HOST_FSQ_SNAPSHOT,
+    guest_workspace_root: str = _GUEST_WORKSPACE_ROOT,
+    sandbox_reused: bool | None = None,
 ) -> None:
     site_dirs = _normalize_site_packages_dirs(site_packages)
     guest_site_dirs = tuple(_guest_site_mount_path(idx) for idx in range(max(len(site_dirs), 1)))
     py_shim_dir = staging_dir / "py_shim"
     py_shim_dir.mkdir(parents=True, exist_ok=True)
-    (py_shim_dir / "sitecustomize.py").write_text(_render_sitecustomize_source(guest_site_dirs=guest_site_dirs), encoding="utf-8")
-    (staging_dir / "guest_bootstrap.py").write_text(_render_guest_bootstrap_source(), encoding="utf-8")
+    (py_shim_dir / "sitecustomize.py").write_text(_render_sitecustomize_source(guest_site_dirs=guest_site_dirs, guest_workspace_root=guest_workspace_root), encoding="utf-8")
+    (staging_dir / "guest_bootstrap.py").write_text(_render_guest_bootstrap_source(guest_out_dir=guest_out_dir, guest_snapshot=guest_snapshot), encoding="utf-8")
     (staging_dir / "command.json").write_text(
-        json.dumps({"cwd": guest_cwd, "cli_args": list(guest_cli_args)}, ensure_ascii=False),
+        json.dumps({"cwd": guest_cwd, "cli_args": list(guest_cli_args), "sandbox_reused": sandbox_reused}, ensure_ascii=False),
         encoding="utf-8",
     )
     staged_pairs = list(external_case_files)
@@ -1199,16 +1632,9 @@ def _stage_sandbox_files(
                     message=f"Unable to read Case file for Sandbox staging: {host_path}",
                     action="Verify the Case file exists and is readable, then retry.",
                 ) from exc
-    vc_dll_dir = staging_dir / "vc_dlls"
-    vc_dll_dir.mkdir(parents=True, exist_ok=True)
-    _stage_runtime_dlls(vc_dll_dir=vc_dll_dir, python_base=python_base, site_packages=site_packages)
-
-    setup_lines = [
-        "@echo off",
-        rf'if exist "{_GUEST_OUT_DIR}\vc_dlls\*.dll" (copy /Y "{_GUEST_OUT_DIR}\vc_dlls\*.dll" C:\Windows\System32\ >nul || exit /b 1)',
-    ]
-    (staging_dir / "_setup.cmd").write_bytes(("\r\n".join(setup_lines) + "\r\n").encode("ascii"))
-    py_paths = [rf"{_GUEST_OUT_DIR}\py_shim"]
+    if sandbox_reused is not True:
+        _stage_sandbox_runtime(staging_dir, python_base, site_packages)
+    py_paths = [rf"{guest_out_dir}\py_shim"]
     if include_package_root:
         py_paths.append(_GUEST_PACKAGE_ROOT)
     for guest_site in guest_site_dirs:
@@ -1241,12 +1667,23 @@ def _stage_sandbox_files(
         'set "PYTHONIOENCODING=utf-8"',
         f'set "PYTHONPATH={";".join(py_paths)}"',
         f'set "PATH={";".join(path_entries)}"',
-        rf"{_GUEST_PY_BASE}\python.exe {_GUEST_OUT_DIR}\guest_bootstrap.py > {_GUEST_OUT_DIR}\boot_stdout.log 2>&1",
+        rf"{_GUEST_PY_BASE}\python.exe {guest_out_dir}\guest_bootstrap.py > {guest_out_dir}\boot_stdout.log 2>&1",
     ]
     (staging_dir / "_user_run.cmd").write_bytes(("\r\n".join(user_lines) + "\r\n").encode("ascii"))
 
 
-def _rewrite_workspace_config_root_path(config_path: Path, new_root_path: str) -> None:
+def _stage_sandbox_runtime(staging_dir: Path, python_base: Path | None, site_packages: Path | Sequence[Path] | None) -> None:
+    vc_dll_dir = staging_dir / "vc_dlls"
+    vc_dll_dir.mkdir(parents=True, exist_ok=True)
+    _stage_runtime_dlls(vc_dll_dir=vc_dll_dir, python_base=python_base, site_packages=site_packages)
+    setup_lines = [
+        "@echo off",
+        rf'if exist "{_GUEST_OUT_DIR}\vc_dlls\*.dll" (copy /Y "{_GUEST_OUT_DIR}\vc_dlls\*.dll" C:\Windows\System32\ >nul || exit /b 1)',
+    ]
+    (staging_dir / "_setup.cmd").write_bytes(("\r\n".join(setup_lines) + "\r\n").encode("ascii"))
+
+
+def _rewrite_workspace_config_root_path(config_path: Path, new_root_path: str, *, app_path_rebases: Sequence[tuple[str, str]] = ()) -> None:
     try:
         raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
@@ -1266,6 +1703,14 @@ def _rewrite_workspace_config_root_path(config_path: Path, new_root_path: str) -
             details={"config_path": str(config_path)},
         )
     raw["root_path"] = new_root_path
+    target = raw.get("target")
+    if isinstance(target, dict) and isinstance(target.get("app_path"), str):
+        executable = PureWindowsPath(target["app_path"])
+        for source, dest in app_path_rebases:
+            if executable.is_relative_to(PureWindowsPath(source)):
+                relative = executable.relative_to(PureWindowsPath(source))
+                target["app_path"] = str(PureWindowsPath(dest, relative))
+                break
     try:
         _atomic_write_bytes(config_path, yaml.safe_dump(raw, sort_keys=False, allow_unicode=True).encode("utf-8"))
     except OSError as exc:
@@ -1615,11 +2060,15 @@ def _share_sandbox_folders(
     if package_root is not None:
         shares.append((package_root, _GUEST_PACKAGE_ROOT, False))
     for host_path, guest_path, writable in shares:
-        cmd = ["share", "--id", sandbox_id, "-f", str(host_path), "-s", guest_path]
-        if writable:
-            cmd.append("--allow-write")
-        cmd.append("--raw")
-        _run_wsb_command(wsb_executable, cmd, timeout=30.0)
+        _share_wsb_folder(wsb_executable, sandbox_id, host_path, guest_path, writable=writable)
+
+
+def _share_wsb_folder(wsb_executable: Path, sandbox_id: str, host_path: Path, guest_path: str, *, writable: bool) -> None:
+    cmd = ["share", "--id", sandbox_id, "-f", str(host_path), "-s", guest_path]
+    if writable:
+        cmd.append("--allow-write")
+    cmd.append("--raw")
+    _run_wsb_command(wsb_executable, cmd, timeout=30.0)
 
 
 def _connect_and_background_sandbox_window(wsb_executable: Path, *, sandbox_id: str) -> subprocess.Popen[bytes]:
@@ -1669,15 +2118,15 @@ def _wait_for_existing_login_session(wsb_executable: Path, *, sandbox_id: str) -
 
 
 def _stop_sandbox_instance(wsb_executable: Path, sandbox_id: str) -> None:
+    with contextlib.suppress(ApplicationError):
+        _run_wsb_command(wsb_executable, ["stop", "--id", sandbox_id, "--raw"], timeout=30.0, check=False)
+    completed = _run_wsb_command(wsb_executable, ["list", "--raw"], timeout=15.0, check=True)
     try:
-        subprocess.run(  # noqa: S603
-            [str(wsb_executable), "stop", "--id", sandbox_id, "--raw"],
-            capture_output=True,
-            timeout=30.0,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+        ids = _environment_ids(json.loads(completed.stdout or ""))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise _sandbox_unavailable("Windows Sandbox shutdown could not be verified.", "Inspect `wsb list --raw` before retrying.", details={"stage": "stop"}) from exc
+    if sandbox_id.casefold() in ids:
+        raise _sandbox_unavailable("The disposable Windows Sandbox is still running.", "Close the Sandbox before retrying. FSQ retained staging.", details={"stage": "stop"})
 
 
 def _is_safe_exception_type_name(exc_name: str) -> bool:
@@ -1727,6 +2176,7 @@ def _stream_and_collect_guest_result(
     extra_path_rebases: Sequence[tuple[str, Path]] = (),
     event_callback: Callable[[dict[str, object]], None] | None,
     cancel_check: Callable[[], bool] | None = None,
+    cooperative_cancel: bool = False,
     timeout_seconds: float,
 ) -> tuple[int, dict[str, object] | None, str]:
     done_marker = staging_dir / "done.marker"
@@ -1792,55 +2242,76 @@ def _stream_and_collect_guest_result(
                 pending_fragment = ""
                 process_line(trailing)
 
-    while not done_marker.is_file():
-        if cancel_check is not None and cancel_check():
-            drain_lines(flush_partial=True)
-            return 130, terminal_record, ""
-        if time.monotonic() > deadline:
-            raise _sandbox_unavailable(
-                "Windows Sandbox guest execution timed out before completion.",
-                "Inspect the Workspace Run artifacts or retry with a narrower goal/Case.",
-                details={"stage": "guest_timeout"},
-            )
-        drain_lines()
-        exec_rc = exec_proc.poll()
-        if exec_rc is not None and not done_marker.is_file():
-            time.sleep(0.5)
-            if not done_marker.is_file():
-                drain_lines(flush_partial=True)
-                details: dict[str, object] = {
-                    "stage": "guest_exec",
-                    "exception_type": "SandboxGuestTerminatedError",
-                    "has_boot_stdout": _has_nonempty_file(boot_stdout_path),
-                    "has_guest_stderr": _has_nonempty_file(stderr_path),
-                }
-                if isinstance(exec_rc, int) and not isinstance(exec_rc, bool):
-                    details.update(_exit_code_details("exec", exec_rc))
-                bootstrap_exc_type = _extract_safe_exception_type(bootstrap_error_path)
-                if not bootstrap_exc_type and boot_stdout_path.is_file():
-                    try:
-                        bootstrap_exc_type = extract_safe_stderr_exception_type(boot_stdout_path.read_text(encoding="utf-8", errors="replace"))
-                    except OSError:
-                        bootstrap_exc_type = None
-                if bootstrap_exc_type:
-                    details["bootstrap_exception_type"] = bootstrap_exc_type
-                if stderr_path.is_file():
-                    try:
-                        guest_exc_type = extract_safe_stderr_exception_type(stderr_path.read_text(encoding="utf-8", errors="replace"))
-                    except OSError:
-                        guest_exc_type = None
-                    if guest_exc_type:
-                        details["guest_exception_type"] = guest_exc_type
-                raise ApplicationError(
-                    code=ApplicationErrorCode.INTERNAL_ERROR,
-                    category=ApplicationErrorCategory.INTERNAL,
-                    message="Windows Sandbox guest execution terminated unexpectedly before producing a completion marker.",
-                    action="Inspect Workspace Run artifacts and retry.",
-                    details=details,
-                )
-        time.sleep(0.25)
+    cancel_deadline: float | None = None
+    exec_rc: int | None = None
 
-    drain_lines(flush_partial=True)
+    def request_cancel() -> None:
+        nonlocal cancel_deadline
+        if cancel_deadline is None:
+            (staging_dir / "cancel.marker").touch()
+            cancel_deadline = time.monotonic() + 25.0
+
+    while True:
+        try:
+            if exec_rc is not None or done_marker.is_file() or (cancel_deadline is not None and time.monotonic() >= cancel_deadline):
+                drain_lines(flush_partial=True)
+                break
+            if cancel_deadline is None and cancel_check is not None and cancel_check():
+                if not cooperative_cancel:
+                    drain_lines(flush_partial=True)
+                    return 130, terminal_record, ""
+                request_cancel()
+            if cancel_deadline is None and time.monotonic() > deadline:
+                raise _sandbox_unavailable(
+                    "Windows Sandbox guest execution timed out before completion.",
+                    "Inspect the Workspace Run artifacts or retry with a narrower goal/Case.",
+                    details={"stage": "guest_timeout"},
+                )
+            drain_lines()
+            exec_rc = exec_proc.poll()
+            time.sleep(0.5 if exec_rc is not None and not done_marker.is_file() else 0.25)
+        except KeyboardInterrupt:
+            if not cooperative_cancel:
+                raise
+            request_cancel()
+
+    if not done_marker.is_file() and (cancel_deadline is None or not exit_code_path.is_file()):
+        if cancel_deadline is not None and terminal_record is None:
+            return 130, None, ""
+        details: dict[str, object] = {
+            "stage": "guest_exec",
+            "exception_type": "SandboxGuestTerminatedError",
+            "has_boot_stdout": _has_nonempty_file(boot_stdout_path),
+            "has_guest_stderr": _has_nonempty_file(stderr_path),
+        }
+        completed_payload = terminal_record.get("result") if terminal_record is not None else None
+        if isinstance(completed_payload, dict):
+            details.update({key: value for key in ("run_id", "report_path", "status") if isinstance(value := completed_payload.get(key), str)})
+        if isinstance(exec_rc, int) and not isinstance(exec_rc, bool):
+            details.update(_exit_code_details("exec", exec_rc))
+        bootstrap_exc_type = _extract_safe_exception_type(bootstrap_error_path)
+        if not bootstrap_exc_type and boot_stdout_path.is_file():
+            try:
+                bootstrap_exc_type = extract_safe_stderr_exception_type(boot_stdout_path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                bootstrap_exc_type = None
+        if bootstrap_exc_type:
+            details["bootstrap_exception_type"] = bootstrap_exc_type
+        if stderr_path.is_file():
+            try:
+                guest_exc_type = extract_safe_stderr_exception_type(stderr_path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                guest_exc_type = None
+            if guest_exc_type:
+                details["guest_exception_type"] = guest_exc_type
+        raise ApplicationError(
+            code=ApplicationErrorCode.INTERNAL_ERROR,
+            category=ApplicationErrorCategory.INTERNAL,
+            message="Windows Sandbox guest execution terminated unexpectedly before producing a completion marker.",
+            action="Inspect Workspace Run artifacts and retry.",
+            details=details,
+        )
+
     stderr_text = ""
     if stderr_path.is_file():
         try:
@@ -1919,16 +2390,6 @@ def _copy_rebased_text_artifact(source: Path, destination: Path, *, path_rebases
     raw = source.read_text(encoding="utf-8", errors="replace")
     rebased = _rebase_embedded_paths_in_text(raw, path_rebases=path_rebases, xml_escape=xml_escape)
     destination.write_text(rebased, encoding="utf-8")
-
-
-def _register_quick_test_on_host_best_effort(host_mount_root: Path, host_user_root: Path) -> None:
-    try:
-        entries = list_workspace_registry(host_user_root)
-        if any(item.name.casefold() == "quick-test" or item.root_path.resolve() == host_mount_root.resolve() for item in entries):
-            return
-        register_existing_workspace_root(WorkspaceRegistryEntry(name="quick-test", root_path=host_mount_root.resolve()), host_user_root)
-    except Exception:  # noqa: BLE001, S110 - guest execution result remains authoritative if host registration already raced.
-        pass
 
 
 def _is_subpath(path: Path, parent: Path) -> bool:

@@ -343,9 +343,15 @@ def test_execute_in_windows_sandbox_orchestrates_mounts_rewrites_and_restores_wo
     assert load_user_provider_config(user_root).provider.model == "gpt-4.1"
 
 
-def test_quick_test_sandbox_registers_quick_test_workspace_on_host_and_rewrites_root_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("concurrent_seed", [False, True])
+def test_quick_test_sandbox_registers_quick_test_workspace_on_host_and_rewrites_root_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, concurrent_seed: bool) -> None:
+    from fsq_agent.config import WindowsWorkspaceTarget, load_quick_test_workspace_settings, workspace_revision
+
     user_root = tmp_path / "host_user_fsq"
     save_openai_provider(api_key="sk-real-secret-test-key", model="gpt-4.1", user_config_root=user_root)
+    target_path = tmp_path / "notepad.exe"
+    if concurrent_seed:
+        target_path.touch()
 
     fake_wsb = tmp_path / "wsb.exe"
     fake_wsb.write_text("stub", encoding="utf-8")
@@ -370,20 +376,28 @@ def test_quick_test_sandbox_registers_quick_test_workspace_on_host_and_rewrites_
         def wait(self, timeout: float | None = None) -> int:
             return 0
 
+    real_popen = subprocess.Popen
+
     def fake_popen(args: Sequence[str], **kwargs):
+        if args[0] == "attrib":
+            return real_popen(args, **kwargs)
         if "exec" in args and "ExistingLogin" in args:
+            if concurrent_seed:
+                load_quick_test_workspace_settings("windows", WindowsWorkspaceTarget(app_path=target_path, window_title_re="native writer"), user_root)
             share_call = next(c for c in wsb_calls if c[0] == "share" and c[c.index("-s") + 1] == r"C:\fsq_sandbox")
             staging = Path(share_call[share_call.index("-f") + 1])
-            qt_host_root = user_root / "quick-test"
+            share = next(c for c in wsb_calls if c[0] == "share" and c[c.index("-s") + 1] == r"C:\Users\WDAGUtilityAccount\.fsq\quick-test")
+            qt_host_root = Path(share[share.index("-f") + 1])
             win_cfg = qt_host_root / ".fsq" / "config" / "config.windows.yaml"
             win_cfg.parent.mkdir(parents=True, exist_ok=True)
             win_cfg.write_text(
                 yaml.safe_dump(
                     {
-                        "version": 1,
+                        "version": 2,
+                        "name": "quick-test",
                         "platform": "windows",
                         "root_path": r"C:\Users\WDAGUtilityAccount\.fsq\quick-test",
-                        "target": {"app_path": r"C:\Windows\System32\notepad.exe", "window_title_re": ".*Notepad.*"},
+                        "target": {"app_path": str(target_path), "window_title_re": ".*Notepad.*"},
                     },
                     sort_keys=False,
                 ),
@@ -397,6 +411,7 @@ def test_quick_test_sandbox_registers_quick_test_workspace_on_host_and_rewrites_
                         "result": {
                             "status": "success",
                             "root_path": r"C:\Users\WDAGUtilityAccount\.fsq\quick-test",
+                            "platform_revision": "guest-revision",
                         },
                     }
                 )
@@ -430,8 +445,13 @@ def test_quick_test_sandbox_registers_quick_test_workspace_on_host_and_rewrites_
     assert outcome.exit_code == 0
     qt_host_root = (user_root / "quick-test").resolve()
     assert outcome.terminal_record["result"]["root_path"] == str(qt_host_root)
-    saved_win_cfg = yaml.safe_load((qt_host_root / ".fsq" / "config" / "config.windows.yaml").read_text(encoding="utf-8"))
+    config_path = qt_host_root / ".fsq" / "config" / "config.windows.yaml"
+    saved_win_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     assert saved_win_cfg["root_path"] == str(qt_host_root)
+    assert saved_win_cfg["target"]["window_title_re"] == ("native writer" if concurrent_seed else ".*Notepad.*")
+    assert outcome.terminal_record["result"]["platform_revision"] == ("guest-revision" if concurrent_seed else workspace_revision(config_path))
+    assert (qt_host_root / "cases" / "windows").is_dir()
+    assert (qt_host_root / "knowledge" / "windows").is_dir()
     entries = list_workspace_registry(user_root)
     assert [(e.name, e.root_path.resolve()) for e in entries] == [("quick-test", qt_host_root)]
 
@@ -685,6 +705,64 @@ def test_stream_and_collect_incremental_offset_and_bootstrap_diagnostics(tmp_pat
     assert exc_info.value.details.get("has_guest_stderr") is True
     assert "secret-token-should-not-leak" not in json.dumps(exc_info.value.details)
     assert "raw stderr" not in json.dumps(exc_info.value.details)
+
+
+@pytest.mark.parametrize(("interrupt", "completed_before_interrupt"), [(False, False), (True, False), (True, True)])
+def test_warm_cancellation_waits_for_guest_finalized_run(tmp_path: Path, interrupt: bool, completed_before_interrupt: bool) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import _stream_and_collect_guest_result
+
+    status = "success" if completed_before_interrupt else "cancelled"
+    expected_exit = 0 if completed_before_interrupt else 130
+    result = {"type": "result", "result": {"status": status, "run_id": "original-run", "report_path": r"C:\mirror\report.html"}}
+    stdout = tmp_path / "guest_stdout.jsonl"
+    if completed_before_interrupt:
+        stdout.write_text(json.dumps(result) + "\n", encoding="utf-8")
+
+    def request_cancel() -> bool:
+        if interrupt:
+            raise KeyboardInterrupt
+        return True
+
+    class Guest:
+        def poll(self):
+            if not (tmp_path / "cancel.marker").is_file():
+                return None
+            if not completed_before_interrupt:
+                stdout.write_text(json.dumps(result) + "\n", encoding="utf-8")
+            (tmp_path / "exit_code.txt").write_text(str(expected_exit), encoding="ascii")
+            (tmp_path / "done.marker").touch()
+            return expected_exit
+
+    code, terminal, _ = _stream_and_collect_guest_result(
+        staging_dir=tmp_path,
+        exec_proc=Guest(),  # type: ignore[arg-type]
+        host_mount_root=tmp_path,
+        guest_mount_root=r"C:\mirror",
+        event_callback=None,
+        cancel_check=request_cancel,
+        cooperative_cancel=True,
+        timeout_seconds=5,
+    )
+    assert code == expected_exit
+    assert terminal is not None
+    assert terminal["result"] == {"status": status, "run_id": "original-run", "report_path": str(tmp_path / "report.html")}
+
+
+@pytest.mark.parametrize(
+    ("listed_id", "message"),
+    [("00000000-0000-0000-0000-000000000001", "still running"), ("", "could not be verified"), ("invalid-id", "could not be verified")],
+)
+def test_disposable_stop_requires_verified_guest_exit(monkeypatch: pytest.MonkeyPatch, listed_id: str, message: str) -> None:
+    from fsq_agent.adapters.cli import _windows_sandbox as runner
+
+    def run(_executable, args, **_):
+        if args[0] == "stop":
+            return subprocess.CompletedProcess(args, 1, "", "")
+        return subprocess.CompletedProcess(args, 0, json.dumps({"WindowsSandboxEnvironments": [{"Id": listed_id}]}), "")
+
+    monkeypatch.setattr(runner, "_run_wsb_command", run)
+    with pytest.raises(ApplicationError, match=message):
+        runner._stop_sandbox_instance(Path("wsb.exe"), "00000000-0000-0000-0000-000000000001")
 
 
 def test_emit_sandbox_outcome_preserves_guest_error_exit_code_and_rejects_malformed_record(monkeypatch: pytest.MonkeyPatch) -> None:

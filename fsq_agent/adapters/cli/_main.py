@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import webbrowser
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from enum import IntEnum
 from importlib import metadata as importlib_metadata
@@ -78,6 +79,7 @@ from fsq_agent.models import ConfigurationError
 
 from ._composition import create_case_agent
 from ._quick_test_spec import load_quick_test_spec, merge_quick_test_replay_inputs, merge_quick_test_run_inputs
+from ._sandbox_cli import make_sandbox_group
 from ._windows_sandbox import (
     SandboxCommandSpec,
     _is_windows_preset_id,
@@ -85,12 +87,14 @@ from ._windows_sandbox import (
     ensure_sandbox_platform_supported,
     execute_in_windows_sandbox,
     extract_safe_stderr_exception_type,
+    reconcile_managed_windows_sandbox,
 )
 
 PLATFORMS = click.Choice(["android", "web", "windows", "macos", "ios"])
 SANDBOX_BACKENDS = click.Choice(["wsb"], case_sensitive=False)
 OUTPUTS = click.Choice(["human", "json", "jsonl"])
 RUN_STATUSES = click.Choice(["preparing", "running", "finalizing", "success", "failed", "inconclusive", "cancelled", "error", "interrupted"])
+_DEFER_CASE_PUBLICATION: ContextVar[bool] = ContextVar("defer_sandbox_case_publication", default=False)
 
 
 class ExitCode(IntEnum):
@@ -202,6 +206,8 @@ def _requested_output(args: list[str] | None) -> str:
     values = args or []
     if "--json" in values and "format" in values:
         return "json"
+    if "--json" in values and _requested_operation(values) in {"sandbox.status", "sandbox.stop"}:
+        return "json"
     for index, value in enumerate(values):
         if value == "--output" and index + 1 < len(values):
             return values[index + 1] if values[index + 1] in {"human", "json", "jsonl"} else "human"
@@ -229,7 +235,7 @@ def _requested_operation(args: list[str] | None) -> str:
         positional.append(value)
     if not positional:
         return "fsq"
-    if positional[0] in {"case", "providers", "runs", "quick-test"} and len(positional) > 1:
+    if positional[0] in {"case", "providers", "runs", "quick-test", "sandbox"} and len(positional) > 1:
         return ".".join(positional[:2])
     return positional[0]
 
@@ -445,15 +451,19 @@ def init(
 @click.option("--sandbox", type=SANDBOX_BACKENDS, default=None, help="Include read-only sandbox backend readiness checks (for example: wsb).")
 @click.pass_context
 def doctor(context: click.Context, platform: str | None, sandbox: str | None) -> None:
-    """Diagnose Workspace or host platforms without mutating state."""
+    """Diagnose readiness; with --sandbox wsb, also reconcile expired FSQ-managed state."""
     normalized_sandbox = sandbox.lower() if sandbox is not None else None
+    maintenance_warning = reconcile_managed_windows_sandbox() if normalized_sandbox == "wsb" and platform in {None, "windows"} else None
     result = diagnose_workspace(DoctorRequest(current_directory=Path.cwd(), platform=platform, sandbox=normalized_sandbox))  # type: ignore[arg-type]
+    if maintenance_warning is not None:
+        result = result.model_copy(update={"warnings": (*result.warnings, maintenance_warning)})
     if context.obj["output"] == "human":
         _render_doctor(result)
     else:
         _emit_terminal(context, result.model_dump(mode="json"))
     if result.status == "unavailable":
         raise click.exceptions.Exit(ExitCode.UNAVAILABLE)
+
 
 @main.group(name="case")
 def case_group() -> None:
@@ -576,6 +586,7 @@ def quick_test_run(
                     window_title_re=resolved_window_title_re,
                     save_case=resolved_save_case,
                     sandbox_spec=sandbox_spec,  # type: ignore[arg-type]
+                    cli_wsb=True,
                 ),
                 event_callback=progress,
             )
@@ -855,6 +866,7 @@ def quick_test_replay(
                     launch_args=tuple(resolved_launch_args),
                     window_title_re=resolved_window_title_re,
                     sandbox_spec=sandbox_spec,  # type: ignore[arg-type]
+                    cli_wsb=True,
                 ),
                 event_callback=progress,
             )
@@ -910,6 +922,7 @@ def quick_test_replay(
     if result.status != "success":
         raise click.exceptions.Exit(_case_exit_code(result.status))
 
+
 @case_group.command(name="create")
 @click.option("--platform", type=PLATFORMS, required=True, help="Target platform for Case creation.")
 @click.option("--goal", required=True, help="Natural-language goal to execute and record.")
@@ -942,6 +955,7 @@ def case_create(context: click.Context, platform: str, goal: str, name: str | No
                     non_interactive=context.obj["non_interactive"],
                     goal=goal,
                     case_name=name,
+                    cli_wsb=True,
                 ),
                 event_callback=emit_raw_event,
             )
@@ -952,6 +966,7 @@ def case_create(context: click.Context, platform: str, goal: str, name: str | No
                 CaseCreateRequest(current_directory=Path.cwd(), platform=platform, goal=goal, case_name=name, udid=udid),
                 event_sink=emit_event,
                 agent_factory=create_case_agent,
+                **({"defer_publication": True} if _DEFER_CASE_PUBLICATION.get() else {}),
             )
         )
         _emit_terminal(context, result.model_dump(mode="json"))
@@ -990,6 +1005,7 @@ def case_test(context: click.Context, case_path: Path, platform: str, suggest: b
                     non_interactive=context.obj["non_interactive"],
                     case_path=case_path,
                     suggest=suggest,
+                    cli_wsb=True,
                 ),
             )
             _emit_sandbox_outcome(context, outcome, case_test_suggest=suggest)
@@ -1074,6 +1090,7 @@ def case_format(context: click.Context, case_path: Path, check: bool, show_diff:
         raise click.exceptions.Exit(ExitCode.USAGE)
     if not result.formatted:
         raise click.exceptions.Exit(ExitCode.CASE_FAILED)
+
 
 @main.command()
 @click.option("--host", default="127.0.0.1", show_default=True, help="Host interface to bind the Control Plane server.")
@@ -1540,6 +1557,15 @@ def _emit_sandbox_outcome(context: click.Context, outcome: object, *, case_test_
     exit_code = int(getattr(outcome, "exit_code", ExitCode.INTERNAL))
     stderr_text = str(getattr(outcome, "stderr_text", "") or "").strip()
     if not isinstance(record, dict) or record.get("type") not in {"result", "error"}:
+        if exit_code == ExitCode.INTERRUPTED:
+            _application_error(
+                context,
+                ApplicationError(
+                    code=ApplicationErrorCode.RUN_CANCELLED,
+                    category=ApplicationErrorCategory.INTERNAL,
+                    message="Windows Sandbox execution was interrupted before a terminal result was available.",
+                ),
+            )
         details: dict[str, object] = {
             "stage": "guest_result",
             "exception_type": "SandboxMissingTerminalRecordError",
@@ -1595,6 +1621,10 @@ def _emit_sandbox_outcome(context: click.Context, outcome: object, *, case_test_
             click.echo(f"Candidate Case: {payload.get('candidate_case_path')}")
         if case_test_suggest:
             click.echo("Source Case was not modified.")
+    elif context.obj["output"] != "human" and _context_operation(context) == "case.create" and isinstance(payload, dict) and payload.get("publication_outcome") == "conflict":
+        terminal = result_record(payload, operation="case.create", status="failed", warnings=payload.get("warnings", []))
+        terminal["error"] = {"code": "case.publication_conflict"}
+        click.echo(json.dumps(terminal, ensure_ascii=False, default=str))
     else:
         _emit_terminal(context, payload)
     if exit_code != 0:
@@ -1740,3 +1770,6 @@ def _context_operation(context: click.Context) -> str:
         parts.append(current.info_name or current.command.name or "unknown")
         current = current.parent
     return ".".join(reversed(parts)) or "fsq"
+
+
+main.add_command(make_sandbox_group(emit_terminal=_emit_terminal, emit_error=_application_error))

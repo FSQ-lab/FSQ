@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -115,6 +116,68 @@ async def test_create_case_forwards_progress_and_publishes_only_frozen_completio
     assert terminal.run_id == result.run_id
     assert terminal.payload["status"] == result.status
     assert terminal.message == result.summary == "Search works."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_create_case_defers_only_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deferred: bool) -> None:
+    from fsq_agent._capability_bootstrap import build_capability_registry
+    from fsq_agent.core import ArtifactStore, HarnessFactory, StepRunner
+    from fsq_agent.models import ExecutableStep, PostActionDelaySettings
+
+    monkeypatch.setattr("fsq_agent.application.cases.require_initialized_workspace", lambda _request: SimpleNamespace(workspace=tmp_path))
+    settings = _settings(tmp_path)
+    settings.cases.dir = tmp_path / "cases" / "web"
+
+    class WaitAgent:
+        async def run_in_context(self, task, context, event_sink=None, *, evidence_sink, cancellation_check=None):
+            harness = HarnessFactory().create_harness(platform="web", harness_settings=settings.harness, artifact_store=ArtifactStore(context.run_dir))
+            try:
+                runner = StepRunner(
+                    harness,
+                    capability_registry=build_capability_registry(platform="web"),
+                    evidence_sink=evidence_sink,
+                    post_action_delay_seconds=PostActionDelaySettings(platform=0, common=0),
+                )
+                step = ExecutableStep(step_id="wait", kind="action", action_name="waitMs", params={"duration_ms": 1})
+                assert runner.run_step(context.run_id, step).status == "passed"
+                return DynamicAgentOutcome(task=task, steps=[], verification=VerificationResult(status="success", summary="Wait completed."))
+            finally:
+                harness.close()
+
+    result = await create_case(
+        CaseCreateRequest(current_directory=tmp_path, platform="web", goal="Wait", case_name="wait-case"),
+        settings_loader=lambda _path, _platform: settings,
+        agent_factory=lambda _settings: WaitAgent(),
+        **({"defer_publication": True} if deferred else {}),
+    )
+
+    run = settings.output.runs_dir / result.run_id
+    recorded_case = run / "recorded.fsq.yaml"
+    destination = settings.cases.dir / "wait-case.fsq.yaml"
+    assert result.status == "success"
+    assert result.case_name == "wait-case"
+    assert result.candidate_case_path == recorded_case
+    assert recorded_case.is_file()
+    assert result.report_path.is_file()
+    recording = json.loads((run / "recording.json").read_text(encoding="utf-8"))
+    assert recording["validation_status"] == "passed"
+    assert recording["draft"] is False
+    metadata = json.loads((run / "run.json").read_text(encoding="utf-8"))
+    lineage = [json.loads(line) for line in (run / "lineage.jsonl").read_text(encoding="utf-8").splitlines()]
+    if deferred:
+        assert result.publication_outcome == recording["publication_outcome"] == "not_requested"
+        assert metadata["processing"]["publication"] == {"status": "not_requested", "errors": []}
+        assert result.published_case_path is None
+        assert not destination.exists()
+        assert not (run / "saved-cases").exists()
+        assert all("saved_case_path" not in relation for relation in lineage)
+    else:
+        assert result.publication_outcome == recording["publication_outcome"] == "created"
+        assert metadata["processing"]["publication"]["status"] == "success"
+        assert result.published_case_path == destination
+        assert destination.is_file()
+        assert any(relation.get("saved_case_path") == destination.name for relation in lineage)
 
 
 @pytest.mark.asyncio

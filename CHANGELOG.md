@@ -4,6 +4,8 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
+- Add Workspace-independent `fsq sandbox start`, `mount`, `status`, and `stop` for an interactive, FSQ-owned Windows Sandbox with reusable mappings, one-time guest setup, and an expiring idle lease. Windows `quick-test run`, `case create`, and `case test` selecting WSB can reuse a healthy owned instance; `quick-test replay` and Control Plane do not attach.
+
 ## [0.4.6] - 2026-11-28
 
 - Windows Sandbox CLI (`--sandbox wsb`) execution and `windows_sandbox_prerequisites` readiness diagnostics inspect `WindowsSandbox.exe` when `wsb.exe` is missing, distinguishing pre-24H2 legacy Windows Sandbox installations lacking the `wsb.exe` CLI (`windows.sandbox_legacy_without_cli` / `legacy_windows_sandbox_without_cli`) from uninstalled or disabled Windows Sandbox optional features (`windows.sandbox_cli_missing` / `windows_sandbox_not_enabled`) with administrator `Containers-DisposableClientVM` activation, reboot, and Cloud PC / VM nested-virtualization + Windows 11 24H2+ guidance.

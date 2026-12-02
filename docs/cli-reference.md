@@ -16,11 +16,12 @@ FSQ installs `fsq` and the compatibility alias `fsq-agent`. Both invoke the same
 | Command | Purpose | Workspace required |
 |---|---|---|
 | `fsq init` | Initialize a Workspace platform, a project-local Coding Agent integration, or both. | No |
-| `fsq doctor [--platform PLATFORM] [--sandbox BACKEND]` | Diagnose Workspace or host platforms without mutation (optional `--sandbox wsb` checks Windows Sandbox readiness). | No |
+| `fsq doctor [--platform PLATFORM] [--sandbox BACKEND]` | Diagnose Workspace or host platforms; `--sandbox wsb` reconciles owned Sandbox state before readiness checks. | No |
 | `fsq providers configure/status` | Configure or inspect the user-level Provider. | No |
 | `fsq quick-test context` | Discover platform readiness and device/browser choices without execution. | No project Workspace |
 | `fsq quick-test run` | Execute one standalone Explore goal in the dedicated Quick Test Workspace. | No project Workspace |
 | `fsq quick-test replay CASE_PATHS...` | Deterministically replay one or more Cases/directories without Workspace registration. | No project Workspace |
+| `fsq sandbox start/mount/status/stop` | Manage an interactive Windows Sandbox for repeated Windows CLI tests. | No |
 | `fsq case create` | (Deprecated) Execute one AI-driven goal in a registered Workspace. | Yes |
 | `fsq case test` | (Deprecated) Execute an existing Case once in a registered Workspace. | Yes |
 | `fsq case test --suggest` | (Deprecated) Execute once, then analyze persisted facts. | Yes |
@@ -48,7 +49,7 @@ Web-only `--url` supplies one complete HTTP(S) starting address separately from 
 
 Quick Test needs no registered project Workspace and does not inherit the current project's knowledge, private environment, or settings. Runs use the dedicated `~/.fsq/quick-test/` Workspace and shared user-level Provider settings. It is always Explore; recordings remain Run-local, with no save/publication option. Explicit Case creation and strict replay retain their existing commands.
 
-Optional `--sandbox BACKEND` (currently `wsb` for Windows Sandbox) is accepted on `fsq quick-test context`, `fsq quick-test run`, `fsq case create`, and `fsq case test` when `--platform windows` is selected (invalid backend or non-`windows` platform exits `2`), as well as `fsq doctor --sandbox wsb` in a Workspace with `windows` configured (exit `3` if `windows` is not configured). On `doctor` and `quick-test context`, `--sandbox wsb` runs strictly read-only host readiness checks (`windows_sandbox_cli`, `windows_sandbox_service`, `windows_sandbox_slot`, `windows_sandbox_runtime`) without starting a Sandbox VM. On `quick-test run`, `case create`, and `case test`, an unlocked Windows 11 host with `wsb.exe` enabled and no conflicting active Sandbox session executes the run inside an isolated disposable Windows Sandbox desktop while keeping the Sandbox client window backgrounded (`HWND_BOTTOM` without focus activation) so guest input never steals host keyboard or mouse focus; unavailable or conflicting Sandbox host state exits `4`.
+Selecting `--sandbox wsb` requires Windows. Use `fsq quick-test context --platform windows --sandbox wsb` for read-only readiness checks (`windows_sandbox_cli`, `windows_sandbox_service`, `windows_sandbox_slot`, `windows_sandbox_runtime`). `fsq doctor --sandbox wsb` reconciles dead or expired owned state before read-only readiness checks and does not start a VM. In a registered Workspace, `doctor` requires its Windows platform to be configured (otherwise exit `3`).
 
 Machine operations are `quick-test.context` and `quick-test.run`. JSON returns one terminal envelope; JSONL streams actual progress followed by one terminal result/error when output remains writable. Context exits `0` when startable and `4` when unavailable. Run exits are `0` success, `1` failed/inconclusive, `2` validation, `3` Workspace/configuration, `4` Provider/runtime unavailable, `5` infrastructure, and `130` cancellation/interruption. Interrupting requests finalization of the same Run; missing terminal facts leave the outcome unknown and do not authorize a retry.
 
@@ -112,6 +113,39 @@ Compatible GitHub Copilot and Codex clients discover the same
 distribution. `--no-overwrite` skips each existing managed destination
 independently. At least one of `--platform` or `--agent` is required.
 `init` never installs Driver/Runtime packages or system prerequisites. The public CLI has no `environments` command, `providers list`, or `--install-driver` option.
+
+## Managed Windows Sandbox
+
+```text
+fsq sandbox start [--backend wsb] [--app PRESET_OR_EXE] [--mount HOST:GUEST[:ro|rw]]... [--setup COMMAND]... [--ttl DURATION] [--reset]
+fsq sandbox mount --backend wsb HOST GUEST [--rw]
+fsq sandbox status [--backend wsb] [--json]
+fsq sandbox stop [--backend wsb] [--json]
+```
+
+These commands require no registered Workspace and do not initialize or register one. `start` requires `--backend wsb` or `windows.sandbox: wsb` in the nearest `fsq.yaml`. An explicit `--app` overrides `windows.app`; project-relative app paths resolve from the project file's directory. The app can be a bundled Windows preset or an existing local `.exe`. With no explicit mounts, a local executable's parent directory is mapped read-only to `C:\fsq_app`.
+
+Repeat `--mount` to specify directories; quote paths with spaces (for example `--mount "D:\build output:C:\test_app:ro"`). Guest directories must be absolute, and omitted permissions default to read-only. `mount` adds one mapping to a live managed instance, is idempotent for identical mappings, and requires `--rw` to grant guest writes. Reserved, overlapping, and incompatible mappings are rejected. To replace active mappings, deliberately rebuild the verified managed instance with `start --reset`.
+
+Repeat `--setup` to run startup commands in order, once per instance. Starting again with compatible mounts and unchanged setup reuses and renews the instance; changed setup or `--reset` rebuilds it. The idle TTL defaults to `1h`; use a positive duration such as `30s`, `15m`, or `2h`, or `0` to disable expiry. Successful starts and mounts and completed attached invocations renew the lease. Expiry does not interrupt an active invocation.
+
+Windows `quick-test run`, `case create`, and `case test` with effective backend `wsb` automatically reuse a healthy FSQ-managed instance. Compatible mappings are reused or added; setup is not rerun. With no active Sandbox, they use a disposable VM. An active unowned instance blocks execution. `case create` and `case test` still require an exact registered Workspace. `quick-test replay`, browser Control Plane, and commands without a WSB selection do not attach to the managed instance.
+
+For a local Windows build, start the sandbox once, then rerun the same Quick Test after rebuilding:
+
+```powershell
+fsq sandbox start --backend wsb --app 'out\Default\msedge.exe'
+fsq quick-test run --platform windows --sandbox wsb --app 'out\Default\msedge.exe' --goal 'Verify Settings opens'
+ninja -C out/Default msedge
+fsq quick-test run --platform windows --sandbox wsb --app 'out\Default\msedge.exe' --goal 'Verify Settings opens'
+fsq sandbox stop
+```
+
+Finishing a test releases the application processes owned by that invocation without closing a healthy managed VM. The two tests write separate Run directories; `run.json` records `provenance.sandbox_reused`.
+
+`status` reports `running`, `stopped`, `stale`, or `unmanaged_wsb_running` and includes the managed WSB ID, mounts, remaining idle TTL (`null` when disabled), and ExistingLogin health when applicable. `stop` is idempotent and only tears down a verified FSQ-managed instance; it never stops unmanaged VMs.
+
+Lifecycle commands support global `--output human|json|jsonl`. `status --json` and `stop --json` select a terminal JSON envelope even if another output mode was inherited; the operation names are `sandbox.status` and `sandbox.stop` (`sandbox.start` and `sandbox.mount` for the other commands). Exit `2` means invalid input; exit `4` means host unavailable, unmanaged slot occupied, active mount incompatible, or lifecycle operation failed. See [Windows prerequisites](platform-prerequisites.md#windows).
 
 ## Provider configuration
 

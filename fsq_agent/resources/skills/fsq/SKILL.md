@@ -49,6 +49,16 @@ For Windows Sandbox (`--sandbox wsb`) readiness checks:
 
 `fsq --output json --non-interactive quick-test context --platform windows --sandbox wsb`
 
+When diagnosing a running instance, use `fsq sandbox status --json` to
+distinguish a healthy FSQ-managed slot from stale state or an unmanaged VM.
+An authorized Windows Quick Test selecting `wsb` automatically attaches to a
+healthy managed instance or uses a disposable instance when the slot is empty.
+Do not treat permission for a test as permission to run `sandbox start`,
+`sandbox mount`, `sandbox start --reset`, or `sandbox stop`. Run those
+lifecycle mutations only on explicit user request, including approval for
+setup commands and any host paths or write access exposed to the guest.
+Never stop an unmanaged VM or disable expiry to work around a blocked test.
+
 Read choices, checks, diagnosis, and can_start. A completed non-startable context
 can exit 4 with a valid result; it is not malformed output or a failed test.
 Pending application identification/preparation is not evidence of failure.

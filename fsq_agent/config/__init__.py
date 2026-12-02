@@ -37,6 +37,7 @@ from fsq_agent.config._workspace import (
     find_quick_test_workspace,
     inspect_registered_workspace,
     load_registered_workspace,
+    seed_sandbox_quick_test_workspace,
     update_workspace_platform,
     workspace_revision,
 )
@@ -95,6 +96,7 @@ __all__ = [
     "save_google_gemini_provider",
     "save_kimi_provider",
     "save_openai_provider",
+    "seed_sandbox_quick_test_workspace",
     "update_github_copilot_model",
     "update_workspace_platform",
     "validate_provider_settings",

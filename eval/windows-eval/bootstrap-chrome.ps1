@@ -36,8 +36,19 @@ try {
         }
         Write-Stage 'installing'
         $Process = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', "`"$LocalInstaller`"", '/qn', '/norestart', '/log', "`"$env:TEMP\waa-chrome-install.log`"") -PassThru
+        $Created = $Process.StartTime.ToUniversalTime().Ticks
+        $Image = $Process.Path
+        if ($Image -ne (Join-Path $env:SystemRoot 'System32\msiexec.exe')) {
+            throw 'Unexpected installer process image.'
+        }
         if (!$Process.WaitForExit(480000)) {
-            Stop-Process -Id $Process.Id -ErrorAction Stop
+            $Current = Get-Process -Id $Process.Id -ErrorAction SilentlyContinue
+            if ($null -ne $Current) {
+                if ($Current.StartTime.ToUniversalTime().Ticks -ne $Created -or $Current.Path -ne $Image) {
+                    throw 'Installer PID identity changed; no termination attempted.'
+                }
+                Stop-Process -Id $Current.Id -ErrorAction Stop
+            }
             $Code = 'chrome_install_timeout'
             throw 'Chrome installation exceeded the guest preparation budget.'
         }

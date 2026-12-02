@@ -20,9 +20,25 @@ CASE_NAMES = {
     "366de66e-cbae-4d72-b042-26390db2b145-WOS": "Notepad：保存 draft.txt",
     "a7d4b6c5-569b-452e-9e1d-ffdb3d431d15-WOS": "Notepad：统计 example",
 }
-STATE_NAMES = {"scored": "已评分", "completed": "已完成", "partial": "部分完成", "running": "运行中", "blocked": "被阻塞", "cancelled": "已取消"}
+STATE_NAMES = {"scored": "已评分", "completed": "已完成", "partial": "部分完成", "running": "运行中", "blocked": "被阻塞", "cancelled": "已取消", "paused": "已暂停（保留调试现场）"}
 LARGE_FIELDS = {"fsq_sources", "eval_sources", "original_suite"}
-RESULT_FIELDS = {"domain", "id", "status", "score", "metric_score", "fsq_exit_code", "case_sha256", "cleanup", "errors", "applications"}
+RESULT_FIELDS = {
+    "domain",
+    "id",
+    "status",
+    "score",
+    "metric_score",
+    "fsq_exit_code",
+    "case_sha256",
+    "cleanup",
+    "errors",
+    "applications",
+    "sandbox_id",
+    "session_mode",
+    "reset",
+    "attempted",
+    "debug_state_preserved",
+}
 
 
 def read_json(path):
@@ -130,7 +146,7 @@ def update_index(output):
         for selected in selections:
             key = (selected["domain"], selected["id"])
             row = results.get(key, {"domain": key[0], "id": key[1], "status": report.get("state", "unscored"), "score": None})
-            entry = dict(row, source_report=report_link, attempted=key in results)
+            entry = dict(row, source_report=report_link, attempted=row.get("attempted", key in results))
             if "case_sha256" not in entry and selected.get("sha256"):
                 entry["case_sha256"] = selected["sha256"]
             case = case_directory(directory, key[0], key[1])
@@ -141,6 +157,9 @@ def update_index(output):
             entry["application_candidates"] = diagnostic.get("details", {}).get("candidates", [])
             entry["goal_context"] = full_result.get("goal_context")
             entry["execution_goal_policy"] = report.get("execution_goal_policy", "original_instruction/v1")
+            entry["session_mode"] = full_result.get("session_mode", "per_case_sandbox/v1")
+            entry["reset"] = full_result.get("reset")
+            entry["sandbox_id"] = full_result.get("sandbox_id")
             entry["text_evidence"] = []
             entry["fsq_evidence"] = []
             for item in full_result.get("fsq_evidence", {}).get("files", []):
@@ -174,7 +193,9 @@ def update_index(output):
         "scored_cases": len(scored),
         "unscored_cases": len(cases) - len(scored),
         "mean_scored_cases": sum(scores) / len(scores) if scores else None,
-        "full_suite_mean": sum(scores) / full_count if full_count and len(scored) == full_count else None,
+        "full_suite_mean": sum(scores) / full_count
+        if full_count and len(scored) == full_count and len({row["session_mode"] for row in cases}) <= 1 and not any(row["session_mode"] == "per_app_debug_preserve/v1" for row in cases)
+        else None,
         "source_runs_recorded_separately": len({row["source_report"] for row in cases}) > 1,
         "cases": cases,
     }

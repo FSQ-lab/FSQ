@@ -266,6 +266,12 @@ class NativeEnvironment:
         self.allow_downloads = allow_downloads
         self.action_history = None  # Unknown is NOT an inferred FAIL or DONE.
         self.reference_assets = reference_assets
+        self.forwarders = []
+
+    def close(self):
+        for forwarder in self.forwarders:
+            forwarder.close()
+        self.forwarders.clear()
 
     def cache_file(self, dest):
         path = (self.cache / dest).resolve()
@@ -468,7 +474,7 @@ class NativeEnvironment:
                 if isinstance(command, list) and command and command[0] == "socat":
                     from tcp_forward import start
 
-                    start(command, require_guest)
+                    self.forwarders.append(start(command, require_guest))
                     continue
                 if isinstance(command, list):
                     command = ["chrome" if arg == "google-chrome" else os.path.expanduser(arg) if arg.startswith("~/") else arg for arg in command]

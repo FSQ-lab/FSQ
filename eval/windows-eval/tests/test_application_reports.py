@@ -68,9 +68,9 @@ def test_runner_emits_one_brief_after_entire_selected_app(tmp_path, monkeypatch,
     import run as driver
 
     monkeypatch.setattr(driver, "EVAL_ROOT", tmp_path)
-    monkeypatch.setattr(sys, "argv", ["run.py", "--execute", "--smoke", "--output", str(tmp_path / "output")])
+    monkeypatch.setattr(sys, "argv", ["run.py", "--execute", "--smoke", "--reset-between-cases", "--output", str(tmp_path / "output")])
     monkeypatch.setattr(driver, "validate_execution", lambda *_: None)
-    monkeypatch.setattr(driver, "execute_case", lambda *_: {"status": "scored", "score": 1, "fsq_exit_code": 0})
+    monkeypatch.setattr(driver, "execute_application", lambda args, cases, *_: [{"status": "scored", "score": 1, "fsq_exit_code": 0} for _ in cases])
     assert driver.main() == 0
     captured = capsys.readouterr()
     assert captured.err.count("Notepad：已完成") == 1

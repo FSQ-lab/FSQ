@@ -55,7 +55,7 @@ def wsb_run(args: list[str], *, timeout: float = 90) -> Any:
 
 
 class SandboxSession:
-    def __init__(self, *, run=wsb_run, progress=None):
+    def __init__(self, *, run=wsb_run, progress=None, keep_open=False):
         self.run = run
         self.sandbox_id = str(uuid.uuid4())
         self.start_attempted = False
@@ -63,6 +63,7 @@ class SandboxSession:
         self.created = False
         self.cleanup = "no_session_created"
         self.progress = progress or (lambda stage: None)
+        self.keep_open = keep_open
 
     def __enter__(self):
         self.progress("wsb.list")
@@ -158,7 +159,11 @@ class SandboxSession:
                     except (RuntimeError, ValueError, KeyError, TypeError):
                         pass
                 self.progress("wsb.stop")
-                self.run(["stop", "--id", self.sandbox_id, "--raw"], timeout=60)
+                try:
+                    self.run(["stop", "--id", self.sandbox_id, "--raw"], timeout=60)
+                except SandboxFailure as error:
+                    error.cleanup = self.cleanup
+                    raise
                 self.start_attempted = False
                 self.cleanup = "stopped_owned_sandbox"
                 self.progress("wsb.stopped")
@@ -173,7 +178,11 @@ class SandboxSession:
 
     def __exit__(self, *args):
         try:
-            self.close()
+            if self.created and self.keep_open:
+                self.cleanup = "retained_owned_sandbox"
+                self.progress("wsb.retained")
+            else:
+                self.close()
         finally:
             if len(args) > 1 and isinstance(args[1], SandboxFailure):
                 args[1].cleanup = self.cleanup

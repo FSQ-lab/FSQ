@@ -51,7 +51,8 @@ def test_failed_start_confirmed_absent(monkeypatch):
     assert all(args[0] != "stop" for args in calls)
 
 
-def test_report_records_action_and_no_created_session(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("partial", [False, True])
+def test_report_records_action_and_no_created_session(tmp_path, monkeypatch, capsys, partial):
     import run as driver
 
     root = tmp_path
@@ -93,11 +94,23 @@ def test_report_records_action_and_no_created_session(tmp_path, monkeypatch, cap
     monkeypatch.setattr(driver, "EVAL_ROOT", root)
     monkeypatch.setattr(driver, "arguments", lambda: args)
     failure = SandboxFailure("wsb.start", "start_failed", "Check Sandbox startup permissions.", winerror=5)
-    monkeypatch.setattr(driver, "execute_case", mock.Mock(side_effect=failure))
+
+    def fail_application(args, cases, sources, directory):
+        if partial:
+            case_dir = directory / cases[0].task_id
+            case_dir.mkdir(parents=True)
+            (case_dir / "request.json").write_text(json.dumps({"sandbox_id": "owned"}))
+            (case_dir / "result.json").write_text(json.dumps({"status": "scored", "score": 1, "case_sha256": "wrong", "sandbox_id": "owned"}))
+        raise failure
+
+    monkeypatch.setattr(driver, "execute_application", fail_application)
     assert driver.main() == 2
-    reports = list(output.glob("runs/*/report.json"))
+    reports = list(output.glob("archive/debug/*/report.json"))
     report = json.loads(reports[0].read_bytes())
     assert report["stopped"]["cleanup"] == "no_session_created"
     assert report["stopped"]["code"] == "start_failed"
     assert report["stopped"]["details"]["winerror"] == 5
+    if partial:
+        assert report["results"][0]["status"] == "blocked_guest"
+        assert report["results"][0]["score"] is None
     assert "PRIVATE_TOKEN_MUST_NOT_LEAK" not in json.dumps(report) + capsys.readouterr().out

@@ -22,8 +22,14 @@ def export_run_evidence(python, run_id, workspace, exchange):
         target = exchange / name
         command = [python, "-m", "fsq_agent.cli", "--output", "json", "--non-interactive", "runs", "export", run_id, "--format", kind, "--output", str(target)]
         try:
-            result = subprocess.run(command, cwd=workspace, capture_output=True, text=True, encoding="utf-8", timeout=180, check=False)
-        except (OSError, subprocess.TimeoutExpired) as error:
+            result = subprocess.Popen(command, cwd=workspace, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # On timeout the guest controller, not subprocess.run(), performs
+            # ownership/image/creation-verified cleanup and stops the app session.
+            result.wait(timeout=180)
+        except subprocess.TimeoutExpired as error:
+            errors.append({"format": kind, "code": type(error).__name__})
+            break
+        except OSError as error:
             errors.append({"format": kind, "code": type(error).__name__})
             continue
         if result.returncode or not target.is_file() or not target.stat().st_size:

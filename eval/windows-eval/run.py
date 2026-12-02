@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,7 @@ from goal_context import GOAL_POLICY
 from native_rules import case_coverage
 from notepad_artifact import load_artifact, provision_notepad
 from output_layout import auxiliary_directory, create_run_directory, save_report, update_index, write_json
+from session_reset import DEBUG_MODE, ResetFailure, execution_mode, reset_contract
 from waa_eval import CaseSuite, sha256
 from wsb_driver import EVAL_ROOT, SandboxSession, contained_output
 
@@ -52,6 +54,7 @@ def arguments():
     parser.add_argument("--output", type=Path, default=EVAL_ROOT / "output")
     parser.add_argument("--execute", action="store_true", help="Opt in to real Sandbox execution")
     parser.add_argument("--diagnose-applications", action="store_true", help="Inspect guest application files and public FSQ inventory only; no setup, inference or scoring")
+    parser.add_argument("--verify-session-reuse", action="store_true", help="Exactly two same-app cases; provider-free reset probes, no case setup, inference or scoring")
     parser.add_argument("--confirm-isolated-desktop", action="store_true")
     parser.add_argument("--runtime-python", type=Path, help="Explicit ready FSQ runtime identity")
     parser.add_argument("--python-base", type=Path, help="Its sys.base_prefix with python.exe")
@@ -67,28 +70,100 @@ def arguments():
     parser.add_argument("--baseline-label", help="Required explicit baseline description, not an equivalence assertion")
     parser.add_argument("--fsq-timeout", type=int, default=900)
     parser.add_argument("--session-timeout", type=int, default=1800)
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--reset-between-cases", action="store_true", help="Restore the finite app baseline before each case; opt-in scoring mode")
+    policy.add_argument("--restart-sandbox-per-case", action="store_true", help="Use a fresh Sandbox for each case; the final Sandbox is retained unless --close-sandbox")
+    parser.add_argument("--close-sandbox", action="store_true", help="Stop owned Sandbox after execution, including failure; default preserves the debugging session")
     return parser.parse_args()
 
 
+def selected_session_mode(args):
+    return execution_mode(
+        reset=getattr(args, "reset_between_cases", False) or getattr(args, "verify_session_reuse", False),
+        restart=getattr(args, "restart_sandbox_per_case", False),
+    )
+
+
+def preserve_case_evidence(source, destination, result):
+    """Publish only declared evidence, never guest-private runtime or credentials."""
+    if source.resolve() == destination.resolve():
+        return
+    files = result.get("fsq_evidence", {}).get("files", []) + [item for item in result.get("evidence_files", []) if item.get("status") == "preserved"]
+    for item in files:
+        original = source / item["path"]
+        target = destination / item["path"]
+        if original.is_symlink() or not original.resolve().is_relative_to(source.resolve()) or not original.is_file():
+            raise ValueError("Unsafe or missing per-case session evidence")
+        if not target.resolve().is_relative_to(destination.resolve()) or sha256(original) != item["sha256"]:
+            raise ValueError("Per-case session evidence path/hash mismatch")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(original, target)
+
+
 def execute_case(args, case, sources, directory: Path):
+    """Compatibility callable for a single-case diagnostic; normal runs group by app."""
     coverage = case_coverage(case.load())
     if not coverage["fully_supported"] and not args.diagnose_applications:
         return {"status": "blocked_rule", "score": None, "errors": coverage["gaps"], "coverage": coverage, "cleanup": "no_sandbox_started"}
+    return execute_application(args, [case], sources, directory.parent)[0]
+
+
+def execute_application(args, cases, sources, directory: Path, *, close_on_exit=None):
+    domain = cases[0].domain
+    session_mode = selected_session_mode(args)
+    if close_on_exit is None:
+        close_on_exit = getattr(args, "close_sandbox", False)
+    if any(case.domain != domain for case in cases):
+        raise ValueError("An app session cannot cross original app domains")
+    if not args.diagnose_applications:
+        try:
+            reset_contract(domain)
+        except ResetFailure:
+            directory.mkdir(parents=True, exist_ok=True)
+            write_json(
+                directory / "lifecycle.json",
+                {
+                    "stage": "blocked_reset",
+                    "reason": "unsupported_domain",
+                    "domain": domain,
+                    "session_mode": session_mode,
+                    "cleanup": "no_sandbox_started",
+                },
+            )
+            return [
+                {
+                    "status": "blocked_reset",
+                    "score": None,
+                    "case_sha256": case.identity()["sha256"],
+                    "errors": [{"reason": "unsupported_domain", "domain": domain}],
+                    "reset": {"status": "unsupported"},
+                    "session_mode": session_mode,
+                    "cleanup": "no_sandbox_started",
+                }
+                for case in cases
+            ]
+    directory.mkdir(parents=True, exist_ok=True)
     packages = args.site_packages + args.optional_site_packages
+    bootstrap_source = args.guest_bootstrap
+    if not bootstrap_source and not args.diagnose_applications:
+        bootstrap_source = {"chrome": EVAL_ROOT / "bootstrap-chrome-user.ps1", "msedge": EVAL_ROOT / "bootstrap-edge.ps1"}.get(domain)
     guest_sites = [rf"C:\waa_site_{i}" for i in range(len(packages))]
     examples = args.waa_repo.resolve() / "src/win-arena-container/client/evaluation_examples_windows"
     reference_seed = args.waa_repo / "src/win-arena-container/client/desktop_env/assets/history_empty.sqlite"
     request = {
-        "case_relative": str(case.path.relative_to(examples)),
-        "case_sha256": case.identity()["sha256"],
+        "domain": domain,
         "fsq_sources": sources,
         "guest_sites": guest_sites,
         "fsq_timeout": args.fsq_timeout,
         "has_assets": bool(args.asset_cache),
         "allow_case_downloads": args.allow_case_downloads,
         "reference_seed_sha256": sha256(reference_seed) if reference_seed.is_file() else None,
-        "bootstrap": r"C:\waa_bootstrap\bootstrap.ps1" if args.guest_bootstrap else None,
+        "bootstrap": r"C:\waa_bootstrap\bootstrap.ps1" if bootstrap_source else None,
         "diagnose_applications": args.diagnose_applications,
+        "verify_session_reuse": getattr(args, "verify_session_reuse", False),
+        "session_mode": session_mode,
+        "reset_between_cases": getattr(args, "reset_between_cases", False) or getattr(args, "verify_session_reuse", False),
+        "cases": [],
     }
     (directory / "compatibility.ps1").write_text(COMPATIBILITY, encoding="utf-8")
     process = None
@@ -97,21 +172,43 @@ def execute_case(args, case, sources, directory: Path):
     def progress(stage):
         lifecycle["stage"] = stage
         lifecycle["history"].append(stage)
-        if stage not in {"wsb.stop", "wsb.stopped"}:
+        if stage not in {"wsb.stop", "wsb.stopped", "wsb.retained"}:
             lifecycle["operation_stage"] = stage
         if stage == "wsb.created":
             lifecycle["cleanup"] = "uncertain"
         if stage == "wsb.stopped":
             lifecycle["cleanup"] = "stopped_owned_sandbox"
+        if stage == "wsb.retained":
+            lifecycle["cleanup"] = "retained_owned_sandbox"
         write_json(directory / "lifecycle.json", lifecycle)
 
-    session = SandboxSession(progress=progress)
+    session = SandboxSession(progress=progress, keep_open=not close_on_exit)
+    lifecycle.update(
+        {
+            "sandbox_id": session.sandbox_id,
+            "domain": domain,
+            "session_mode": session_mode,
+            "close_on_exit": close_on_exit,
+            "stop_command": ["wsb.exe", "stop", "--id", session.sandbox_id, "--raw"],
+        }
+    )
     applications = []
     progress("allocated")
     request["sandbox_id"] = session.sandbox_id
+    for case in cases:
+        case_dir = directory / case.task_id
+        case_dir.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "case_id": case.task_id,
+            "case_relative": str(case.path.relative_to(examples)),
+            "case_sha256": case.identity()["sha256"],
+            "sandbox_id": session.sandbox_id,
+        }
+        request["cases"].append(entry)
+        write_json(case_dir / "request.json", entry)
     write_json(directory / "request.json", request)  # Retain owned ID even if start/stop both fail.
     with session:
-        # Only the case exchange is writable. All source, runtimes and auth are read-only.
+        # A single app exchange is mounted once. Each case has a distinct child directory.
         session.share(directory, r"C:\waa_exchange", writable=True)
         session.share(examples, r"C:\waa_cases")  # JSON only; no upstream executable Python mount.
         if request["reference_seed_sha256"]:
@@ -119,23 +216,24 @@ def execute_case(args, case, sources, directory: Path):
         session.share(FSQ_ROOT, r"C:\fsq_source")
         session.share(EVAL_ROOT, r"C:\waa_eval")
         session.share(args.python_base, r"C:\waa_python")
-        session.share(args.fsq_config_snapshot, r"C:\fsq_config")
+        if args.fsq_config_snapshot:
+            session.share(args.fsq_config_snapshot, r"C:\fsq_config")
         for host, guest in zip(packages, guest_sites, strict=True):
             session.share(host, guest)
         if args.dll_dir:
             session.share(args.dll_dir, r"C:\waa_dlls")
         if args.asset_cache:
             session.share(args.asset_cache, r"C:\waa_assets")
-        if args.guest_bootstrap:
+        if bootstrap_source:
             # Only a single parent-authored eval-local script, not an arbitrary host directory.
             bootstrap = directory / "bootstrap"
             bootstrap.mkdir()
-            (bootstrap / "bootstrap.ps1").write_bytes(args.guest_bootstrap.read_bytes())
+            (bootstrap / "bootstrap.ps1").write_bytes(bootstrap_source.read_bytes())
             session.share(bootstrap, r"C:\waa_bootstrap")
-        if args.notepad_artifact:
+        if args.notepad_artifact and domain == "notepad":
             progress("notepad.provision")
             applications.append(provision_notepad(session, args.notepad_artifact, directory))
-        if args.chrome_artifact:
+        if args.chrome_artifact and domain == "chrome":
             progress("chrome.provision")
             applications.append(provision_chrome(session, args.chrome_artifact, directory))
         session.connect()
@@ -145,12 +243,29 @@ def execute_case(args, case, sources, directory: Path):
         try:
             progress("guest.execute")
             process = session.launch(command, working_directory=r"C:\waa_exchange")
-            session.wait(directory / "result.json", process, args.session_timeout)
-            result = json.loads((directory / "result.json").read_bytes())
-            if result.get("case_sha256") != request["case_sha256"] or result.get("sandbox_id") != session.sandbox_id:
+            session.wait(directory / "session-result.json", process, args.session_timeout * len(cases) + 600)
+            terminal = json.loads((directory / "session-result.json").read_bytes())
+            if terminal.get("sandbox_id") != session.sandbox_id:
                 raise RuntimeError("Guest terminal identity mismatch")
+            # The marker is written just before guest exit; require successful controller exit
+            # before returning so no deferred writes can be lost.
+            if hasattr(process, "wait"):
+                if process.wait(timeout=30) != 0:
+                    raise RuntimeError("Guest controller exited unsuccessfully")
+            if terminal.get("reason") == "process_cleanup_failed":
+                session.keep_open = False
+                close_on_exit = True
+                lifecycle["forced_close_reason"] = "guest_process_cleanup_unconfirmed"
+                write_json(directory / "lifecycle.json", lifecycle)
+        except BaseException:
+            # A lost controller can leave model automation running. Preserve normal
+            # case failures, but do not leave an unconfirmed controller active.
+            session.keep_open = False
+            lifecycle["forced_close_reason"] = "guest_controller_exit_unconfirmed"
+            write_json(directory / "lifecycle.json", lifecycle)
+            raise
         finally:
-            # SandboxSession stops the VM even on timeout/interrupt.
+            # End only the owned host CLI proxy; guest state is retained by default.
             if process and process.poll() is None:
                 process.terminate()
                 try:
@@ -158,21 +273,56 @@ def execute_case(args, case, sources, directory: Path):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=10)
-    result["cleanup"] = "stopped_owned_sandbox"
-    if applications:
-        result["applications"] = result.get("applications", []) + applications
-    return result
+    results = []
+    for case in cases:
+        path = directory / case.task_id / "result.json"
+        if path.is_file():
+            result = json.loads(path.read_bytes())
+            if result.get("case_sha256") != case.identity()["sha256"] or result.get("sandbox_id") != session.sandbox_id:
+                raise RuntimeError("Guest case identity mismatch")
+        else:
+            result = {
+                "status": "pending_session_stopped",
+                "score": None,
+                "attempted": False,
+                "case_sha256": case.identity()["sha256"],
+                "sandbox_id": session.sandbox_id,
+                "reason": terminal.get("reason", "app_session_stopped"),
+                "reset": {"status": "not_attempted", "baseline_id": terminal.get("baseline_id")},
+            }
+        result.update({"cleanup": "stopped_owned_sandbox" if close_on_exit else "retained_owned_sandbox", "session_mode": session_mode})
+        result["app_session"] = terminal
+        if terminal.get("reason") == "process_cleanup_failed":
+            result.update({"status": "blocked_reset", "score": None, "cleanup_error": "guest_process_cleanup_failed"})
+        if applications:
+            result["applications"] = result.get("applications", []) + applications
+        write_json(path, result)
+        results.append(result)
+    if not close_on_exit:
+        print(f"Sandbox retained for debugging: {session.sandbox_id}\nStop explicitly: wsb stop --id {session.sandbox_id} --raw", file=sys.stderr)
+    return results
 
 
 def main():
     args = arguments()
+    session_mode = selected_session_mode(args)
     suite = CaseSuite(args.waa_repo, args.variant)
     selected = suite.select(smoke=args.smoke, domains=args.domain, ids=args.case_id)
+    if getattr(args, "verify_session_reuse", False) and (not args.execute or args.diagnose_applications or len(selected) != 2 or len({c.domain for c in selected}) != 1):
+        raise ValueError("Reuse verification requires --execute and exactly two cases from one app")
     if args.diagnose_applications and (not args.execute or len(selected) != 1 or args.guest_bootstrap or args.notepad_artifact or args.chrome_artifact):
         raise ValueError("Application diagnostics requires --execute, exactly one selected case and no bootstrap")
     output = contained_output(EVAL_ROOT, args.output)
     output.mkdir(parents=True, exist_ok=True)
-    mode = "diagnostics" if args.diagnose_applications else "execution" if args.execute else "inventory"
+    mode = (
+        "verification"
+        if getattr(args, "verify_session_reuse", False)
+        else "diagnostics"
+        if args.diagnose_applications
+        else ("debug" if session_mode == DEBUG_MODE else "execution")
+        if args.execute
+        else "inventory"
+    )
     scope = selected[0].domain if len({case.domain for case in selected}) == 1 else "all-windows"
     if len(selected) == 1:
         scope += "-" + selected[0].task_id[:8]
@@ -184,7 +334,9 @@ def main():
         "task_id": "WAA-SANDBOX-001",
         "scoring_implementation": "native-repair/v2",
         "execution_goal_policy": GOAL_POLICY,
-        "mode": "diagnostics" if args.diagnose_applications else "execution" if args.execute else "inventory",
+        "mode": mode,
+        "session_mode": session_mode,
+        "close_sandbox": getattr(args, "close_sandbox", False),
         "state": "running" if args.execute else "inventory",
         "fsq_revision": revision,
         "fsq_sources": sources,
@@ -203,6 +355,7 @@ def main():
             "Unsupported setup/getter/metric rules are inventoried and unscored, never approximated.",
             "Environment/metric errors are unscored, unlike upstream exception-to-zero fallbacks.",
             "Raw CLI logs remain guest-only to prevent credential disclosure.",
+            "Debug mode preserves app state and is not an isolated benchmark. Opt-in finite baseline reset is not whole-VM rollback; only per-case Sandbox restart provides a fresh guest.",
         ],
     }
     save_report(directory, report)
@@ -217,18 +370,29 @@ def main():
     case_dir = None
     try:
         validate_execution(args, inventory, report)
-        for index, case in enumerate(selected):
-            case_dir = directory / case.domain / case.task_id
-            case_dir.mkdir(parents=True)
-            # Any lifecycle/timeout exception stops the suite; never touch unrelated IDs.
-            result = execute_case(args, case, sources, case_dir)
-            result.update({"domain": case.domain, "id": case.task_id})
-            report["results"].append(result)
-            write_json(case_dir / "result.json", result)
-            save_report(directory, report)
+        domains = list(dict.fromkeys(case.domain for case in selected))
+        for domain in domains:
+            app_cases = [case for case in selected if case.domain == domain]
+            case_dir = directory / domain
+            groups = [[case] for case in app_cases] if getattr(args, "restart_sandbox_per_case", False) else [app_cases]
+            for index, group in enumerate(groups):
+                case_dir = directory / domain
+                if getattr(args, "restart_sandbox_per_case", False):
+                    case_dir = case_dir / "sessions" / group[0].task_id
+                    results = execute_application(args, group, sources, case_dir, close_on_exit=index < len(groups) - 1 or getattr(args, "close_sandbox", False))
+                else:
+                    results = execute_application(args, group, sources, case_dir)
+                for case, result in zip(group, results, strict=True):
+                    result.update({"domain": case.domain, "id": case.task_id})
+                    destination = directory / domain / case.task_id
+                    destination.mkdir(parents=True, exist_ok=True)
+                    preserve_case_evidence(case_dir / case.task_id, destination, result)
+                    write_json(destination / "result.json", result)
+                    report["results"].append(result)
+                save_report(directory, report)
             updated = update_index(output)
-            if not args.diagnose_applications and (index + 1 == len(selected) or selected[index + 1].domain != case.domain):
-                emit_application_result(output, updated["applications"], case.domain, sum(item.domain == case.domain for item in selected))
+            if mode == "execution":
+                emit_application_result(output, updated["applications"], domain, len(app_cases))
     except (Exception, KeyboardInterrupt) as exc:
         evidence = error_evidence(exc, "runtime.preparation" if case_dir is None else "execution")
         if case_dir is not None and (case_dir / "lifecycle.json").is_file():
@@ -238,17 +402,65 @@ def main():
                 evidence["cleanup"] = lifecycle["cleanup"]
             evidence["lifecycle"] = str((case_dir / "lifecycle.json").relative_to(directory))
         report["stopped"] = {"exception": type(exc).__name__, "status": "cancelled" if isinstance(exc, KeyboardInterrupt) else "blocked", **evidence}
+        recorded = {(r["domain"], r["id"]) for r in report["results"]}
+        for case in selected:
+            if (case.domain, case.task_id) in recorded:
+                continue
+            details = directory / case.domain / case.task_id / "result.json"
+            if getattr(args, "restart_sandbox_per_case", False):
+                details = directory / case.domain / "sessions" / case.task_id / case.task_id / "result.json"
+            request_path = details.with_name("request.json")
+            try:
+                request = json.loads(request_path.read_bytes()) if request_path.is_file() else {}
+                if not isinstance(request, dict):
+                    raise ValueError("Invalid request")
+            except (OSError, ValueError):
+                request = {}
+            if details.is_file():
+                try:
+                    result = json.loads(details.read_bytes())
+                    if not isinstance(result, dict) or result.get("case_sha256") != case.identity()["sha256"] or not request.get("sandbox_id") or result.get("sandbox_id") != request["sandbox_id"]:
+                        raise ValueError("Invalid partial guest result identity")
+                except (OSError, ValueError) as error:
+                    result = {
+                        "status": "blocked_guest",
+                        "score": None,
+                        "case_sha256": case.identity()["sha256"],
+                        "sandbox_id": request.get("sandbox_id"),
+                        "session_mode": session_mode,
+                        "errors": [{"reason": "incomplete_or_mismatched_guest_result", "source_result_sha256": None if isinstance(error, OSError) else sha256(details)}],
+                    }
+                result["cleanup"] = evidence.get("cleanup", "uncertain")
+            else:
+                result = {
+                    "status": "pending_session_stopped",
+                    "score": None,
+                    "attempted": False,
+                    "reason": evidence["code"],
+                    "case_sha256": case.identity()["sha256"],
+                    "sandbox_id": request.get("sandbox_id"),
+                    "reset": {"status": "not_attempted"},
+                    "session_mode": session_mode,
+                    "cleanup": evidence.get("cleanup", "uncertain") if request else "no_sandbox_started",
+                }
+            result.update({"domain": case.domain, "id": case.task_id})
+            destination = directory / case.domain / case.task_id
+            destination.mkdir(parents=True, exist_ok=True)
+            preserve_case_evidence(details.parent, destination, result)
+            report["results"].append(result)
         report["state"] = report["stopped"]["status"]
         save_report(directory, report)
         update_index(output)
         print(json.dumps({"status": report["stopped"]["status"], "error": evidence, "evidence": str(directory)}))
         return 130 if isinstance(exc, KeyboardInterrupt) else 2
-    if args.diagnose_applications:
-        report["state"] = "completed"
+    if args.diagnose_applications or getattr(args, "verify_session_reuse", False):
+        expected_status = "verified_reset" if getattr(args, "verify_session_reuse", False) else "diagnosed"
+        passed = all(result["status"] == expected_status for result in report["results"])
+        report["state"] = "completed" if passed else "blocked"
         save_report(directory, report)
         update_index(output)
-        print(json.dumps({"mode": "diagnostics", "results": report["results"], "evidence": str(directory)}))
-        return 0 if all(result["status"] == "diagnosed" for result in report["results"]) else 2
+        print(json.dumps({"mode": mode, "results": report["results"], "evidence": str(directory)}))
+        return 0 if passed else 2
     scored = [r for r in report["results"] if r["status"] == "scored"]
     report["summary"] = {
         "full_manifest_cases": len(suite.cases),
@@ -257,9 +469,9 @@ def main():
         "unscored_cases": len(selected) - len(scored),
         "rewritten_score_sum": sum(float(r["score"]) for r in scored),
         # No subset-only or FSQ-success aggregate disguised as full-suite accuracy.
-        "full_suite_mean": (sum(float(r["score"]) for r in scored) / len(suite.cases) if len(scored) == len(suite.cases) else None),
+        "full_suite_mean": (sum(float(r["score"]) for r in scored) / len(suite.cases) if mode == "execution" and len(scored) == len(suite.cases) else None),
     }
-    report["state"] = "completed"
+    report["state"] = "paused" if mode == "debug" and any(result.get("app_session", {}).get("status") == "stopped" for result in report["results"]) else "completed"
     save_report(directory, report)
     update_index(output)
     print(json.dumps({"summary": report["summary"], "evidence": str(directory)}))
@@ -267,7 +479,10 @@ def main():
 
 
 def validate_execution(args, inventory, report):
-    if not args.confirm_isolated_desktop or not args.runtime_python or not args.python_base or not args.site_packages or not args.fsq_config_snapshot or not args.baseline_label:
+    verify = getattr(args, "verify_session_reuse", False)
+    if len({case["domain"] for case in report["selected"]}) > 1 and not getattr(args, "close_sandbox", False):
+        raise ValueError("Retained Sandbox mode requires one app domain; select --domain/--smoke, or use --close-sandbox to release the slot between apps")
+    if not args.confirm_isolated_desktop or not args.runtime_python or not args.python_base or not args.site_packages or (not args.fsq_config_snapshot and not verify) or not args.baseline_label:
         raise ValueError("Execution needs explicit isolation, runtime, packages, provider snapshot and baseline")
     if args.fsq_timeout <= 0 or args.session_timeout <= args.fsq_timeout:
         raise ValueError("Require 0 < FSQ timeout < whole session timeout")
@@ -278,18 +493,21 @@ def validate_execution(args, inventory, report):
     for package in args.site_packages + args.optional_site_packages:
         if not package.is_dir():
             raise SandboxFailure("runtime.preparation", "site_packages_missing", "Correct the existing read-only package directory; do not install packages.", path=str(package))
-    snapshot = auxiliary_directory(EVAL_ROOT, args.fsq_config_snapshot, ".runtime")
-    if (snapshot / "config.yaml").is_symlink() or not (snapshot / "config.yaml").is_file():
-        raise ValueError("Provider snapshot must contain a regular config.yaml")
-    if set(p.name for p in snapshot.iterdir()) - {"config.yaml", "auth"}:
-        raise ValueError("Share only config.yaml + auth, not the entire user home")
-    for path in snapshot.rglob("*"):
-        if path.is_symlink() or not path.resolve().is_relative_to(snapshot):
-            raise ValueError("Provider snapshot links may not escape staging")
+    if args.fsq_config_snapshot:
+        snapshot = auxiliary_directory(EVAL_ROOT, args.fsq_config_snapshot, ".runtime")
+        if (snapshot / "config.yaml").is_symlink() or not (snapshot / "config.yaml").is_file():
+            raise ValueError("Provider snapshot must contain a regular config.yaml")
+        if set(p.name for p in snapshot.iterdir()) - {"config.yaml", "auth"}:
+            raise ValueError("Share only config.yaml + auth, not the entire user home")
+        for path in snapshot.rglob("*"):
+            if path.is_symlink() or not path.resolve().is_relative_to(snapshot):
+                raise ValueError("Provider snapshot links may not escape staging")
     if args.guest_bootstrap:
         contained_output(EVAL_ROOT, args.guest_bootstrap)
+        if len({case["domain"] for case in report["selected"]}) != 1:
+            raise ValueError("An explicit custom bootstrap is restricted to one original app domain")
     if args.notepad_artifact:
-        if args.guest_bootstrap:
+        if args.guest_bootstrap and any(case["domain"] == "notepad" for case in report["selected"]):
             raise ValueError("Pinned Notepad preparation cannot be combined with an arbitrary bootstrap")
         report["notepad_artifact"] = load_artifact(args.notepad_artifact)
     if args.chrome_artifact:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import site
 import subprocess
@@ -20,6 +21,7 @@ from fsq_evidence import export_run_evidence
 from goal_context import build_goal_context
 from guest_readiness import check_guest_readiness
 from native_rules import BlockedRule, NativeEnvironment, case_coverage, evaluate, require_guest
+from session_reset import DEBUG_MODE, HOME, RESET_MODE, AppBaseline, GuestProcesses, ResetFailure, checked_tree, is_reparse, require_case_reset, reset_contract, reset_os_details
 from waa_eval import sha256
 from wsb_driver import fsq_command
 
@@ -156,6 +158,7 @@ def run_case(spec):
     coverage = None
     baseline = {}
     stage = "source_identity"
+    environment = None
     try:
         path = CASES / spec["case_relative"]
         if not path.resolve().is_relative_to(CASES.resolve()) or sha256(path) != spec["case_sha256"]:
@@ -164,16 +167,6 @@ def run_case(spec):
         coverage = case_coverage(config)
         if not coverage["fully_supported"] and not spec.get("diagnose_applications"):
             return {"status": "blocked_rule", "score": None, "errors": coverage["gaps"], "coverage": coverage}
-        SCRATCH.mkdir(exist_ok=False)
-        stage = "fsq_runtime"
-        configure_runtime(spec)
-        import fsq_agent
-
-        if Path(fsq_agent.__file__).resolve() != Path(r"C:\fsq_source\fsq_agent\__init__.py").resolve():
-            raise ValueError("FSQ checkout identity mismatch")
-        for relative, expected in spec["fsq_sources"].items():
-            if sha256(Path(r"C:\fsq_source") / relative) != expected:
-                raise ValueError("FSQ checkout changed")
         stage = "guest_readiness"
         baseline["guest_readiness"] = check_guest_readiness(EXCHANGE / "guest-readiness.png")
         if spec.get("diagnose_applications"):
@@ -189,11 +182,6 @@ def run_case(spec):
         stage = "fsq_config_staging"
         destination = Path.home() / ".fsq"
         stage_guest_configuration(Path(r"C:\fsq_config"), destination)
-        stage = "guest_baseline"
-        if spec.get("bootstrap"):
-            subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", spec["bootstrap"]], cwd=SCRATCH, timeout=600, check=True)
-            if (EXCHANGE / "application-baseline.json").is_file():
-                baseline["applications"] = [json.loads((EXCHANGE / "application-baseline.json").read_text(encoding="utf-8-sig"))]
         if not Path(r"C:\Users\Docker\Documents").samefile(Path.home() / "Documents"):
             raise BlockedRule("guest_Docker_profile_alias_missing")
         reference_assets = Path(r"C:\waa_reference_assets") if spec.get("reference_seed_sha256") else None
@@ -208,7 +196,10 @@ def run_case(spec):
         stage = "fsq_public_cli"
         out, err = SCRATCH / "fsq-stdout.json", SCRATCH / "fsq-stderr.log"
         with out.open("w", encoding="utf-8") as stdout, err.open("w", encoding="utf-8") as stderr:
-            cli = subprocess.run(fsq_command(PYTHON, baseline["goal_context"]["submitted_goal"]), cwd=SCRATCH, stdout=stdout, stderr=stderr, timeout=spec["fsq_timeout"], check=False)
+            cli = subprocess.Popen(fsq_command(PYTHON, baseline["goal_context"]["submitted_goal"]), cwd=SCRATCH, stdout=stdout, stderr=stderr)
+            # wait() never kills an unverified PID on timeout. The session controller
+            # closes exact revalidated guest processes and stops this app session.
+            cli.wait(timeout=spec["fsq_timeout"])
         cli_record = (
             project_cli(out.read_text(encoding="utf-8-sig"))
             if out.stat().st_size <= 1024 * 1024
@@ -227,6 +218,8 @@ def run_case(spec):
         if cli.returncode not in {0, 1}:
             result["metric_score"] = result["score"]
             result["status"], result["score"] = "blocked_fsq", None
+        if any(error.get("code") == "TimeoutExpired" for error in exported.get("errors", [])):
+            result.update({"status": "blocked_fsq", "score": None, "errors": [{"stage": "fsq_evidence_export", "reason": "CLI_timeout_app_session_stopped"}]})
         return result
     except BlockedRule as exc:
         return {
@@ -256,6 +249,273 @@ def run_case(spec):
         if isinstance(exc, ModuleNotFoundError):
             error["module"] = exc.name
         return {"status": "blocked_guest", "score": None, "errors": [error], "coverage": coverage, **baseline}
+    finally:
+        if environment is not None:
+            environment.close()
+
+
+def validate_case_entry(entry, domain, *, require_related_apps=True):
+    task_id = entry["case_id"]
+    if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,100}", task_id):
+        raise ValueError("Unsafe case ID")
+    relative = Path(entry["case_relative"])
+    if relative.is_absolute() or ".." in relative.parts or relative.parts != ("examples", domain, task_id + ".json") and relative.parts != ("examples_noctxt", domain, task_id + ".json"):
+        raise ValueError("Case path/ID/domain mismatch")
+    if sha256(CASES / relative) != entry["case_sha256"]:
+        raise ValueError("Original case identity mismatch")
+    config = json.loads((CASES / relative).read_bytes())
+    if config["id"] != task_id:
+        raise ValueError("Original JSON ID mismatch")
+    allowed_apps = ([domain], ["edge"]) if domain == "msedge" else ([domain],)
+    if require_related_apps and config.get("related_apps") not in allowed_apps:
+        raise ResetFailure("related_apps_outside_reset_contract")
+    return config
+
+
+def atomic_result(path, result):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
+def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_factory=GuestProcesses, case_runner=run_case):
+    """One long-lived controller; no subprocess per case can become the controller."""
+    global EXCHANGE, SCRATCH
+    require_guest()
+    reset_enabled = spec.get("reset_between_cases", False) or spec.get("verify_session_reuse", False)
+    session_mode = spec.get("session_mode", RESET_MODE if reset_enabled else DEBUG_MODE)
+    session_root = HOME / "waa_session"
+    session_root.mkdir(exist_ok=False)
+    runtime = session_root / "runtime"
+    runtime.mkdir()
+    SCRATCH = runtime
+    configure_runtime(spec)
+    import fsq_agent
+
+    if Path(fsq_agent.__file__).resolve() != Path(r"C:\fsq_source\fsq_agent\__init__.py").resolve():
+        raise ValueError("FSQ checkout identity mismatch")
+    for relative, expected in spec["fsq_sources"].items():
+        if sha256(Path(r"C:\fsq_source") / relative) != expected:
+            raise ValueError("FSQ checkout changed")
+    if len({c["case_id"] for c in spec["cases"]}) != len(spec["cases"]):
+        raise ValueError("Duplicate case IDs")
+    processes = processes_factory(spec["domain"])
+    applications = []
+    baseline = None
+    active_entry = None
+    original_cwd = Path.cwd()
+    terminal = {"sandbox_id": spec["sandbox_id"], "status": "completed", "session_mode": session_mode, "controller_pid": os.getpid()}
+    try:
+        # Validate every immutable request before executing ANY task or bootstrap.
+        for entry in spec["cases"]:
+            validate_case_entry(entry, spec["domain"], require_related_apps=not spec.get("diagnose_applications"))
+            if entry["sandbox_id"] != spec["sandbox_id"]:
+                raise ValueError("Case Sandbox ID mismatch")
+            child = exchange / entry["case_id"]
+            if is_reparse(child) or json.loads((child / "request.json").read_bytes()) != entry:
+                raise ValueError("Case exchange/request identity mismatch")
+        if not spec.get("diagnose_applications"):
+            reset_contract(spec["domain"])
+            if os.path.lexists(HOME / ".fsq"):
+                raise ResetFailure("preexisting_fsq_home")
+            check_guest_readiness(exchange / "session-readiness.png")
+            if spec.get("bootstrap"):
+                bootstrap = subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", spec["bootstrap"]], cwd=runtime)
+                if bootstrap.wait(timeout=600) != 0:
+                    raise ResetFailure("guest_bootstrap_failed")
+            if (exchange / "application-baseline.json").is_file():
+                applications = [json.loads((exchange / "application-baseline.json").read_text(encoding="utf-8-sig"))]
+            if spec["domain"] == "notepad" and (exchange / "notepad-deployment.json").is_file():
+                applications.append(dict(json.loads((exchange / "notepad-deployment.json").read_text(encoding="utf-8-sig")), application="notepad"))
+            if reset_enabled:
+                processes.close()
+                baseline = baseline_factory(spec["domain"], session_root / "baseline")
+                terminal["baseline_id"] = baseline.identity
+                atomic_result(
+                    exchange / "baseline.json",
+                    {
+                        "baseline_id": baseline.identity,
+                        "mode": RESET_MODE,
+                        "domain": spec["domain"],
+                        "captured_after_bootstrap": True,
+                        "scope": getattr(baseline, "scope", {}),
+                        "controller_pid": os.getpid(),
+                    },
+                )
+        for index, entry in enumerate(spec["cases"]):
+            active_entry = entry
+            EXCHANGE = exchange / entry["case_id"]
+            SCRATCH = session_root / entry["case_id"]
+            SCRATCH.mkdir(exist_ok=False)
+            temp = SCRATCH / "temp"
+            temp.mkdir()
+            os.environ["TEMP"] = os.environ["TMP"] = str(temp)
+            os.chdir(SCRATCH)
+            result = {
+                "score": None,
+                "status": "blocked_reset",
+                "reset": {"status": "failed" if reset_enabled else "not_requested", "baseline_id": baseline.identity if baseline else None, "mode": session_mode},
+            }
+            stopped = False
+            try:
+                if is_reparse(EXCHANGE) or json.loads((EXCHANGE / "request.json").read_bytes()) != entry:
+                    raise ResetFailure("case_exchange_identity_changed")
+                if reset_enabled and not spec.get("verify_session_reuse") and not spec.get("diagnose_applications"):
+                    require_case_reset(validate_case_entry(entry, spec["domain"]))
+                # This ordering is deliberate: close -> restore -> original case setup.
+                stopped_pids = processes.close() if reset_enabled else []
+                for app in applications:
+                    if sha256(Path(app["executable"])) != app["exe_sha256"]:
+                        raise ResetFailure("application_executable_drift")
+                if baseline:
+                    result["reset"] = baseline.restore()
+                if spec.get("verify_session_reuse"):
+                    result.update(verify_reset_probe(spec, entry, baseline, SCRATCH))
+                else:
+                    result.update(case_runner(dict(spec, **entry)))
+                result["process_cleanup_before"] = stopped_pids
+                stopped = result["status"] in {"blocked_guest", "blocked_fsq", "blocked_reset"}
+                if session_mode == DEBUG_MODE and not spec.get("diagnose_applications") and (result["status"] != "scored" or result.get("score") != 1 or result.get("fsq_exit_code", 0) != 0):
+                    stopped = True
+                    result["session_stop_reason"] = "debug_failure_preserved"
+                if any(error.get("exception") in {"TimeoutExpired", "TimeoutError"} or "timeout" in error.get("reason", "").casefold() for error in result.get("errors", [])):
+                    stopped = True
+                    result["session_stop_reason"] = "guest_operation_timeout"
+            except Exception as error:
+                result.update(
+                    {
+                        "status": "blocked_reset",
+                        "score": None,
+                        "errors": [{"stage": "app_reset", "exception": type(error).__name__, "reason": str(error) if isinstance(error, ResetFailure) else "reset_or_cleanup_failed"}],
+                    }
+                )
+                if isinstance(error, ResetFailure):
+                    result["errors"][0]["details"] = error.details
+                elif isinstance(error, OSError):
+                    result["errors"][0]["details"] = reset_os_details(error)
+                stopped = True
+            finally:
+                try:
+                    result["process_cleanup_after"] = processes.close() if reset_enabled else processes.close(preserve_apps=True)
+                    result["debug_state_preserved"] = not reset_enabled
+                    if result["status"] == "verified_reset":
+                        cleaned = result["process_cleanup_after"]
+                        helper = result["probe_helper"]
+                        if not any(record["pid"] == helper["pid"] and record["created"] == helper["created"] for record in cleaned):
+                            raise ResetFailure("probe_helper_cleanup_unconfirmed")
+                        if not any(record["image"].casefold() == result["probe_app_image"].casefold() for record in cleaned):
+                            raise ResetFailure("probe_target_app_cleanup_unconfirmed")
+                    fsq_home = HOME / ".fsq"
+                    if os.path.lexists(fsq_home) and (reset_enabled or not stopped and index < len(spec["cases"]) - 1):
+                        # No copy or recursive delete; retain private state only in this
+                        # case's guest scratch. Next case starts a brand new .fsq.
+                        checked_tree(fsq_home)
+                        fsq_home.rename(SCRATCH / "fsq-user-state")
+                except Exception as error:
+                    result.update({"status": "blocked_reset", "score": None, "cleanup_error": str(error) if isinstance(error, ResetFailure) else type(error).__name__})
+                    if isinstance(error, ResetFailure):
+                        result["cleanup_details"] = error.details
+                    elif isinstance(error, OSError):
+                        result["cleanup_details"] = reset_os_details(error)
+                    stopped = True
+            result.update(
+                {
+                    "case_sha256": entry["case_sha256"],
+                    "sandbox_id": spec["sandbox_id"],
+                    "case_id": entry["case_id"],
+                    "session_mode": session_mode,
+                    "scratch": str(SCRATCH),
+                    "applications": result.get("applications", []) + applications,
+                    "controller_pid": os.getpid(),
+                }
+            )
+            atomic_result(EXCHANGE / "result.json", result)
+            if stopped:
+                terminal.update({"status": "stopped", "reason": result.get("session_stop_reason", result["status"]), "stopped_case": entry["case_id"]})
+                break
+    except Exception as error:
+        # No retry or restart: fail the app before any task if capture/bootstrap fails.
+        terminal.update({"status": "stopped", "reason": "blocked_reset", "exception": type(error).__name__})
+        failed = active_entry or spec["cases"][0]
+        failure_details = error.details if isinstance(error, ResetFailure) else reset_os_details(error) if isinstance(error, OSError) else {}
+        atomic_result(
+            exchange / failed["case_id"] / "result.json",
+            {
+                "status": "blocked_reset",
+                "score": None,
+                "reset": {"status": "session_failed" if baseline else "baseline_capture_failed", "baseline_id": baseline.identity if baseline else None},
+                "case_sha256": failed["case_sha256"],
+                "sandbox_id": spec["sandbox_id"],
+                "session_mode": session_mode,
+                "errors": [
+                    {
+                        "stage": "app_baseline",
+                        "exception": type(error).__name__,
+                        "reason": str(error) if isinstance(error, ResetFailure) else "baseline_preparation_failed",
+                        "details": failure_details,
+                    }
+                ],
+            },
+        )
+    finally:
+        # Failure here is explicit; the host will stop the VM, never run another case.
+        try:
+            if reset_enabled:
+                processes.close()
+            else:
+                processes.close(preserve_apps=True)
+        except Exception as error:
+            terminal.update({"status": "stopped", "reason": "process_cleanup_failed", "exception": type(error).__name__})
+        os.chdir(original_cwd)
+        atomic_result(exchange / "session-result.json", terminal)
+    return terminal
+
+
+def verify_reset_probe(spec, entry, baseline, scratch):
+    """Provider-free mutation in real reset roots. Never invokes the original task."""
+    if baseline is None:
+        raise ResetFailure("missing_probe_baseline")
+    before = baseline.files.manifest()
+    if before != baseline.files.records:
+        raise ResetFailure("probe_previous_case_leaked")
+    marker = HOME / "Documents" / "waa-session-reset-probe.txt"
+    marker.write_text(entry["case_id"], encoding="utf-8")
+    profile = reset_contract(spec["domain"])["profile"]
+    if profile:
+        preferences = HOME / profile / "Default" / "Preferences"
+        preferences.parent.mkdir(parents=True, exist_ok=True)
+        preferences.write_text(json.dumps({"waa_reset_probe": entry["case_id"]}), encoding="utf-8")
+    mutated = before != baseline.files.manifest()
+    domain = spec["domain"]
+    if domain == "notepad":
+        executable = Path(os.environ["SystemRoot"]) / "System32/notepad.exe"
+        command = [str(executable), str(marker)]
+    else:
+        executable = (
+            Path(os.environ["ProgramFiles"]) / "Google/Chrome/Application/chrome.exe" if domain == "chrome" else Path(os.environ["ProgramFiles(x86)"]) / "Microsoft/Edge/Application/msedge.exe"
+        )
+        command = [str(executable), "--user-data-dir=" + str(HOME / profile), "--no-first-run", "--no-default-browser-check", "about:blank"]
+    if not executable.is_file():
+        raise ResetFailure("probe_app_executable_missing")
+    application = subprocess.Popen(command, cwd=scratch)
+    time.sleep(3)
+    # A known guest runtime helper must be closed without killing this controller.
+    helper = subprocess.Popen([PYTHON, "-c", "import time; time.sleep(300)"], cwd=scratch)
+    import psutil
+
+    helper_identity = {"pid": helper.pid, "created": psutil.Process(helper.pid).create_time(), "image": psutil.Process(helper.pid).exe()}
+    return {
+        "status": "verified_reset",
+        "score": None,
+        "probe_helper": helper_identity,
+        "task_executed": False,
+        "baseline_id": baseline.identity,
+        "probe_clean_before": True,
+        "probe_mutated": mutated,
+        "probe_app_launcher_pid": application.pid,
+        "probe_app_image": str(executable),
+        "guest_readiness": check_guest_readiness(EXCHANGE / "guest-readiness.png"),
+    }
 
 
 def main():
@@ -266,11 +526,7 @@ def main():
     if args.request != EXCHANGE / "request.json":
         raise ValueError("Only owned guest exchange request accepted")
     spec = json.loads(args.request.read_bytes())
-    result = run_case(spec)
-    result.update({"case_sha256": spec["case_sha256"], "sandbox_id": spec["sandbox_id"]})
-    temporary = EXCHANGE / "result.tmp"
-    temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(EXCHANGE / "result.json")
+    run_app_session(spec, EXCHANGE)
 
 
 if __name__ == "__main__":

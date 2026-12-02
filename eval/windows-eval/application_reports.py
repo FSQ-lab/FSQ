@@ -55,6 +55,16 @@ def application_summary(domain, expected, cases):
     mean = sum(scores) / len(scores) if scores else None
     versions = sorted({version for row in processed for version in case_application_versions(domain, row)})
     policies = sorted({row.get("execution_goal_policy", "original_instruction/v1") for row in processed})
+    modes = sorted({row.get("session_mode", "per_case_sandbox/v1") for row in processed})
+    mode_text = (
+        "混合会话口径"
+        if len(modes) > 1
+        else "每应用一个 Sandbox；每 case 显式恢复应用基线"
+        if modes == ["per_app_explicit_baseline/v1"]
+        else "调试复用；不恢复应用状态，不作为隔离测评"
+        if modes == ["per_app_debug_preserve/v1"]
+        else "每 case 独立 Sandbox"
+    )
     policy_text = "混合口径：原始指令/应用上下文增强" if len(policies) > 1 else "应用上下文增强" if policies == ["related_apps_context_prefix/v1"] else "原始指令"
     version_text = versions[0] if len(versions) == 1 else "混合版本：" + " / ".join(versions) if versions else "未记录"
     full_scores = sum(score == 1 for score in scores)
@@ -73,6 +83,8 @@ def application_summary(domain, expected, cases):
         "version_display": version_text,
         "version_state": "consistent" if len(versions) == 1 else "mixed" if versions else "not_recorded",
         "execution_goal_policies": policies,
+        "session_modes": modes,
+        "session_mode_display": mode_text,
         "goal_policy_display": policy_text,
         "version_recorded_cases": sum(bool(case_application_versions(domain, row)) for row in processed),
         "state": state,
@@ -85,7 +97,9 @@ def application_summary(domain, expected, cases):
         "not_full_score_cases": len(scored) - full_scores,
         "unscored_cases": len(processed) - len(scored),
         "mean_scored_cases": mean,
-        "full_app_mean": sum(scores) / total if complete and len(scored) == total and len(versions) <= 1 and len(policies) <= 1 else None,
+        "full_app_mean": sum(scores) / total
+        if complete and len(scored) == total and len(versions) <= 1 and len(policies) <= 1 and len(modes) <= 1 and "per_app_debug_preserve/v1" not in modes
+        else None,
         "source_runs_recorded_separately": len({row["source_report"] for row in matching}) > 1,
         "definition_mismatches": len(matching) - len(compatible),
         "brief": brief,
@@ -112,6 +126,10 @@ def application_html(app):
         + f'</td><td><a href="../../{escape(row["source_report"], quote=True)}">该次运行报告及证据</a>'
         + "".join(f' / <a href="../../{escape(item["path"], quote=True)}">{"FSQ HTML" if item["kind"] == "html" else "截图/步骤包"}</a>' for item in row.get("fsq_evidence", []))
         + goal_context_html(row)
+        + (
+            f"<br>会话：{escape(str(row.get('sandbox_id') or '未记录'))}；重置：{escape(str((row.get('reset') or {}).get('status', '未记录')))}"
+            f"<br>基线：{escape(str((row.get('reset') or {}).get('baseline_id', '未记录')))}"
+        )
         + "</td></tr>"
         for row in app["cases"]
     )
@@ -120,6 +138,7 @@ def application_html(app):
 <style>body{{font:16px system-ui;max-width:1100px;margin:36px auto;padding:0 20px}}td,th{{padding:12px;text-align:left;border-bottom:1px solid #ddd}}</style>
 <h1>{escape(app["name"])} 评测结果</h1><p>被测试应用版本：<strong>{escape(app["version_display"])}</strong></p><p>{escape(app["brief"])}</p>
 <p>执行目标口径：{escape(app["goal_policy_display"])}。新增上下文不改原始 JSON，但提交给 FSQ 的 goal 不再与原始指令字节一致。</p>
+<p>会话/重置口径：{escape(app["session_mode_display"])}。显式基线不是 VM 快照，不恢复远端网站或任意系统状态。</p>
 <p><a href="report.json">应用汇总 JSON</a> · <a href="../../index.html">全部应用总览</a></p>
 <table><thead><tr><th>原始 case ID</th><th>独立评分</th><th>实际 app 版本</th><th>状态</th><th>详情</th></tr></thead><tbody>{table}</tbody></table>
 <p>基于每个原始 case 的最新记录，可能来自分别记录的运行。均值只包含已评分项；未评分不是零分，也不算通过。</p>

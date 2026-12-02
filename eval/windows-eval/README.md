@@ -110,9 +110,38 @@ Chrome 后续从全新的增强口径批次生成报告，不混入旧分数。
 默认完整 `test_all.json` + `examples`（154 cases、12 domains）；
 `examples_noctxt` 需显式选择。
 
-流程：新建独占 Sandbox → 缺失时部署固定应用 → 原始 setup → FSQ 公共 Quick Test CLI
-→ 按 WAA 参考语义独立重写的评分 → 保存结果 → 关闭本次 owned Sandbox。
+默认是调试模式：一次命令中同一应用的 case 复用一个独占 Sandbox，
+部署/初始化一次，不重启、不恢复应用文件/profile/偏好。运行结束或出错后
+保留 Sandbox、应用窗口及最后一项的 `.fsq`，只清理身份核验过的自动化助手。
+遇到失败（含 FSQ exit 非零或独立评分不足 1）停止后续 case，避免覆盖失败现场。
+原始 case setup 仍会执行，可能改变应用内容；“保留现场”不表示跳过 setup。
+调试结果保存在 `output/archive/debug/`，不混入正式评分总表。
+
+下面的开关追加到原有执行命令，三种执行策略与退出关闭策略独立：
+
+| 选项 | 行为 |
+|---|---|
+| 不加策略选项 | 调试复用，不恢复应用状态；`per_app_debug_preserve/v1` |
+| `--reset-between-cases` | 每项前关闭应用并恢复有限基线；`per_app_explicit_baseline/v1` |
+| `--restart-sandbox-per-case` | 每个 case 创建新 Sandbox，前一项结束后关闭；最后一项默认保留 |
+| `--close-sandbox` | 运行结束或异常时也关闭 owned Sandbox，默认不关闭 |
+
+恢复基线与逐 case 重启两个开关互斥。保留模式须选择一个 domain
+（如 `--domain chrome` 或 `--smoke`）；跨应用运行需显式 `--close-sandbox`
+释放独占 slot。保留的是本次运行创建的 Sandbox，不会自动接管之前留着的 guest。
+终端和应用级 `lifecycle.json` 给出 Sandbox ID 和准确的 `wsb stop --id ... --raw`
+命令；保留时共享目录和 guest-local 凭据也仍存在，应在调试后显式关闭。
+安全例外：host 等待 controller 超时/中断、controller 异常退出或无法确认自动化助手
+已停止时，强制关闭 owned Sandbox，避免模型继续操作；原因记入 `forced_close_reason`。
+这不同于已正常返回结果的 case 失败，后者默认保留现场。
+
+每项运行不变的原始 setup → FSQ 公共 Quick Test CLI → 独立评分/证据导出。
 不执行 WAA Python scorer/server，不以 FSQ 自判成功代替评分。
+重置仅支持有限的 Notepad/Chrome/Edge 合同，不是 VM 快照；其他域明确
+`blocked_reset`。当前三种模式仍限定 Notepad/Chrome/Edge，不扩展其他九个域。
+基线恢复模式中，Edge PWA 安装涉及未覆盖的 OS 注册，执行前阻塞并停止该应用余项。
+详见 [重置边界及无 Provider 双 case 验证命令](SESSION_REUSE.md)。
+本页已有实测分数均来自旧的每 case Sandbox 模式，不是新复用模式的验证结果。
 
 Notepad 的 exe 和 MUI 在 [固定版本目录](apps/notepad/10.0.26100.8457/)；
 manifest 记录微软有效 Catalog 签名的来源证据和 SHA256。
@@ -135,6 +164,11 @@ guest 截图为 2018×1041，UIA 枚举到 2 个顶层窗口，随后 owned Sand
 Provider config/auth 先复制到 guest-local 可写目录，再调用会写锁的公共配置 API；
 只保留 Provider 和空 Workspace registry，避免继承本机 Workspace 路径。
 Source snapshot 只允许 `config.yaml` 和 `auth/`，不挂载整个用户 home。
+每项使用独立 guest scratch、TEMP、FSQ 工作区和全新 `.fsq`；进入下一项前，
+上一项的 `.fsq` 在助手清理后移入该项 guest scratch，不跨项继承 Provider 工作区
+registry 或模型状态。调试模式最后一项（含失败项）的 `.fsq` 留在原位便于查看。
+应用级 `lifecycle.json` / `baseline.json` / `session-result.json` 与各项独立
+`request.json` / `result.json` 记录共享 Sandbox ID、基线身份及重置状态。
 
 ## 执行 Notepad 首批测试
 
@@ -177,6 +211,22 @@ PyAutoGUI 0.9.54 可共享，不重写原命令、不重新安装大依赖树。
 可用 `--case-id ID` 或 `--domain NAME` 选择原始 case；去掉 `--smoke` 才请求全量。
 
 ## 验证和维护
+
+保留的 Chrome guest 可用 [inspect_guest_windows.py](inspect_guest_windows.py) 只读枚举
+Win32/UIA 顶层窗口，记录标题、HWND、PID、进程路径、类名、可见/最小化状态，
+并执行与 FSQ 相同的标题/`Window` 类型 UIA 初筛。它不启动/关闭应用、不激活窗口，
+不调用模型，也不读取进程命令行或 Provider 配置。
+先将一个新的 eval 输出目录通过 owned-ID `wsb share` 可写映射到
+`C:\waa_window_diagnostics`，再以 `ExistingLogin` 执行：
+
+```text
+C:\waa_python\python.exe C:\waa_eval\inspect_guest_windows.py --request C:\waa_exchange\request.json
+```
+
+使用原 app-session request 中的现有只读依赖路径；结果为映射目录中的
+`window-inventory.json`。脚本有 guest-only guard，不能在宿主直接抓窗口。
+UIA/进程访问失败明确记录为 partial 和错误项；UIA 初筛命中不等于通过
+FSQ 的启动前后 HWND、进程归属及 ready 检查。
 
 ```powershell
 $E = 'C:\Users\toyu\code\FSQ\eval\windows-eval'

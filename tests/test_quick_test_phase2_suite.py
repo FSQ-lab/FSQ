@@ -673,3 +673,47 @@ def test_slice5_doctor_passes_user_config_root_by_keyword(tmp_path: Path, monkey
     custom_root = tmp_path / "custom-user-config"
     diagnose_workspace(DoctorRequest(current_directory=tmp_path, platform="web", user_config_root=custom_root))
     assert captured == {"platform": "web", "workspace": None, "user_config_root": custom_root}
+
+
+def test_wsb_text_artifact_rebasing_rewrites_guest_report_paths_in_junit_and_markdown(tmp_path: Path) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import _copy_rebased_text_artifact
+
+    host_qt = tmp_path / "A&B" / ".fsq" / "quick-test"
+    guest_qt = r"C:\Users\WDAGUtilityAccount\.fsq\quick-test"
+    staged = tmp_path / "_suite_junit.xml"
+    staged.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<testsuite name="fsq-quick-test-windows" tests="1" failures="1">\n'
+        '  <testcase classname="fsq.windows" name="case-1" time="1.0">\n'
+        '    <failure type="target_resolution_error" message="Execution failed.">Execution failed.\n'
+        f'Report: {guest_qt}\\.fsq\\runs\\windows\\run-1\\report.html</failure>\n'
+        '  </testcase>\n'
+        '</testsuite>\n',
+        encoding="utf-8",
+    )
+    dest = tmp_path / "junit.xml"
+    _copy_rebased_text_artifact(staged, dest, path_rebases=[(guest_qt, host_qt)], xml_escape=True)
+    written = dest.read_text(encoding="utf-8")
+    assert "WDAGUtilityAccount" not in written
+    assert "A&amp;B" in written
+    root = ET.fromstring(written)  # noqa: S314 - local test-generated JUnit XML.
+    failure_text = root.find(".//failure").text or ""
+    assert f"Report: {host_qt}\\.fsq\\runs\\windows\\run-1\\report.html" in failure_text
+
+    # Overlapping host/guest prefixes must not be reprocessed in a second pass.
+    overlap_host_qt = tmp_path / "fsq_app" / "quick-test"
+    overlap_host_app = tmp_path / "other-app-dir"
+    dest_overlap = tmp_path / "junit-overlap.xml"
+    _copy_rebased_text_artifact(
+        staged,
+        dest_overlap,
+        path_rebases=[
+            (guest_qt, overlap_host_qt),
+            (str(tmp_path / "fsq_app"), overlap_host_app),
+        ],
+        xml_escape=True,
+    )
+    overlap_root = ET.fromstring(dest_overlap.read_text(encoding="utf-8"))  # noqa: S314 - local test XML.
+    overlap_text = overlap_root.find(".//failure").text or ""
+    assert f"Report: {overlap_host_qt}\\.fsq\\runs\\windows\\run-1\\report.html" in overlap_text
+    assert str(overlap_host_app) not in overlap_text

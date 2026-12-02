@@ -589,7 +589,7 @@ def execute_in_windows_sandbox(
                     dest = spec.junit_xml_path if spec.junit_xml_path.is_absolute() else (spec.current_directory / spec.junit_xml_path)
                     dest = dest.resolve()
                     dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(staged_junit, dest)
+                    _copy_rebased_text_artifact(staged_junit, dest, path_rebases=path_rebases, xml_escape=True)
                     result_payload["junit_xml_path"] = str(dest)
             if spec.markdown_summary_path is not None:
                 staged_md = staging_dir / "_suite_summary.md"
@@ -597,7 +597,7 @@ def execute_in_windows_sandbox(
                     dest = spec.markdown_summary_path if spec.markdown_summary_path.is_absolute() else (spec.current_directory / spec.markdown_summary_path)
                     dest = dest.resolve()
                     dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(staged_md, dest)
+                    _copy_rebased_text_artifact(staged_md, dest, path_rebases=path_rebases, xml_escape=False)
                     result_payload["markdown_summary_path"] = str(dest)
         if spec.kind == "quick_test_run" and spec.save_case is not None and spec.save_case is not False:
             recovered_candidate_bytes = _recover_sandbox_recorded_case_bytes(
@@ -1850,6 +1850,43 @@ def _rebase_path_string(text: str, *, guest_mount_root: str, host_mount_root: Pa
             return host_target + suffix
     return text
 
+
+def _rebase_embedded_paths_in_text(text: str, *, path_rebases: Sequence[tuple[str, Path]], xml_escape: bool = False) -> str:
+    """Rewrite guest mount prefixes in one pass so earlier replacements are never reprocessed."""
+    replacements: dict[tuple[str, str], str] = {}
+    branches: list[tuple[int, str, str]] = []
+    for guest_mount_root, host_mount_root in path_rebases:
+        host_str = str(host_mount_root)
+        guest_norm = guest_mount_root.rstrip("\\/")
+        if not guest_norm:
+            continue
+        for sep, host_target in (("\\", host_str), ("/", host_str.replace("\\", "/"))):
+            prefix = guest_norm.replace("\\", sep)
+            key = (prefix.casefold(), sep)
+            if key in replacements:
+                continue
+            replacement = _xml_escape(host_target, {'"': "&quot;", "'": "&apos;"}) if xml_escape else host_target
+            replacements[key] = replacement
+            branch = re.escape(prefix) + r"(?=$|[" + re.escape(sep) + r"\s\"'<>,;:)\]])"
+            branches.append((len(prefix), sep, branch))
+    if not branches:
+        return text
+    # Longest prefix first so more specific guest mounts win over parent prefixes.
+    branches.sort(key=lambda item: item[0], reverse=True)
+    combined = re.compile("|".join(branch for _, _, branch in branches), re.IGNORECASE)
+
+    def _replace(match: re.Match[str]) -> str:
+        matched = match.group(0)
+        sep = "/" if "/" in matched and "\\" not in matched else "\\"
+        return replacements.get((matched.casefold(), sep)) or replacements.get((matched.casefold(), "/")) or matched
+
+    return combined.sub(_replace, text)
+
+
+def _copy_rebased_text_artifact(source: Path, destination: Path, *, path_rebases: Sequence[tuple[str, Path]], xml_escape: bool = False) -> None:
+    raw = source.read_text(encoding="utf-8", errors="replace")
+    rebased = _rebase_embedded_paths_in_text(raw, path_rebases=path_rebases, xml_escape=xml_escape)
+    destination.write_text(rebased, encoding="utf-8")
 
 def _register_quick_test_on_host_best_effort(host_mount_root: Path, host_user_root: Path) -> None:
     try:

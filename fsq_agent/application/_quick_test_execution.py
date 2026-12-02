@@ -252,8 +252,12 @@ def _promote_quick_test_case(
     if status != "success":
         return None, "skipped", ["quick_test.save_skipped_non_passing"]
     if recording is None or recording.status != "recorded" or recording.draft or candidate_path is None or not candidate_path.is_file():
-        return None, "skipped", ["quick_test.save_skipped_invalid_recording"]
-
+        extra_warnings: list[str] = []
+        if recording is not None:
+            for item in getattr(recording, "warnings", ()) or ():
+                if isinstance(item, str) and item and item not in extra_warnings:
+                    extra_warnings.append(item)
+        return None, "skipped", ["quick_test.save_skipped_invalid_recording", *extra_warnings]
     project_root = (prepared.project_root or Path.cwd()).resolve()
     save_spec = prepared.save_case
     if save_spec is True:
@@ -292,7 +296,12 @@ def _promote_quick_test_case(
             platform=settings.harness.platform,
             case_name=case_slug,
         )
-    except (ConfigurationError, OSError):
+    except ConfigurationError as exc:
+        code = (exc.context or {}).get("code") if isinstance(getattr(exc, "context", None), dict) else None
+        if isinstance(code, str) and code:
+            return None, "failed", [code, str(exc)]
+        return None, "failed", ["case.publication_failed"]
+    except OSError:
         return None, "failed", ["case.publication_failed"]
     if outcome == "conflict":
         return None, "conflict", ["case.publication_conflict"]
@@ -358,7 +367,12 @@ def promote_recorded_quick_test_candidate(
             platform=platform,
             case_name=case_slug,
         )
-    except (ConfigurationError, OSError):
+    except ConfigurationError as exc:
+        code = (exc.context or {}).get("code") if isinstance(getattr(exc, "context", None), dict) else None
+        if isinstance(code, str) and code:
+            return None, "failed", [code, str(exc)]
+        return None, "failed", ["case.publication_failed"]
+    except OSError:
         return None, "failed", ["case.publication_failed"]
     if outcome == "conflict":
         return None, "conflict", ["case.publication_conflict"]

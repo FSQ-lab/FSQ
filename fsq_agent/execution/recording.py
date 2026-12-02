@@ -26,7 +26,69 @@ if TYPE_CHECKING:
 
 RecordingStatus = Literal["recorded", "skipped", "failed"]
 _DEFAULT_PUBLICATION = object()
+ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE = "recording.absolute_coordinates_unsupported"
+ABSOLUTE_COORDINATE_RECORDING_MESSAGE = (
+    "Automatically recorded Cases cannot persist absolute screen coordinates or pixel regions; "
+    "the Explore Run result and evidence are preserved without publishing a Case."
+)
 
+
+def _has_xy_coordinate_mapping(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("x"), (int, float))
+        and not isinstance(value.get("x"), bool)
+        and isinstance(value.get("y"), (int, float))
+        and not isinstance(value.get("y"), bool)
+    )
+
+
+def _has_pixel_rect_mapping(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    rect = value.get("rect") if value.get("kind") == "image_rect" and isinstance(value.get("rect"), dict) else value
+    if not isinstance(rect, dict):
+        return False
+    return all(
+        isinstance(rect.get(key), (int, float)) and not isinstance(rect.get(key), bool)
+        for key in ("left", "top", "right", "bottom")
+    )
+
+
+def _find_absolute_coordinate_fields(params: Any, *, prefix: str = "") -> list[str]:
+    """Detect absolute screen/display coordinates or pixel regions in Case command parameters across all platforms."""
+    if not isinstance(params, dict):
+        return []
+    hits: list[str] = []
+    for key, value in params.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if value is None:
+            continue
+        if (
+            (key == "reference_screen_size" and isinstance(value, dict))
+            or (key in {"point", "start", "end"} and _has_xy_coordinate_mapping(value))
+            or (key == "region" and _has_pixel_rect_mapping(value))
+        ):
+            hits.append(path)
+        elif isinstance(value, dict):
+            hits.extend(_find_absolute_coordinate_fields(value, prefix=path))
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                if isinstance(item, dict):
+                    hits.extend(_find_absolute_coordinate_fields(item, prefix=f"{path}[{index}]"))
+    return hits
+
+
+def _find_absolute_coordinate_commands(commands: list[Any]) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    for index, command in enumerate(commands):
+        if not isinstance(command, dict) or not command:
+            continue
+        alias, params = next(iter(command.items()))
+        fields = _find_absolute_coordinate_fields(params)
+        if fields:
+            violations.append({"command_index": index, "alias": str(alias), "fields": fields})
+    return violations
 
 @dataclass
 class _StrictCaseRecording:
@@ -199,6 +261,38 @@ def _record_dynamic_run_as_strict_case(
     else:
         commands = collector.collect(events)
         command_mapping = []
+    coordinate_violations = _find_absolute_coordinate_commands(commands)
+    if coordinate_violations:
+        summary_items = ", ".join(
+            f"step {item['command_index'] + 1} ({item['alias']}: {', '.join(item['fields'])})"
+            for item in coordinate_violations[:5]
+        )
+        reason_message = f"{ABSOLUTE_COORDINATE_RECORDING_MESSAGE} Detected: {summary_items}."
+        warnings = [*collector.warnings, ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE, reason_message]
+        effective_publication_directory = settings.cases.dir if publication_directory is _DEFAULT_PUBLICATION else publication_directory
+        recording = _StrictCaseRecording(
+            status="failed",
+            recording_path=recording_path,
+            recorded_case_path=None,
+            command_count=0,
+            warnings=warnings,
+            skipped_tool_calls=collector.skipped_tool_calls,
+            errors=[ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE, reason_message],
+            validation_status="failed",
+            draft=True,
+            publication_outcome="failed" if effective_publication_directory is not None else "not_requested",
+            publication_status="failed" if effective_publication_directory is not None else "not_requested",
+            publication_errors=[reason_message] if effective_publication_directory is not None else [],
+            provenance={
+                "source_run_id": result.report.run_id,
+                "source_task_id": task.id,
+                "source_status": result.status,
+                "coordinate_violations": coordinate_violations,
+            },
+        )
+        _write_recording(recording)
+        return recording
+
     incomplete = bool(collector.unverified_assertions) or any(item.get("reason") == "sensitive_parameters_redacted" for item in collector.skipped_tool_calls)
     draft = draft or incomplete
     if not commands:
@@ -588,6 +682,16 @@ def publish_recorded_case(*, candidate_path: Path, destination_directory: Path, 
         raise ConfigurationError("Recording source changed during publication.")
     if case.config.platform != platform:
         raise ConfigurationError("Case platform mismatch.")
+    coordinate_violations = _find_absolute_coordinate_commands(list(case.commands))
+    if coordinate_violations:
+        summary_items = ", ".join(
+            f"step {item['command_index'] + 1} ({item['alias']}: {', '.join(item['fields'])})"
+            for item in coordinate_violations[:5]
+        )
+        raise ConfigurationError(
+            f"{ABSOLUTE_COORDINATE_RECORDING_MESSAGE} Detected: {summary_items}.",
+            context={"code": ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE},
+        )
     case = case.model_copy(update={"config": case.config.model_copy(update={"name": name})})
     content = FsqCaseSerializer(build_capability_registry(platform=platform).snapshot()).serialize(case)
     outcome = "created"

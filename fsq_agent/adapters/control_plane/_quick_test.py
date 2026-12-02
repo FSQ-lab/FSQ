@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
@@ -10,7 +11,6 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import Lock, Thread
 from typing import Any
-import uuid
 
 import yaml
 
@@ -156,6 +156,29 @@ def _resolve_quick_test_task(server, body: dict[str, Any]) -> tuple[str, dict[st
     return resolved_request_id, snapshot
 
 
+def _read_recording_rejection_reason(run_dir: Path | None) -> str | None:
+    if not isinstance(run_dir, Path):
+        return None
+    manifest = run_dir / "recording.json"
+    if manifest.is_symlink() or not manifest.is_file():
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    errors = data.get("errors")
+    if isinstance(errors, list):
+        for item in errors:
+            if isinstance(item, str) and item.strip() and not item.startswith("recording."):
+                return item.strip()
+        for item in errors:
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+    return None
+
+
 def _resolve_passing_recorded_candidate(server, request_id: str, snapshot: dict[str, Any]) -> Path:
     if snapshot.get("status") != "success":
         raise QuickTestAPIError(
@@ -164,29 +187,30 @@ def _resolve_passing_recorded_candidate(server, request_id: str, snapshot: dict[
             "Only a passed Quick Test run can be saved as a Case.",
             "Fix the goal or environment until the Quick Test passes, then save.",
         )
+    run_dir = server.state.run_directory(request_id)
+    recording_reason = _read_recording_rejection_reason(run_dir)
     if snapshot.get("recordingDraft") is True:
         raise QuickTestAPIError(
             409,
             "quick_test.recording_invalid",
-            "The recorded Case is an incomplete draft and cannot be saved.",
-            "Run a complete passing Quick Test to produce a valid recording.",
+            recording_reason or "The recorded Case is an incomplete draft and cannot be saved.",
+            "Run a complete passing Quick Test without absolute coordinate actions to produce a valid recording.",
         )
-    run_dir = server.state.run_directory(request_id)
     if not isinstance(run_dir, Path):
         raise QuickTestAPIError(
             404,
             "quick_test.recording_unavailable",
-            "No valid recorded Case was found for this Quick Test run.",
+            recording_reason or "No valid recorded Case was found for this Quick Test run.",
             "Run Quick Test again to capture a recordable trace.",
         )
     resolved_run_dir = run_dir.resolve()
     candidate = resolved_run_dir / f"recorded{FSQ_CASE_SUFFIX}"
     if candidate.is_symlink() or not candidate.is_file():
         raise QuickTestAPIError(
-            404,
-            "quick_test.recording_unavailable",
-            "No valid recorded Case was found for this Quick Test run.",
-            "Run Quick Test again to capture a recordable trace.",
+            409 if recording_reason else 404,
+            "quick_test.recording_invalid" if recording_reason else "quick_test.recording_unavailable",
+            recording_reason or "No valid recorded Case was found for this Quick Test run.",
+            "Run Quick Test again using locator-based actions to capture a recordable trace.",
         )
     resolved_candidate = candidate.resolve()
     if not resolved_candidate.is_relative_to(resolved_run_dir):
@@ -817,7 +841,7 @@ def _resolve_batch_case_paths(project_root: Path, raw_paths: Any) -> list[tuple[
         seen.add(rel_display)
         try:
             parsed = loader.load_case(candidate)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise QuickTestAPIError(
                 400,
                 "case.invalid",
@@ -1011,7 +1035,7 @@ def cancel_replay_batch(server, batch_id: str) -> dict[str, Any]:
         snapshot = _batch_snapshot(record)
     try:
         server.state.request_cancel(batch_id)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
     return snapshot
 
@@ -1044,7 +1068,7 @@ def _run_quick_test_replay_batch(
         state_status = status if status in {"success", "failed", "inconclusive", "cancelled", "error"} else "error"
         try:
             server.state.finish(batch_id, status=state_status, summary=summary, error=error_detail)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S110
             pass
 
     def _on_event(event: dict[str, Any]) -> None:

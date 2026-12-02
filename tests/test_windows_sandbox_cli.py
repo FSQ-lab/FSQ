@@ -888,8 +888,11 @@ def test_windows_sandbox_environment_prerequisites_busy_slot_and_missing_wsb(mon
 
     fake_windir = tmp_path / "WinNoWsb"
     (fake_windir / "System32").mkdir(parents=True)
+    fake_localappdata = tmp_path / "EmptyLocalAppData"
+    fake_localappdata.mkdir()
     monkeypatch.setenv("SYSTEMROOT", str(fake_windir))
     monkeypatch.setenv("WINDIR", str(fake_windir))
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_localappdata))
     monkeypatch.setattr("fsq_agent.environments.providers._windows.sys.platform", "win32")
     monkeypatch.setattr("fsq_agent.environments.providers._windows.shutil.which", lambda _name: None)
 
@@ -901,6 +904,7 @@ def test_windows_sandbox_environment_prerequisites_busy_slot_and_missing_wsb(mon
     assert 'Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online' in (by_id["windows_sandbox_cli"].action or "")
     assert "nested virtualization" in (by_id["windows_sandbox_cli"].action or "").lower()
     assert "24H2" in (by_id["windows_sandbox_cli"].action or "")
+    assert "launch Windows Sandbox once" in (by_id["windows_sandbox_cli"].action or "")
     assert by_id["windows_sandbox_cli"].commands == ('Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online',)
     assert by_id["windows_sandbox_service"].status == "not_applicable"
     assert by_id["windows_sandbox_service"].code == "windows.dependency_unavailable"
@@ -909,8 +913,25 @@ def test_windows_sandbox_environment_prerequisites_busy_slot_and_missing_wsb(mon
     ready, _, _ = service.check_target_availability(settings, missing_facts, sandbox="wsb")
     assert ready is False
 
+    # WindowsSandbox.exe present on Windows 11 24H2+ (build >= 26100): enabled but not yet initialized.
     legacy_sandbox_exe = fake_windir / "System32" / "WindowsSandbox.exe"
     legacy_sandbox_exe.write_bytes(b"legacy-wsb")
+    monkeypatch.setattr("fsq_agent.environments.providers._windows._windows_build_number", lambda: 26100)
+    uninit_facts = service.check_prerequisites(settings, sandbox="wsb")
+    uninit_by_id = {f.identifier: f for f in uninit_facts}
+    assert uninit_by_id["windows_sandbox_cli"].status == "unavailable"
+    assert uninit_by_id["windows_sandbox_cli"].code == "windows.sandbox_not_initialized"
+    assert "not yet initialized" in uninit_by_id["windows_sandbox_cli"].message.lower()
+    assert "WindowsSandbox.exe" in (uninit_by_id["windows_sandbox_cli"].action or "")
+    assert "close" in (uninit_by_id["windows_sandbox_cli"].action or "").lower()
+    assert uninit_by_id["windows_sandbox_cli"].commands == ("WindowsSandbox.exe",)
+    assert uninit_by_id["windows_sandbox_service"].status == "not_applicable"
+    assert uninit_by_id["windows_sandbox_slot"].status == "not_applicable"
+    ready_uninit, _, _ = service.check_target_availability(settings, uninit_facts, sandbox="wsb")
+    assert ready_uninit is False
+
+    # WindowsSandbox.exe present on pre-24H2 host (build < 26100): legacy Windows Sandbox without CLI.
+    monkeypatch.setattr("fsq_agent.environments.providers._windows._windows_build_number", lambda: 22631)
     legacy_facts = service.check_prerequisites(settings, sandbox="wsb")
     legacy_by_id = {f.identifier: f for f in legacy_facts}
     assert legacy_by_id["windows_sandbox_cli"].status == "unavailable"
@@ -922,7 +943,6 @@ def test_windows_sandbox_environment_prerequisites_busy_slot_and_missing_wsb(mon
     assert legacy_by_id["windows_sandbox_slot"].status == "not_applicable"
     ready_legacy, _, _ = service.check_target_availability(settings, legacy_facts, sandbox="wsb")
     assert ready_legacy is False
-
     wsb_path = fake_windir / "System32" / "wsb.exe"
     wsb_path.write_bytes(b"wsb")
     for dll_name in ("mfc140u.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
@@ -951,14 +971,17 @@ def test_windows_sandbox_environment_prerequisites_busy_slot_and_missing_wsb(mon
     assert "already running" in msg_busy
 
 
-def test_resolve_wsb_executable_distinguishes_not_enabled_vs_legacy_windows_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_resolve_wsb_executable_distinguishes_not_enabled_uninitialized_and_legacy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from fsq_agent.adapters.cli._windows_sandbox import _resolve_wsb_executable
 
     fake_windir = tmp_path / "WinCheck"
     sys32 = fake_windir / "System32"
     sys32.mkdir(parents=True)
+    fake_localappdata = tmp_path / "LocalAppData"
+    fake_localappdata.mkdir()
     monkeypatch.setenv("SYSTEMROOT", str(fake_windir))
     monkeypatch.setenv("WINDIR", str(fake_windir))
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_localappdata))
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.shutil.which", lambda _name: None)
 
     with pytest.raises(ApplicationError) as missing_exc:
@@ -971,10 +994,35 @@ def test_resolve_wsb_executable_distinguishes_not_enabled_vs_legacy_windows_sand
     assert 'Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online' in (missing_exc.value.action or "")
     assert "nested virtualization" in (missing_exc.value.action or "").lower()
     assert "24H2" in (missing_exc.value.action or "")
+    assert "launch Windows Sandbox once" in (missing_exc.value.action or "")
 
-    # Legacy WindowsSandbox.exe found in System32 while wsb.exe is absent.
+    # WindowsSandbox.exe found in System32 on Windows 11 24H2+ (build >= 26100) while wsb.exe is absent.
     legacy_exe = sys32 / "WindowsSandbox.exe"
     legacy_exe.write_bytes(b"legacy")
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._windows_build_number", lambda: 26300)
+    with pytest.raises(ApplicationError) as uninit_exc:
+        _resolve_wsb_executable()
+    assert uninit_exc.value.code.value == "environment.unavailable"
+    assert uninit_exc.value.category.value == "unavailable"
+    assert uninit_exc.value.details.get("reason") == "windows_sandbox_not_initialized"
+    assert uninit_exc.value.details.get("stage") == "wsb_cli"
+    assert "not yet initialized" in uninit_exc.value.message.lower()
+    assert "WindowsSandbox.exe" in (uninit_exc.value.action or "")
+
+    # CLI quick-test run --sandbox wsb surfaces exit code 4 and windows_sandbox_not_initialized in JSON error envelope.
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.platform", "win32")
+    uninit_cli_res = CliRunner().invoke(
+        main,
+        ["--output", "json", "--non-interactive", "quick-test", "run", "--platform", "windows", "--sandbox", "wsb", "--goal", "Open Notepad"],
+    )
+    assert uninit_cli_res.exit_code == 4, uninit_cli_res.output
+    uninit_cli_err = json.loads(uninit_cli_res.output)
+    assert uninit_cli_err["type"] == "error"
+    assert uninit_cli_err["error"]["code"] == "environment.unavailable"
+    assert uninit_cli_err["error"]["details"]["reason"] == "windows_sandbox_not_initialized"
+
+    # Legacy WindowsSandbox.exe found in System32 on pre-24H2 host (build < 26100) while wsb.exe is absent.
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._windows_build_number", lambda: 22631)
     with pytest.raises(ApplicationError) as legacy_exc:
         _resolve_wsb_executable()
     assert legacy_exc.value.code.value == "environment.unavailable"
@@ -998,7 +1046,6 @@ def test_resolve_wsb_executable_distinguishes_not_enabled_vs_legacy_windows_sand
     assert path_legacy_exc.value.details.get("reason") == "legacy_windows_sandbox_without_cli"
 
     # CLI quick-test run --sandbox wsb surfaces exit code 4 and details in JSON error envelope.
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.platform", "win32")
     cli_res = CliRunner().invoke(
         main,
         ["--output", "json", "--non-interactive", "quick-test", "run", "--platform", "windows", "--sandbox", "wsb", "--goal", "Open Notepad"],
@@ -1008,6 +1055,63 @@ def test_resolve_wsb_executable_distinguishes_not_enabled_vs_legacy_windows_sand
     assert cli_err["type"] == "error"
     assert cli_err["error"]["code"] == "environment.unavailable"
     assert cli_err["error"]["details"]["reason"] == "legacy_windows_sandbox_without_cli"
+
+    # wsb.exe resolved from %LOCALAPPDATA%\Microsoft\WindowsApps even when missing from PATH and System32.
+    windows_apps_wsb = fake_localappdata / "Microsoft" / "WindowsApps" / "wsb.exe"
+    windows_apps_wsb.parent.mkdir(parents=True)
+    windows_apps_wsb.write_bytes(b"wsb-store-alias")
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.shutil.which", lambda _name: None)
+    assert _resolve_wsb_executable() == windows_apps_wsb.resolve()
+
+
+def test_windows_sandbox_prerequisites_resolves_windowsapps_wsb_and_retries_cold_start(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fsq_agent.config import Settings
+    from fsq_agent.environments import PlatformRuntimeService
+
+    fake_windir = tmp_path / "WinAppsCheck"
+    (fake_windir / "System32").mkdir(parents=True)
+    for dll_name in ("mfc140u.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+        (fake_windir / "System32" / dll_name).write_bytes(b"dll")
+    fake_localappdata = tmp_path / "LocalAppData"
+    windows_apps_wsb = fake_localappdata / "Microsoft" / "WindowsApps" / "wsb.exe"
+    windows_apps_wsb.parent.mkdir(parents=True)
+    windows_apps_wsb.write_bytes(b"wsb-store-alias")
+    py_base = tmp_path / "pybase"
+    py_base.mkdir()
+    (py_base / "python.exe").write_bytes(b"py")
+    site_pkg = tmp_path / "site-packages"
+    site_pkg.mkdir()
+
+    monkeypatch.setenv("SYSTEMROOT", str(fake_windir))
+    monkeypatch.setenv("WINDIR", str(fake_windir))
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_localappdata))
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.sys.platform", "win32")
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.shutil.which", lambda _name: None)
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.sys.base_prefix", str(py_base))
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.site.getsitepackages", lambda: [str(site_pkg)])
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.time.sleep", lambda _s: None)
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(list(cmd))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="transient cold start")
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"WindowsSandboxEnvironments": []}', stderr="")
+
+    monkeypatch.setattr("fsq_agent.environments.providers._windows.subprocess.run", fake_run)
+
+    service = PlatformRuntimeService()
+    facts = service.check_prerequisites(Settings(harness={"platform": "windows"}), sandbox="wsb")
+    by_id = {f.identifier: f for f in facts}
+    assert by_id["windows_sandbox_cli"].status == "ready"
+    assert by_id["windows_sandbox_service"].status == "ready"
+    assert by_id["windows_sandbox_slot"].status == "ready"
+    assert by_id["windows_sandbox_runtime"].status == "ready"
+    assert calls == [
+        [str(windows_apps_wsb.resolve()), "list", "--raw"],
+        [str(windows_apps_wsb.resolve()), "list", "--raw"],
+    ]
 
 
 def test_cli_quick_test_context_sandbox_gates_can_start_and_preserves_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -22,6 +22,16 @@ it('renders the Managed Appium runtime prerequisite label for appium_connect_run
   expect(screen.getByText('Managed runtime uninitialized')).toBeVisible();
 });
 
+it('renders Windows Sandbox prerequisite labels and copyable initialization command', () => {
+  render(<PrerequisiteList items={[
+    { identifier: 'windows_sandbox_cli', status: 'unavailable', message: 'Windows Sandbox is enabled, but wsb.exe is not yet initialized.', action: 'Launch WindowsSandbox.exe once and close it.', commands: ['WindowsSandbox.exe'] },
+    { identifier: 'windows_sandbox_service', status: 'not_applicable', message: 'Check blocked by windows_sandbox_cli.', commands: [] },
+  ]} />);
+  expect(screen.getByText('Windows Sandbox CLI')).toBeVisible();
+  expect(screen.getByText('Windows Sandbox service')).toBeVisible();
+  expect(screen.getByText('WindowsSandbox.exe')).toBeVisible();
+});
+
 it('shows failures, distinguishes blocked checks, and collapses passed checks', async () => {
   const copy = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, 'clipboard', {configurable:true, value:{writeText:copy}});

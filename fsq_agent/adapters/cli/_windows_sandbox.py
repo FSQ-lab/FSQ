@@ -402,6 +402,7 @@ class SandboxCommandSpec:
     sandbox_spec: QuickTestSandboxSpec | None = None
     user_config_root: Path | None = None
 
+
 @dataclass(frozen=True)
 class SandboxExecutionOutcome:
     exit_code: int
@@ -657,7 +658,20 @@ def _sandbox_unavailable(message: str, action: str, *, details: dict[str, object
     )
 
 
-def _locate_windows_system_executable(exe_name: str, bare_name: str) -> Path | None:
+_WINDOWS_24H2_MIN_BUILD = 26100
+
+
+def _windows_build_number() -> int | None:
+    get_version = getattr(sys, "getwindowsversion", None)
+    if get_version is None:
+        return None
+    try:
+        return int(get_version().build)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _locate_windows_system_executable(exe_name: str, bare_name: str, *, include_windows_apps: bool = False) -> Path | None:
     found = shutil.which(exe_name) or shutil.which(bare_name)
     if found:
         try:
@@ -666,22 +680,38 @@ def _locate_windows_system_executable(exe_name: str, bare_name: str) -> Path | N
                 return resolved
         except OSError:
             pass
+    candidates: list[Path] = []
+    if include_windows_apps:
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "Microsoft" / "WindowsApps" / exe_name)
     windir = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
-    candidate = Path(windir) / "System32" / exe_name
-    try:
-        if candidate.is_file():
-            return candidate.resolve()
-    except OSError:
-        return None
+    candidates.append(Path(windir) / "System32" / exe_name)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate.resolve()
+        except OSError:
+            continue
     return None
 
 
 def _resolve_wsb_executable() -> Path:
-    wsb_executable = _locate_windows_system_executable("wsb.exe", "wsb")
+    wsb_executable = _locate_windows_system_executable("wsb.exe", "wsb", include_windows_apps=True)
     if wsb_executable is not None:
         return wsb_executable
     legacy_sandbox = _locate_windows_system_executable("WindowsSandbox.exe", "WindowsSandbox")
     if legacy_sandbox is not None:
+        build_number = _windows_build_number()
+        if build_number is not None and build_number >= _WINDOWS_24H2_MIN_BUILD:
+            raise _sandbox_unavailable(
+                "Windows Sandbox is enabled, but the Windows Sandbox CLI (wsb.exe) is not yet initialized on this host.",
+                (
+                    "Launch Windows Sandbox once from the Start menu (or run `WindowsSandbox.exe`) so Windows 11 installs and registers the Windows Sandbox CLI (`wsb.exe`), "
+                    "wait for initialization to complete, close Windows Sandbox, and retry."
+                ),
+                details={"stage": "wsb_cli", "reason": "windows_sandbox_not_initialized"},
+            )
         raise _sandbox_unavailable(
             "Legacy Windows Sandbox (WindowsSandbox.exe) is installed, but the Windows Sandbox CLI (wsb.exe) is missing on this host.",
             "Upgrade the host to Windows 11 24H2 or newer so wsb.exe is available for --sandbox wsb.",
@@ -691,7 +721,8 @@ def _resolve_wsb_executable() -> Path:
         "Windows Sandbox is not installed or not enabled on this host (neither wsb.exe nor WindowsSandbox.exe was found).",
         (
             'Enable "Windows Sandbox" in Windows Features or run as Administrator in PowerShell: '
-            '`Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online`, then restart Windows. '
+            '`Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online`, restart Windows, '
+            "then launch Windows Sandbox once from the Start menu (or run `WindowsSandbox.exe`) so Windows finishes initializing the CLI and close it before retrying. "
             "On a Cloud PC or VM, verify nested virtualization is supported and the host runs Windows 11 24H2 or newer."
         ),
         details={"stage": "wsb_cli", "reason": "windows_sandbox_not_enabled"},
@@ -1026,6 +1057,7 @@ def _build_guest_cli_args(
     if spec.suggest:
         args.append("--suggest")
     return external_files, args
+
 
 def _resolve_host_case_path_for_sandbox(case_path: Path, *, workspace_root: Path, current_directory: Path) -> Path | None:
     cases_dir = workspace_root / "cases" / "windows"
@@ -1887,6 +1919,7 @@ def _copy_rebased_text_artifact(source: Path, destination: Path, *, path_rebases
     raw = source.read_text(encoding="utf-8", errors="replace")
     rebased = _rebase_embedded_paths_in_text(raw, path_rebases=path_rebases, xml_escape=xml_escape)
     destination.write_text(rebased, encoding="utf-8")
+
 
 def _register_quick_test_on_host_best_effort(host_mount_root: Path, host_user_root: Path) -> None:
     try:

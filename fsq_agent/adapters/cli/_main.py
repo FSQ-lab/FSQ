@@ -65,7 +65,13 @@ from fsq_agent.application import (
 )
 
 from ._composition import create_case_agent
-from ._windows_sandbox import SandboxCommandSpec, ensure_sandbox_platform_supported, execute_in_windows_sandbox
+from ._windows_sandbox import (
+    SandboxCommandSpec,
+    describe_windows_exit_code,
+    ensure_sandbox_platform_supported,
+    execute_in_windows_sandbox,
+    extract_safe_stderr_exception_type,
+)
 
 PLATFORMS = click.Choice(["android", "web", "windows", "macos", "ios"])
 SANDBOX_BACKENDS = click.Choice(["wsb"], case_sensitive=False)
@@ -81,6 +87,28 @@ class ExitCode(IntEnum):
     UNAVAILABLE = 4
     INTERNAL = 5
     INTERRUPTED = 130
+
+
+_VALID_CLI_EXIT_CODES: frozenset[int] = frozenset(int(code) for code in ExitCode)
+_EXIT_CODE_LABELS: dict[int, str] = {
+    int(ExitCode.SUCCESS): "success",
+    int(ExitCode.CASE_FAILED): "case_failed",
+    int(ExitCode.USAGE): "usage",
+    int(ExitCode.WORKSPACE): "workspace",
+    int(ExitCode.UNAVAILABLE): "unavailable",
+    int(ExitCode.INTERNAL): "internal",
+    int(ExitCode.INTERRUPTED): "interrupted",
+}
+
+
+def _normalize_cli_exit_code(exit_code: int, fallback: ExitCode) -> int:
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code in _VALID_CLI_EXIT_CODES:
+        return exit_code
+    return int(fallback)
+
+
+def _exit_code_label(exit_code: int) -> str:
+    return _EXIT_CODE_LABELS.get(exit_code, "error")
 
 
 class ProtocolGroup(click.Group):
@@ -198,14 +226,11 @@ def _finish_invocation(result: object, standalone_mode: bool) -> object:
 
 
 def _top_level_error(error: ApplicationError, output: str, operation: str, standalone_mode: bool) -> None:
+    exit_code = int(_error_exit_code(error))
     if output == "human":
-        click.echo(f"Error: {error.message}", err=True)
-        if error.action:
-            click.echo(f"Action: {error.action}", err=True)
-        _emit_safe_internal_diagnostic(error)
+        _emit_human_error(error, exit_code)
     else:
         click.echo(json.dumps(error.to_record(operation=operation), ensure_ascii=False, default=str))
-    exit_code = _error_exit_code(error)
     if standalone_mode:
         raise SystemExit(exit_code) from error
     raise click.exceptions.Exit(exit_code) from error
@@ -918,7 +943,17 @@ def runs_logs(context: click.Context, run_id: str, platform: str | None, levels:
     result = read_run_logs(ReadRunLogsRequest(current_directory=Path.cwd(), run_id=run_id, platform=platform, levels=levels, phases=phases, limit=limit))
     if context.obj["output"] == "human":
         for event in result.events:
-            click.echo(f"{event.time or '—'}  {event.level or 'info'}  {event.phase or '—'}  {event.tool or event.label or '—'}  {event.status or '—'}  {(event.message or '')[:160]}")
+            suffix_parts: list[str] = []
+            if event.exit_code is not None:
+                suffix_parts.append(f"exit={event.exit_code}" + (f"({event.exit_reason})" if event.exit_reason else ""))
+            if isinstance(event.primary_failure, dict):
+                pf_step = event.primary_failure.get("step_id")
+                pf_cat = event.primary_failure.get("category")
+                pf_tag = "/".join(part for part in (pf_step, pf_cat) if isinstance(part, str) and part)
+                if pf_tag:
+                    suffix_parts.append(f"failure={pf_tag}")
+            suffix = f"  [{' '.join(suffix_parts)}]" if suffix_parts else ""
+            click.echo(f"{event.time or '—'}  {event.level or 'info'}  {event.phase or '—'}  {event.tool or event.label or '—'}  {event.status or '—'}  {(event.message or '')[:160]}{suffix}")
     elif context.obj["output"] == "jsonl":
         terminal = {key: value for key, value in result.model_dump(mode="json").items() if key != "events"}
         _emit_terminal(context, terminal, events=[event.model_dump(mode="json") for event in result.events])
@@ -1000,6 +1035,10 @@ def _render_doctor(result: object) -> None:
                 click.echo(f"      {detail.message}")
             if detail.status != "ready" and detail.action:
                 click.echo(f"      Action: {detail.action}")
+    if getattr(result, "warnings", ()):
+        click.echo("\nWarnings")
+        for warning in result.warnings:
+            click.echo(f"  {warning}")
     if result.actions:
         click.echo("\nActions")
         for action in result.actions:
@@ -1044,15 +1083,29 @@ def _emit_terminal(context: click.Context, value: object, *, events: list[dict[s
     _emit(context, value)
 
 
+def _attach_guest_exit_code_details(details: dict[str, object], exit_code: int) -> None:
+    details["guest_exit_code"] = exit_code
+    described = describe_windows_exit_code(exit_code)
+    if "hex" in described:
+        details["guest_exit_code_hex"] = described["hex"]
+    if "name" in described:
+        details["guest_exit_code_name"] = described["name"]
+
+
 def _emit_sandbox_outcome(context: click.Context, outcome: object, *, case_test_suggest: bool | None = None) -> None:
     record = getattr(outcome, "terminal_record", None)
     exit_code = int(getattr(outcome, "exit_code", ExitCode.INTERNAL))
     stderr_text = str(getattr(outcome, "stderr_text", "") or "").strip()
     if not isinstance(record, dict) or record.get("type") not in {"result", "error"}:
         details: dict[str, object] = {
+            "stage": "guest_result",
             "exception_type": "SandboxMissingTerminalRecordError",
             "has_guest_stderr": bool(stderr_text),
         }
+        _attach_guest_exit_code_details(details, exit_code)
+        guest_exc_type = extract_safe_stderr_exception_type(stderr_text) if stderr_text else None
+        if guest_exc_type:
+            details["guest_exception_type"] = guest_exc_type
         _application_error(
             context,
             ApplicationError(
@@ -1076,14 +1129,18 @@ def _emit_sandbox_outcome(context: click.Context, outcome: object, *, case_test_
             category = ApplicationErrorCategory(str(cat_raw))
         except ValueError:
             category = ApplicationErrorCategory.INTERNAL
+        details = dict(err["details"]) if isinstance(err.get("details"), dict) else {}
         app_error = ApplicationError(
             code=code,
             category=category,
             message=str(err.get("message") or "Windows Sandbox execution failed."),
             action=str(err["action"]) if err.get("action") else None,
-            details=err.get("details") if isinstance(err.get("details"), dict) else {},
+            details=details,
         )
-        effective_exit = exit_code if exit_code != 0 else _error_exit_code(app_error)
+        fallback_exit = _error_exit_code(app_error)
+        if exit_code != 0 and exit_code not in _VALID_CLI_EXIT_CODES:
+            _attach_guest_exit_code_details(app_error.details, exit_code)
+        effective_exit = _normalize_cli_exit_code(exit_code, fallback_exit) if exit_code != 0 else int(fallback_exit)
         _application_error(context, app_error, exit_code_override=effective_exit)
     payload = record.get("result")
     if context.obj["output"] == "human" and case_test_suggest is not None and isinstance(payload, dict):
@@ -1098,21 +1155,39 @@ def _emit_sandbox_outcome(context: click.Context, outcome: object, *, case_test_
     else:
         _emit_terminal(context, payload)
     if exit_code != 0:
-        raise click.exceptions.Exit(exit_code)
+        result_status = str(payload.get("status", "failed")) if isinstance(payload, dict) else "failed"
+        if result_status == "success":
+            fallback_result_exit = ExitCode.INTERNAL
+        else:
+            fallback_result_exit = _case_exit_code(result_status)
+        normalized_exit = _normalize_cli_exit_code(exit_code, fallback_result_exit)
+        if result_status == "success" and exit_code not in _VALID_CLI_EXIT_CODES and context.obj["output"] == "human":
+            diag_details: dict[str, object] = {}
+            _attach_guest_exit_code_details(diag_details, exit_code)
+            rendered = _format_exit_code_value(diag_details, "guest")
+            if rendered is not None:
+                click.echo(f"Guest Exit Code: {rendered} (normalized to exit {normalized_exit}, {_exit_code_label(normalized_exit)})", err=True)
+        raise click.exceptions.Exit(normalized_exit)
+
+
+def _emit_human_error(error: ApplicationError, exit_code: int) -> None:
+    click.echo(f"Error: {error.message}", err=True)
+    click.echo(f"Code: {error.code.value} (exit {exit_code}, {_exit_code_label(exit_code)})", err=True)
+    if error.action:
+        click.echo(f"Action: {error.action}", err=True)
+    _emit_safe_internal_diagnostic(error)
 
 
 def _application_error(context: click.Context, error: ApplicationError, *, exit_code_override: int | None = None) -> None:
+    resolved_exit = _normalize_cli_exit_code(exit_code_override, _error_exit_code(error)) if exit_code_override is not None else int(_error_exit_code(error))
     if context.obj["output"] == "human":
-        click.echo(f"Error: {error.message}", err=True)
-        if error.action:
-            click.echo(f"Action: {error.action}", err=True)
-        _emit_safe_internal_diagnostic(error)
+        _emit_human_error(error, resolved_exit)
     else:
         try:
             click.echo(json.dumps(error.to_record(operation=_context_operation(context)), ensure_ascii=False, default=str))
         except OSError as exc:
             raise click.exceptions.Exit(ExitCode.INTERNAL) from exc
-    raise click.exceptions.Exit(exit_code_override if exit_code_override is not None else _error_exit_code(error))
+    raise click.exceptions.Exit(resolved_exit)
 
 
 def _valid_native_timing(value: object) -> bool:
@@ -1124,6 +1199,22 @@ def _valid_native_timing(value: object) -> bool:
         return False
 
 
+def _format_exit_code_value(details: dict[str, object], prefix: str) -> str | None:
+    code = details.get(f"{prefix}_exit_code")
+    if isinstance(code, bool) or not isinstance(code, int):
+        return None
+    hex_code = details.get(f"{prefix}_exit_code_hex")
+    name = details.get(f"{prefix}_exit_code_name")
+    if not isinstance(hex_code, str) or not hex_code:
+        described = describe_windows_exit_code(code)
+        hex_code = described.get("hex")
+        name = name if isinstance(name, str) and name else described.get("name")
+    tags = [part for part in (hex_code, name) if isinstance(part, str) and part]
+    if tags:
+        return f"{code} ({', '.join(tags)})"
+    return str(code)
+
+
 def _emit_safe_internal_diagnostic(error: ApplicationError) -> None:
     if error.details.get("provider") == "github_copilot":
         diagnostic = error.details.get("diagnostic")
@@ -1132,6 +1223,7 @@ def _emit_safe_internal_diagnostic(error: ApplicationError) -> None:
                 if key in diagnostic:
                     click.echo(f"{key}: {diagnostic[key]}", err=True)
         return
+    emitted_reason = False
     if error.code.value.startswith("quick_test.") and error.details:
         target_name = error.details.get("target_name")
         reason = error.details.get("reason")
@@ -1141,6 +1233,7 @@ def _emit_safe_internal_diagnostic(error: ApplicationError) -> None:
             click.echo(f"Target: {target_name}", err=True)
         if isinstance(reason, str) and reason:
             click.echo(f"Reason: {reason}", err=True)
+            emitted_reason = True
         if isinstance(url, str) and url:
             click.echo(f"URL: {url}", err=True)
         if isinstance(candidates, list) and candidates:
@@ -1156,12 +1249,39 @@ def _emit_safe_internal_diagnostic(error: ApplicationError) -> None:
                     labels.append(str(label))
             if labels:
                 click.echo(f"Candidates: {', '.join(labels)}", err=True)
+    if not error.details:
         return
-    if error.code != ApplicationErrorCode.INTERNAL_ERROR:
-        return
+    run_id = error.details.get("run_id")
+    if isinstance(run_id, str) and run_id:
+        click.echo(f"Run: {run_id}", err=True)
+    stage = error.details.get("stage")
+    if isinstance(stage, str) and stage:
+        click.echo(f"Stage: {stage}", err=True)
+    if not emitted_reason:
+        reason = error.details.get("reason")
+        if isinstance(reason, str) and reason:
+            click.echo(f"Reason: {reason}", err=True)
+    for prefix, label in (("wsb", "WSB Exit Code"), ("exec", "Sandbox Exec Exit Code"), ("guest", "Guest Exit Code")):
+        rendered = _format_exit_code_value(error.details, prefix)
+        if rendered is not None:
+            click.echo(f"{label}: {rendered}", err=True)
     exception_type = error.details.get("exception_type")
+    guest_exception_type = error.details.get("guest_exception_type")
+    bootstrap_exception_type = error.details.get("bootstrap_exception_type")
     if isinstance(exception_type, str) and exception_type:
-        click.echo(f"Diagnostic: {exception_type}", err=True)
+        extra_parts: list[str] = []
+        if isinstance(guest_exception_type, str) and guest_exception_type:
+            extra_parts.append(guest_exception_type)
+        if isinstance(bootstrap_exception_type, str) and bootstrap_exception_type:
+            extra_parts.append(f"bootstrap: {bootstrap_exception_type}")
+        if extra_parts:
+            click.echo(f"Diagnostic: {exception_type} ({', '.join(extra_parts)})", err=True)
+        else:
+            click.echo(f"Diagnostic: {exception_type}", err=True)
+    elif isinstance(guest_exception_type, str) and guest_exception_type:
+        click.echo(f"Diagnostic: {guest_exception_type}", err=True)
+    elif isinstance(bootstrap_exception_type, str) and bootstrap_exception_type:
+        click.echo(f"Diagnostic: bootstrap: {bootstrap_exception_type}", err=True)
 
 
 def _error_exit_code(error: ApplicationError) -> ExitCode:

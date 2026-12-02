@@ -1256,3 +1256,102 @@ async def test_dynamic_execution_emits_terminal_run_completed_error_when_freeze_
     assert completed_events[0].message == frozen["summary"]
     assert "required evidence" in completed_events[0].message
     assert "Verifier claimed success" not in completed_events[0].message
+    assert completed_events[0].payload["exit_code"] == 5
+    assert completed_events[0].payload["exit_reason"] == "internal_error"
+
+    persisted_events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    persisted_completed = [event for event in persisted_events if event["type"] == "run_completed"]
+    assert len(persisted_completed) == 1
+    assert persisted_completed[0]["payload"]["exit_code"] == 5
+    assert persisted_completed[0]["payload"]["exit_reason"] == "internal_error"
+
+
+def test_terminal_exit_mapping_and_runs_logs_preserve_primary_failure_and_exit_cause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from click.testing import CliRunner
+
+    from fsq_agent.adapters.cli import main
+    from fsq_agent.application import ReadRunLogsRequest, read_run_logs
+    from fsq_agent.config import WindowsWorkspaceTarget, WorkspacePlatformCreateInput, create_workspace_at_root
+    from fsq_agent.execution.dynamic import _terminal_exit_mapping
+
+    assert _terminal_exit_mapping("failed") == (1, "case_failed")
+    assert _terminal_exit_mapping("inconclusive") == (1, "inconclusive")
+    assert _terminal_exit_mapping("error") == (5, "internal_error")
+    assert _terminal_exit_mapping("cancelled") == (130, "interrupted")
+
+    user_root = tmp_path / "user_cfg"
+    fake_app = tmp_path / "app.exe"
+    fake_app.write_text("stub", encoding="utf-8")
+    ws_root = tmp_path / "ws"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    create_workspace_at_root(
+        name="demo",
+        root_path=ws_root,
+        platforms=[WorkspacePlatformCreateInput(platform="windows", target=WindowsWorkspaceTarget(app_path=str(fake_app), window_title_re=".*Demo.*"))],
+        user_config_root=user_root,
+    )
+    run_dir = ws_root / ".fsq" / "runs" / "windows" / "run-fail-1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "events.jsonl").write_text(
+        json.dumps(
+            {
+                "run_id": "run-fail-1",
+                "task_id": "task-1",
+                "type": "run_completed",
+                "title": "Execution completed",
+                "message": "Step click_login failed.",
+                "sequence": 1,
+                "payload": {
+                    "status": "failed",
+                    "exit_code": 1,
+                    "exit_reason": "case_failed",
+                    "primary_failure": {"step_id": "step-001", "category": "action_error", "message": "Button not found"},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    logs = read_run_logs(ReadRunLogsRequest(current_directory=ws_root, run_id="run-fail-1", platform="windows", user_config_root=user_root))
+    assert len(logs.events) == 1
+    evt = logs.events[0]
+    assert evt.exit_code == 1
+    assert evt.exit_reason == "case_failed"
+    assert evt.primary_failure == {"step_id": "step-001", "category": "action_error", "message": "Button not found"}
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._main.read_run_logs", lambda _req: logs)
+    human_res = CliRunner().invoke(main, ["runs", "logs", "run-fail-1", "--platform", "windows"])
+    assert human_res.exit_code == 0, human_res.output
+    assert "exit=1(case_failed)" in human_res.output
+    assert "failure=step-001/action_error" in human_res.output
+
+
+async def test_execute_prepared_quick_test_start_failure_includes_stage_and_exception_type(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.application._quick_test_execution import execute_prepared_quick_test
+    from fsq_agent.application.contracts import ApplicationError, QuickTestPrepareResult
+    from fsq_agent.config import Settings, WebWorkspaceTarget
+
+    settings = Settings(harness={"platform": "web"})
+    settings.workspace.root_dir = tmp_path
+    settings.output.runs_dir = tmp_path / ".fsq" / "runs" / "web"
+    prepared = QuickTestPrepareResult(
+        workspace_name="quick-test",
+        root_path=tmp_path,
+        platform_revision="rev-1",
+        target_id="chrome",
+        target=WebWorkspaceTarget(browser_executable_path="chrome"),
+        application="Chrome",
+        settings=settings,
+    )
+    ready_cmd = type("Cmd", (), {"status": "ready"})()
+    ready_diag = type("Diag", (), {"commands": type("Cmds", (), {"case_create": ready_cmd})()})()
+    monkeypatch.setattr("fsq_agent.application._quick_test_execution.diagnose_platform_settings", lambda _s: ready_diag)
+    monkeypatch.setattr("fsq_agent.application._quick_test_execution.validate_runtime_settings", lambda _s: None)
+
+    def broken_agent_factory(_settings):
+        raise RuntimeError("secret start detail")
+
+    with pytest.raises(ApplicationError) as exc_info:
+        await execute_prepared_quick_test(prepared, "Verify page", agent_factory=broken_agent_factory)
+    assert exc_info.value.details == {"stage": "execution_start", "exception_type": "RuntimeError"}
+    assert "secret start detail" not in exc_info.value.message

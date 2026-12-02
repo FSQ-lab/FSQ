@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import os
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -90,11 +91,13 @@ def diagnose_workspace(request: DoctorRequest) -> DoctorResult:
     )
     result_status = _summary_status([command.status for item in platforms for command in (item.commands.case_test, item.commands.case_test_suggest, item.commands.case_create)])
     actions = tuple(dict.fromkeys(detail.action for item in platforms for detail in _details(item) if detail.action))
+    warnings = _detect_fsq_path_shadowing_warnings()
     return DoctorResult(
         status=result_status,
         workspace=DoctorWorkspaceSummary(name=entry.name, root=root),
         platforms=platforms,
         actions=actions,
+        warnings=warnings,
     )
 
 
@@ -418,6 +421,115 @@ def _workspace_internal_error(stage: str, error: Exception) -> ApplicationError:
         message="FSQ could not complete Workspace diagnostics safely.",
         action="Inspect local diagnostics and retry Workspace diagnostics.",
         details={"stage": stage, "exception_type": type(error).__name__},
+    )
+
+
+def _windows_pathext_entries(pathext: str | None) -> tuple[str, ...]:
+    raw = pathext if pathext is not None else ".COM;.EXE;.BAT;.CMD"
+    entries: list[str] = []
+    seen: set[str] = set()
+    for item in raw.split(";"):
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        if not cleaned.startswith("."):
+            cleaned = f".{cleaned}"
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            entries.append(cleaned)
+    return tuple(entries) or (".COM", ".EXE", ".BAT", ".CMD")
+
+
+def _same_executable(first: Path, second: Path, *, is_windows: bool) -> bool:
+    try:
+        if first.samefile(second):
+            return True
+    except OSError:
+        pass
+    try:
+        first_real = os.path.realpath(first)
+        second_real = os.path.realpath(second)
+    except OSError:
+        first_real = str(first)
+        second_real = str(second)
+    if is_windows:
+        return os.path.normcase(first_real) == os.path.normcase(second_real)
+    return first_real == second_real
+
+
+def _is_windows_host() -> bool:
+    return os.name == "nt"
+
+
+def _find_fsq_executables_on_path(
+    *,
+    path_env: str | None = None,
+    pathext_env: str | None = None,
+    is_windows: bool | None = None,
+) -> tuple[Path, ...]:
+    windows = _is_windows_host() if is_windows is None else is_windows
+    raw_path = os.environ.get("PATH", "") if path_env is None else path_env
+    if not raw_path:
+        return ()
+    pathsep = ";" if windows else ":"
+    extensions = _windows_pathext_entries(os.environ.get("PATHEXT") if pathext_env is None else pathext_env) if windows else ()
+    found: list[Path] = []
+    for raw_dir in raw_path.split(pathsep):
+        if windows:
+            cleaned = raw_dir.strip().strip('"')
+            if not cleaned:
+                continue
+            directory = Path(cleaned)
+        else:
+            directory = Path(raw_dir) if raw_dir else Path()
+        try:
+            if not directory.is_dir():
+                continue
+        except OSError:
+            continue
+        if windows:
+            try:
+                entries_by_name = {entry.name.casefold(): entry for entry in directory.iterdir()}
+            except OSError:
+                continue
+            candidates = [entries_by_name[name] for ext in extensions if (name := f"fsq{ext}".casefold()) in entries_by_name]
+        else:
+            candidates = [directory / "fsq"]
+        for candidate in candidates:
+            try:
+                if not candidate.is_file():
+                    continue
+                if not windows and not os.access(candidate, os.X_OK):
+                    continue
+            except OSError:
+                continue
+            try:
+                display_path = candidate.resolve() if windows else candidate
+            except OSError:
+                display_path = candidate
+            if any(_same_executable(display_path, existing, is_windows=windows) for existing in found):
+                continue
+            found.append(display_path)
+    return tuple(found)
+
+
+def _detect_fsq_path_shadowing_warnings(
+    *,
+    path_env: str | None = None,
+    pathext_env: str | None = None,
+    is_windows: bool | None = None,
+) -> tuple[str, ...]:
+    executables = _find_fsq_executables_on_path(path_env=path_env, pathext_env=pathext_env, is_windows=is_windows)
+    if len(executables) <= 1:
+        return ()
+    active = str(executables[0])
+    shadowed = ", ".join(str(item) for item in executables[1:])
+    return (
+        (
+            f"Multiple 'fsq' executables found on PATH (shadowing detected): active={active}; shadowed={shadowed}. "
+            "Keep a single installation (recommended: `uv tool install fsq-agent`) or remove shadowed copies from PATH."
+        ),
     )
 
 

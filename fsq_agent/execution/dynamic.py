@@ -131,12 +131,18 @@ class DynamicExecutionService:
             return None
 
         async def terminal_event(frozen: RunExecutionResult, *, error: BaseException | None = None) -> None:
-            payload = {}
+            payload: dict[str, object] = {}
             if failure_notification is not None and frozen.outcome != "success":
                 payload.update(RunLifecycleService.safe_value(failure_notification.payload, secret_values))
             if error is not None:
                 payload["exception_type"] = type(error).__name__
             payload["status"] = frozen.outcome
+            if frozen.outcome != "success":
+                exit_code, exit_reason = _terminal_exit_mapping(frozen.outcome)
+                payload["exit_code"] = exit_code
+                payload["exit_reason"] = exit_reason
+                if frozen.primary_failure:
+                    payload["primary_failure"] = RunLifecycleService.safe_value(frozen.primary_failure, secret_values)
             verification_status = frozen.verification["status"]
             if verification_status not in {frozen.outcome, "not_requested"}:
                 payload["verification_status"] = verification_status
@@ -318,6 +324,16 @@ class DynamicExecutionService:
         while True:
             await asyncio.sleep(5)
             RunLifecycleService.heartbeat(run_dir)
+
+
+def _terminal_exit_mapping(outcome: str) -> tuple[int, str]:
+    if outcome == "cancelled":
+        return 130, "interrupted"
+    if outcome == "error":
+        return 5, "internal_error"
+    if outcome == "inconclusive":
+        return 1, "inconclusive"
+    return 1, "case_failed"
 
 
 def _validate_outcome_identity(outcome: DynamicAgentOutcome, task: Task) -> None:

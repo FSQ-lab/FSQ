@@ -24,6 +24,13 @@ _REQUIRED_SANDBOX_RUNTIME_DLLS = (
 )
 _WSB_LIST_TIMEOUT_SECONDS = 15.0
 _MAX_WSB_LIST_STDOUT_BYTES = 256 * 1024
+_ENABLE_SANDBOX_POWERSHELL_COMMAND = 'Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online'
+_ENABLE_SANDBOX_ACTION = (
+    "Enable 'Windows Sandbox' in Windows Features or run as Administrator in PowerShell: "
+    f"`{_ENABLE_SANDBOX_POWERSHELL_COMMAND}`, then restart Windows. "
+    "On a Cloud PC or VM, verify nested virtualization is supported and the host runs Windows 11 24H2 or newer."
+)
+_LEGACY_SANDBOX_ACTION = "Upgrade the host to Windows 11 24H2 or newer so the Windows Sandbox CLI (`wsb.exe`) is available for `--sandbox wsb`."
 
 
 def _fact(
@@ -55,8 +62,8 @@ def _blocked(identifier: str, dependency: str) -> PlatformPrerequisiteCheck:
     )
 
 
-def _locate_wsb_executable() -> Path | None:
-    found = shutil.which("wsb.exe") or shutil.which("wsb")
+def _locate_windows_system_executable(exe_name: str, bare_name: str) -> Path | None:
+    found = shutil.which(exe_name) or shutil.which(bare_name)
     if found:
         try:
             resolved = Path(found).resolve()
@@ -65,13 +72,21 @@ def _locate_wsb_executable() -> Path | None:
         except OSError:
             pass
     windir = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
-    candidate = Path(windir) / "System32" / "wsb.exe"
+    candidate = Path(windir) / "System32" / exe_name
     try:
         if candidate.is_file():
             return candidate.resolve()
     except OSError:
         return None
     return None
+
+
+def _locate_wsb_executable() -> Path | None:
+    return _locate_windows_system_executable("wsb.exe", "wsb")
+
+
+def _locate_legacy_windows_sandbox_executable() -> Path | None:
+    return _locate_windows_system_executable("WindowsSandbox.exe", "WindowsSandbox")
 
 
 def _probe_wsb_list(wsb_executable: Path) -> tuple[PlatformPrerequisiteCheck, PlatformPrerequisiteCheck]:
@@ -187,11 +202,39 @@ def _check_sandbox_runtime() -> PlatformPrerequisiteCheck:
             action="Run FSQ from a standard Windows Python or virtual environment with a valid base python.exe.",
         )
 
-    site_candidates = [Path(p).resolve() for p in site.getsitepackages() if Path(p).name.casefold() == "site-packages" and Path(p).is_dir()]
-    if not site_candidates:
-        venv_site = Path(sys.prefix).resolve() / "Lib" / "site-packages"
-        if venv_site.is_dir():
-            site_candidates.append(venv_site)
+    raw_site_candidates = [entry for entry in sys.path if entry]
+    raw_site_candidates.append(str(Path(sys.prefix) / "Lib" / "site-packages"))
+    try:
+        raw_site_candidates.extend(site.getsitepackages())
+    except AttributeError:
+        pass
+    if getattr(site, "ENABLE_USER_SITE", False):
+        try:
+            user_site = site.getusersitepackages()
+        except Exception:  # noqa: BLE001
+            user_site = ""
+        if isinstance(user_site, str) and user_site:
+            raw_site_candidates.append(user_site)
+
+    site_candidates: list[Path] = []
+    seen_sites: set[str] = set()
+    for raw in raw_site_candidates:
+        candidate = Path(raw)
+        if candidate.name.casefold() != "site-packages":
+            continue
+        try:
+            if not candidate.is_dir():
+                continue
+            resolved = candidate.resolve()
+            if not resolved.is_dir():
+                continue
+        except OSError:
+            continue
+        norm_key = os.path.normcase(str(resolved))
+        if norm_key not in seen_sites:
+            seen_sites.add(norm_key)
+            site_candidates.append(resolved)
+
     if not site_candidates:
         return _fact(
             "windows_sandbox_runtime",
@@ -200,15 +243,14 @@ def _check_sandbox_runtime() -> PlatformPrerequisiteCheck:
             code="windows.sandbox_site_packages_missing",
             action="Verify the active Python environment contains a readable site-packages directory.",
         )
-    site_packages = site_candidates[0]
 
     windir = Path(os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows")
     search_dirs = [
         windir / "System32",
         python_base,
-        site_packages / "Pythonwin",
-        site_packages / "pywin32_system32",
     ]
+    for site_dir in site_candidates:
+        search_dirs.extend([site_dir / "Pythonwin", site_dir / "pywin32_system32"])
     missing_dlls = [dll_name for dll_name in _REQUIRED_SANDBOX_RUNTIME_DLLS if not any((directory / dll_name).is_file() for directory in search_dirs)]
     if missing_dlls:
         missing_list = ", ".join(missing_dlls)
@@ -245,13 +287,27 @@ def windows_sandbox_prerequisites() -> tuple[PlatformPrerequisiteCheck, ...]:
         wsb_executable = None
 
     if wsb_executable is None:
-        cli_fact = _fact(
-            "windows_sandbox_cli",
-            "unavailable",
-            "Windows Sandbox CLI (wsb.exe) is unavailable on this host.",
-            code="windows.sandbox_cli_missing",
-            action="Enable the Windows Sandbox optional feature on Windows 11 (24H2 or newer) and verify wsb.exe is installed.",
-        )
+        try:
+            legacy_sandbox = _locate_legacy_windows_sandbox_executable()
+        except Exception:  # noqa: BLE001 - isolate unexpected filesystem errors
+            legacy_sandbox = None
+        if legacy_sandbox is not None:
+            cli_fact = _fact(
+                "windows_sandbox_cli",
+                "unavailable",
+                "Legacy Windows Sandbox (WindowsSandbox.exe) is installed, but the Windows Sandbox CLI (wsb.exe) is missing on this host.",
+                code="windows.sandbox_legacy_without_cli",
+                action=_LEGACY_SANDBOX_ACTION,
+            )
+        else:
+            cli_fact = _fact(
+                "windows_sandbox_cli",
+                "unavailable",
+                "Windows Sandbox is not installed or not enabled on this host (neither wsb.exe nor WindowsSandbox.exe was found).",
+                code="windows.sandbox_cli_missing",
+                action=_ENABLE_SANDBOX_ACTION,
+                commands=(_ENABLE_SANDBOX_POWERSHELL_COMMAND,),
+            )
         service_fact = _blocked("windows_sandbox_service", "windows_sandbox_cli")
         slot_fact = _blocked("windows_sandbox_slot", "windows_sandbox_cli")
     else:

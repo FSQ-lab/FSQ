@@ -555,7 +555,16 @@ async def test_agent_run_failed_projects_known_domain_codes_without_context_leak
 
     event, raw_events = await _capture_failed_agent_run(tmp_path, monkeypatch, primary)
 
-    assert event.payload == {"status": "error", "exception_type": exception_class.__name__, "error_code": error_code, "reason": "network", "status_code": 503, "errno": 61}
+    assert event.payload == {
+        "status": "error",
+        "exit_code": 5,
+        "exit_reason": "internal_error",
+        "exception_type": exception_class.__name__,
+        "error_code": error_code,
+        "reason": "network",
+        "status_code": 503,
+        "errno": 61,
+    }
     assert "CANARY" not in raw_events
     assert "CANARY" not in event.model_dump_json()
     assert primary.context == context
@@ -568,7 +577,16 @@ async def test_agent_run_failed_preserves_allowlisted_reasons_and_exact_numeric_
 
     event, _ = await _capture_failed_agent_run(tmp_path, monkeypatch, primary)
 
-    assert event.payload == {"status": "error", "exception_type": "ConfigurationError", "error_code": "configuration_error", "reason": reason, "status_code": status_code, "errno": errno}
+    assert event.payload == {
+        "status": "error",
+        "exit_code": 5,
+        "exit_reason": "internal_error",
+        "exception_type": "ConfigurationError",
+        "error_code": "configuration_error",
+        "reason": reason,
+        "status_code": status_code,
+        "errno": errno,
+    }
 
 
 @pytest.mark.parametrize(
@@ -590,7 +608,7 @@ async def test_agent_run_failed_omits_unknown_and_invalid_diagnostic_values(tmp_
 
     event, raw_events = await _capture_failed_agent_run(tmp_path, monkeypatch, primary)
 
-    assert event.payload == {"status": "error", "exception_type": "ConfigurationError", "error_code": "configuration_error"}
+    assert event.payload == {"status": "error", "exit_code": 5, "exit_reason": "internal_error", "exception_type": "ConfigurationError", "error_code": "configuration_error"}
     assert "CANARY" not in raw_events
 
 
@@ -626,7 +644,7 @@ async def test_agent_run_failed_bounds_cycle_safe_oserror_cause_errno(
 
     event, raw_events = await _capture_failed_agent_run(tmp_path, monkeypatch, primary)
 
-    expected: dict[str, object] = {"status": "error", "exception_type": "ConfigurationError", "error_code": "configuration_error"}
+    expected: dict[str, object] = {"status": "error", "exit_code": 5, "exit_reason": "internal_error", "exception_type": "ConfigurationError", "error_code": "configuration_error"}
     if expected_errno is not None:
         expected["errno"] = expected_errno
     assert event.payload == expected
@@ -642,7 +660,7 @@ async def test_agent_run_failed_stops_cyclic_causes_without_oserror_and_ignores_
 
     event, raw_events = await _capture_failed_agent_run(tmp_path, monkeypatch, primary)
 
-    assert event.payload == {"status": "error", "exception_type": "ConfigurationError", "error_code": "configuration_error"}
+    assert event.payload == {"status": "error", "exit_code": 5, "exit_reason": "internal_error", "exception_type": "ConfigurationError", "error_code": "configuration_error"}
     assert "CANARY" not in raw_events
 
 
@@ -655,7 +673,7 @@ async def test_agent_run_failed_does_not_derive_codes_from_unknown_domain_classe
 
     event, raw_events = await _capture_failed_agent_run(tmp_path, monkeypatch, primary)
 
-    assert event.payload == {"status": "error", "exception_type": "UnknownDomainError", "reason": "storage", "errno": 13}
+    assert event.payload == {"status": "error", "exit_code": 5, "exit_reason": "internal_error", "exception_type": "UnknownDomainError", "reason": "storage", "errno": 13}
     assert "CANARY" not in raw_events
 
 
@@ -670,7 +688,13 @@ async def test_agent_run_failed_keeps_non_domain_exceptions_class_only(tmp_path:
 
     event, raw_events = await _capture_failed_agent_run(tmp_path, monkeypatch, primary)
 
-    assert event.payload == {"status": "cancelled" if isinstance(primary, asyncio.CancelledError) else "error", "exception_type": exception_class.__name__}
+    is_cancelled = isinstance(primary, asyncio.CancelledError)
+    assert event.payload == {
+        "status": "cancelled" if is_cancelled else "error",
+        "exit_code": 130 if is_cancelled else 5,
+        "exit_reason": "interrupted" if is_cancelled else "internal_error",
+        "exception_type": exception_class.__name__,
+    }
     assert "CANARY" not in raw_events
 
 

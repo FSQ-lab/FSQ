@@ -4,6 +4,22 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-11-30
+
+- Windows Sandbox CLI (`--sandbox wsb`) discovers and mounts all active Python `site-packages` directories (including user `site-packages` and `sys.path` entries) into `sitecustomize.py`, `PYTHONPATH`, `PATH`, DLL search directories, and VC++/MFC/pywin32 DLL staging, with matching multi-directory `windows_sandbox_runtime` readiness checks.
+- CLI `--sandbox wsb` normalizes non-contract Windows Sandbox / guest exit codes (such as NTSTATUS/HRESULT or teardown crash codes) onto the documented CLI exit-category set (`{0, 1, 2, 3, 4, 5, 130}`) while preserving raw exit codes (with hex/NTSTATUS labels) and validated safe `guest_exception_type` / `bootstrap_exception_type` diagnostics in structured `error.details` and Human stderr output without leaking tracebacks or secrets.
+- CLI Human error output on stderr now includes `Code: <error.code> (exit <code>, <category>)` alongside `Error:` and `Action:` plus allowlisted diagnostic fields, while keeping JSON/JSONL stdout pure. Dynamic execution terminal events in `events.jsonl` and `fsq runs logs` (`RunLogEvent` + Human/JSON/JSONL) include `exit_code`, `exit_reason`, and sanitized `primary_failure` diagnostics for non-success outcomes.
+- Align installation documentation (`README.md`, `README.zh-CN.md`, `docs/getting-started.md`, `docs/getting-started.zh-CN.md`) to recommend `uv tool install fsq-agent` (retaining `python -m pip install --upgrade fsq-agent` as an alternative), and add read-only `PATH` multi-install `fsq` shadowing warnings (`DoctorResult.warnings`, honoring Windows `PATHEXT` case-insensitively and symlink/same-file deduplication) to `fsq doctor` Human and JSON/JSONL output without altering overall status or exit code.
+
+## [0.4.6] - 2026-11-28
+
+- Windows Sandbox CLI (`--sandbox wsb`) execution and `windows_sandbox_prerequisites` readiness diagnostics inspect `WindowsSandbox.exe` when `wsb.exe` is missing, distinguishing pre-24H2 legacy Windows Sandbox installations lacking the `wsb.exe` CLI (`windows.sandbox_legacy_without_cli` / `legacy_windows_sandbox_without_cli`) from uninstalled or disabled Windows Sandbox optional features (`windows.sandbox_cli_missing` / `windows_sandbox_not_enabled`) with administrator `Containers-DisposableClientVM` activation, reboot, and Cloud PC / VM nested-virtualization + Windows 11 24H2+ guidance.
+
+## [0.4.5] - 2026-11-27
+
+- CLI `case create`, `case test`, and `quick-test run` add isolated disposable Windows Sandbox execution (`--sandbox wsb` for `--platform windows`) with non-activating background Sandbox window placement, read-only host Python/package/user-config mounting, writable Workspace mounting with automatic guest-to-host path rebasing and metadata restoration, COM MTA / `comtypes` / VC++ & MFC runtime DLL setup, and guaranteed Sandbox teardown.
+- `fsq doctor [--sandbox wsb]` and `fsq quick-test context --platform windows [--sandbox wsb]` add optional read-only Windows Sandbox readiness diagnostics (`windows_sandbox_cli`, `windows_sandbox_service`, `windows_sandbox_slot`, and `windows_sandbox_runtime`) without starting a VM or mutating host state.
+
 ## [0.4.3] - 2026-11-26
 
 - `fsq` CLI adds eager root `--version` / `-V` (supporting Human `<prog_name> <version>`, `json`/`jsonl` `fsq.machine/v1` envelopes, and an `unknown` fallback when distribution metadata is absent), enables `-h` / `--help` uniformly across all commands and groups, and provides concise help text for all public commands and options.
@@ -224,7 +240,10 @@ Release preparation; this entry does not establish a published package, tag, or 
 
 - This is an alpha release. Public APIs and Case authoring details may evolve before 1.0.
 
-[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.4.7...HEAD
+[0.4.7]: https://github.com/FSQ-lab/FSQ/compare/v0.4.6...v0.4.7
+[0.4.6]: https://github.com/FSQ-lab/FSQ/compare/v0.4.5...v0.4.6
+[0.4.5]: https://github.com/FSQ-lab/FSQ/compare/v0.4.3...v0.4.5
 [0.4.3]: https://github.com/FSQ-lab/FSQ/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/FSQ-lab/FSQ/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/FSQ-lab/FSQ/compare/v0.4.0...v0.4.1

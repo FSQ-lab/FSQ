@@ -588,9 +588,17 @@ def test_cli_quick_test_run_exits_case_failed_on_save_failure(monkeypatch: pytes
         assert terminal["status"] == "failed"
         assert terminal["result"]["status"] == "success"
         assert terminal["result"]["save_case_outcome"] == outcome
+        if outcome == "conflict":
+            assert terminal["error"]["code"] == "quick_test.save_case_conflict"
+            assert terminal["result"]["diagnosis"]["stage"] == "save_case"
+        else:
+            assert "error" not in terminal
 
-    # WSB host-side save promotion failure also sets outer envelope status="failed" while keeping result.status="success"
+
+def test_cli_quick_test_run_wsb_preserves_existing_case_on_save_conflict(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from fsq_agent.adapters.cli._windows_sandbox import SandboxExecutionOutcome
+
+    monkeypatch.chdir(tmp_path)
 
     existing_dest = tmp_path / "fsq-tests" / "windows" / "settings" / "dark-mode.fsq.yaml"
     existing_dest.parent.mkdir(parents=True, exist_ok=True)
@@ -598,6 +606,7 @@ def test_cli_quick_test_run_exits_case_failed_on_save_failure(monkeypatch: pytes
         "schemaVersion: fsq.ai-test/v1\nname: dark-mode\nplatform: windows\n---\n- waitMs:\n    duration_ms: 999\n",
         encoding="utf-8",
     )
+    original = existing_dest.read_bytes()
     monkeypatch.setattr(
         "fsq_agent.adapters.cli._main.execute_in_windows_sandbox",
         lambda *_a, **_kw: SandboxExecutionOutcome(
@@ -611,16 +620,20 @@ def test_cli_quick_test_run_exits_case_failed_on_save_failure(monkeypatch: pytes
             recovered_candidate_bytes=b"schemaVersion: fsq.ai-test/v1\nname: dark-mode\nplatform: windows\n---\n- waitMs:\n    duration_ms: 100\n",
         ),
     )
-    wsb_conflict = CliRunner().invoke(
-        main,
-        ["--output", "json", "--non-interactive", "quick-test", "run", "--platform", "windows", "--sandbox", "wsb", "--goal", "Check", "--save", "settings/dark-mode"],
-    )
-    assert wsb_conflict.exit_code == 1, wsb_conflict.output
-    wsb_env = json.loads(wsb_conflict.output)
-    assert wsb_env["type"] == "result"
-    assert wsb_env["status"] == "failed"
-    assert wsb_env["result"]["status"] == "success"
-    assert wsb_env["result"]["save_case_outcome"] == "conflict"
+    for out_mode in ("json", "jsonl"):
+        wsb_conflict = CliRunner().invoke(
+            main,
+            ["--output", out_mode, "--non-interactive", "quick-test", "run", "--platform", "windows", "--sandbox", "wsb", "--goal", "Check", "--save", "settings/dark-mode"],
+        )
+        assert wsb_conflict.exit_code == 1, wsb_conflict.output
+        wsb_env = json.loads(wsb_conflict.output)
+        assert wsb_env["type"] == "result"
+        assert wsb_env["status"] == "failed"
+        assert wsb_env["error"]["code"] == "quick_test.save_case_conflict"
+        assert wsb_env["result"]["status"] == "success"
+        assert wsb_env["result"]["save_case_outcome"] == "conflict"
+        assert wsb_env["result"]["diagnosis"]["stage"] == "save_case"
+        assert existing_dest.read_bytes() == original
 
 
 def test_cli_quick_test_run_delegates_app_and_save_with_wsb_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

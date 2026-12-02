@@ -1427,13 +1427,14 @@ def _inject_result_diagnosis(operation: str, value: object) -> object:
     return updated
 
 
-def _envelope_result_status(operation: str, payload: object) -> str:
-    if not isinstance(payload, dict):
-        return "success"
-    raw_status = str(payload.get("status", "success"))
-    if operation == "quick-test.run" and raw_status == "success" and payload.get("save_case_outcome") in {"conflict", "naming_failed", "failed"}:
-        return "failed"
-    return raw_status
+def _machine_result_record(operation: str, payload: object) -> dict[str, object]:
+    fields = payload if isinstance(payload, dict) else {}
+    status = str(fields.get("status", "success"))
+    save_failure = operation == "quick-test.run" and status == "success" and fields.get("save_case_outcome") in {"conflict", "naming_failed", "failed"}
+    record = result_record(payload, operation=operation, status="failed" if save_failure else status, warnings=fields.get("warnings", []))
+    if save_failure and fields.get("save_case_outcome") == "conflict":
+        record["error"] = {"code": "quick_test.save_case_conflict"}
+    return record
 
 
 def _emit(context: click.Context, value: object) -> None:
@@ -1447,11 +1448,9 @@ def _emit(context: click.Context, value: object) -> None:
         else:
             click.echo(json.dumps(enriched, indent=2, ensure_ascii=False, default=str))
     else:
-        status = _envelope_result_status(operation, enriched)
-        warnings = enriched.get("warnings", []) if isinstance(enriched, dict) else []
         click.echo(
             json.dumps(
-                result_record(enriched, operation=operation, status=status, warnings=warnings),
+                _machine_result_record(operation, enriched),
                 ensure_ascii=False,
                 default=str,
             )
@@ -1459,22 +1458,11 @@ def _emit(context: click.Context, value: object) -> None:
 
 
 def _emit_terminal(context: click.Context, value: object, *, events: list[dict[str, object]] | None = None) -> None:
-    operation = _context_operation(context)
-    enriched = _inject_result_diagnosis(operation, value) if context.obj["output"] != "human" else value
-    status = _envelope_result_status(operation, enriched)
-    warnings = enriched.get("warnings", []) if isinstance(enriched, dict) else []
     if context.obj["output"] == "jsonl":
+        operation = _context_operation(context)
         for event in events or []:
             click.echo(json.dumps(event_record(event, operation=operation), ensure_ascii=False, default=str))
-        click.echo(
-            json.dumps(
-                result_record(enriched, operation=operation, status=status, warnings=warnings),
-                ensure_ascii=False,
-                default=str,
-            )
-        )
-        return
-    _emit(context, enriched)
+    _emit(context, value)
 
 
 def _attach_guest_exit_code_details(details: dict[str, object], exit_code: int) -> None:

@@ -108,7 +108,7 @@ def test_openai_lock_entry_failure_is_safe_storage_failure(tmp_path, monkeypatch
     original = save_azure_openai_provider(base_url="https://example.openai.azure.com", model="deployment", api_key="old-key", user_config_root=user_root)
     _discover(monkeypatch, ["gpt-5"])
 
-    def fail_lock(lock_file):
+    def fail_lock(lock_file, *, shared: bool = False):
         raise OSError("private-path candidate-key")
 
     with monkeypatch.context() as fault:

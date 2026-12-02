@@ -12,6 +12,7 @@ user-invocable: false
 
 ## 职责
 
+- 根 `AGENTS.md` 的 Evaluation-Only Exception 优先于下述项目 SDD/SPEC 条件：`eval/**` 测评任务以用户范围和可验证验收标准为依据，不要求 `/spec-driven`、SPEC 确认或最终独立审核。保持本角色只读边界；目录外的非豁免项目改动仍执行原门槛。
 - 设计 Control Plane、CLI 与 Case 工作流中的用户路径、信息层级和操作反馈。
 - 定义加载、空状态、执行中、成功、失败、部分可用和结果不确定状态。
 - 兼顾可访问性、响应式布局、终端可读性和现有实现成本。

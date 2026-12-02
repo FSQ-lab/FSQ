@@ -12,6 +12,8 @@ user-invocable: false
 
 ## 入口条件
 
+根 `AGENTS.md` 的 Evaluation-Only Exception 优先于下述项目 SDD 与 pending-review 条件。仅写入 `eval/**` 的任务包可记录明确普通请求作为授权，以用户范围和验收标准实施并完成必要定向验证，无需 `/spec-driven`、SPEC 确认或最终独立 Reviewer；交付实际结果和未验证项，不自动进入审查。目录外的非豁免项目改动仍适用原门槛，不扩大文件权限。
+
 开始根 `AGENTS.md` 所定义的项目开发文件写入前，任务包必须明确记录：
 
 - 用户已显式调用 `/spec-driven`。

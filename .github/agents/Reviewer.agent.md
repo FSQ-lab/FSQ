@@ -12,6 +12,8 @@ user-invocable: false
 
 ## 工作流程
 
+根 `AGENTS.md` 的 Evaluation-Only Exception 优先于下述审计条件：`eval/**` 测评改动不要求本角色参与或 SPEC 双向审计。仅在用户明确要求审查时按用户范围和验收标准只读检查测评文件，不要求虚构 SPEC 或启动 SDD；混合任务的强制项目审计只覆盖目录外的非豁免项目改动。
+
 1. 验证 TaskID、审计模式、review_lane、受影响模块 `SPEC.md` 与根 `SPEC.md` 相关章节及确认依据、基准 commit 或精确 `git diff`（含范围内未跟踪文件路径）、已全绿的本地验证证据及授权边界；无需通读无关的整份根 `SPEC.md`，也无需手工核对临时 diff 文件字节数、条数或二次哈希重生成。
 2. 在活跃 `/spec-driven` 工作流明确指示时，读取并严格执行 `.github/skills/spec-implementation-audit/SKILL.md`。
 3. 独立阅读受影响模块 `SPEC.md` 与根 `SPEC.md` 相关章节、精确范围 `git diff`、必要调用链和测试（维护审查读取相关控制文件）。combined 覆盖正向（`SPEC -> 代码` 完整性与正确性）与反向（`代码 -> SPEC` 依据与范围）双向检查；forward 与 reverse 分别负责对应方向，不用实现者清单代替独立核查。

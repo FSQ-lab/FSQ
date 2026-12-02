@@ -16,6 +16,8 @@ Run this skill only when the user explicitly invokes `/spec-driven` with either 
 
 This skill does not handle workflow-control-only maintenance. If the supplied input changes only `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.github/agents/**`, `.github/prompts/**`, or `.github/skills/**`, stop and explain that a clear ordinary edit request is sufficient.
 
+This skill also does not handle evaluation-only changes under repository-root `eval/**`. Apply root `AGENTS.md`'s Evaluation-Only Exception: a clear ordinary edit request is sufficient, with necessary focused validation but no required SPEC delta, SPEC confirmation, or final independent audit. If explicitly invoked for evaluation-only input, explain the exemption and continue under that direct request without running the SDD phases. For mixed input, apply this workflow only to non-exempt project changes outside `eval/**`; do not add mandatory SPEC auditing or independent review to evaluation files, and do not move core implementation into `eval/**` to bypass SDD.
+
 ## Core Rule
 
 `SPEC.md` files are the source of truth for project implementation and must describe current project or module facts.

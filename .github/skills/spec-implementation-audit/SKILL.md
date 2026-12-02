@@ -13,6 +13,8 @@ Determine whether project-code or project-logic implementation from an explicitl
 
 Load this skill only when an explicitly invoked repository prompt directs the agent to this file. Ordinary discussion, explanation, review, planning, natural-language edit requests, skill-name mentions, and prose approvals must not trigger it.
 
+Evaluation files under repository-root `eval/**` are exempt under root `AGENTS.md`'s Evaluation-Only Exception. Do not require this audit or a final independent Reviewer for them. In mixed-scope SDD tasks, exclude evaluation files from the mandatory SPEC audit and cover only non-exempt project changes outside `eval/**`. An explicitly requested evaluation review uses the user's scope and acceptance criteria rather than this SDD audit procedure.
+
 ## Core Rule
 
 This skill audits only project-code or project-logic changes. Agent write authorization, SDD phase transitions, prompt routing, and workflow skills are not project SPEC items.

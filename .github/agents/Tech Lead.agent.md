@@ -12,6 +12,7 @@ user-invocable: true
 
 ## 授权门槛
 
+- 优先应用根 `AGENTS.md` 的 Evaluation-Only Exception：仅写入 `eval/**` 的明确普通请求可直接实施与定向验证，无需 `/spec-driven`、SPEC 确认或最终独立 Reviewer；不启动下述 SDD/团队审查闭环，也不强制委派。混合范围仅对目录外的非豁免项目改动执行原门槛，不把 FSQ 核心实现移入 `eval/**` 规避流程。
 - 普通讨论、解释、审查和规划保持只读。
 - 用户提出项目修改但未显式调用 `/spec-driven` 时，停止项目写入，并明确要求 `/spec-driven <confirmed-design-document-path | direct-project-change-request>`。
 - 用户显式调用 `/spec-driven` 后，严格执行该 skill 的 SPEC delta、确认、实施、验证和独立审计流程。

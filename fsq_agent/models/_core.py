@@ -1057,6 +1057,26 @@ class WindowsAssertVisibleParams(_WindowsTargetParams):
     optional: bool | None = Field(default=None, description="When true, treat assertion uncertainty as optional.")
 
 
+class WindowsAssertNotVisibleParams(_WindowsTargetParams):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "description": (
+                "Assert that no visible Windows control matches the locator within the resolved scope. "
+                "Provide a non-empty locator without index; optional parent_* fields scope the search to a unique visible parent."
+            )
+        },
+    )
+
+    optional: bool | None = Field(default=None, description="When true, treat assertion uncertainty as optional.")
+
+    @model_validator(mode="after")
+    def _reject_index(self) -> "WindowsAssertNotVisibleParams":
+        if self.locator.index is not None:
+            raise ValueError("index is invalid for assert_not_visible")
+        return self
+
+
 class WindowsUiSnapshotParams(BaseModel):
     model_config = ConfigDict(extra="forbid", json_schema_extra={"description": "Read the current Windows control tree snapshot. No parameters are accepted."})
 

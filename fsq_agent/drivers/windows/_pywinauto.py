@@ -34,6 +34,7 @@ from fsq_agent.drivers._tree_compaction import (
 from fsq_agent.models import (
     ConfigurationError,
     SampleColorParams,
+    WindowsAssertNotVisibleParams,
     WindowsAssertVisibleParams,
     WindowsAssertWithAIParams,
     WindowsClickOnParams,
@@ -841,6 +842,47 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         if control.is_visible():
             return self._passed()
         return self._target_missing(params)
+
+    @_windows_driver_tool("assertNotVisible", description="Assert that a Windows control is absent or not visible.")
+    def assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]:
+        return self._run_sync(lambda: self._assert_not_visible(params))
+
+    def _assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]:
+        window = self._require_window()
+        locator = params.locator
+        parent_kwargs = self._parent_locator_kwargs(locator)
+        if parent_kwargs:
+            parent_matches = self._matching_controls(window, **parent_kwargs)
+            visible_parents = [control for control in parent_matches if self._control_is_visible(control)]
+            if not visible_parents:
+                return self._passed()
+            if len(visible_parents) > 1:
+                return self._failed(
+                    "target_resolution_error",
+                    "Multiple visible parent controls matched the Windows locator scope.",
+                    metadata={
+                        "params": params.model_dump(mode="json", exclude_none=True),
+                        "parent_match_count": len(parent_matches),
+                        "visible_parent_match_count": len(visible_parents),
+                    },
+                )
+            scope = visible_parents[0]
+        else:
+            scope = window
+        target_kwargs = self._target_locator_kwargs(locator)
+        matches = self._matching_controls(scope, **target_kwargs)
+        visible_matches = [control for control in matches if self._control_is_visible(control)]
+        if not visible_matches:
+            return self._passed()
+        return self._failed(
+            "assertion_error",
+            "Windows control is visible.",
+            metadata={
+                "params": params.model_dump(mode="json", exclude_none=True),
+                "match_count": len(matches),
+                "visible_match_count": len(visible_matches),
+            },
+        )
 
     @_windows_driver_tool("inspectWithAI", description="Read pixel-only Windows visual content or locate visual candidates without performing an action.")
     def inspect_with_ai(self, params: WindowsInspectWithAIParams) -> dict[str, object]:
@@ -1741,6 +1783,67 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         if window is None:
             window = self._require_window()
         return window.child_window(**kwargs)
+
+    def _parent_locator_kwargs(self, locator: Any) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        if isinstance(locator.parent_title, str) and locator.parent_title.strip():
+            kwargs["title"] = locator.parent_title
+        if isinstance(locator.parent_control_type, str) and locator.parent_control_type.strip():
+            kwargs["control_type"] = locator.parent_control_type
+        if isinstance(locator.parent_automation_id, str) and locator.parent_automation_id.strip():
+            kwargs["automation_id"] = locator.parent_automation_id
+        return kwargs
+
+    def _target_locator_kwargs(self, locator: Any) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        if isinstance(locator.title, str) and locator.title.strip():
+            kwargs["title"] = locator.title
+        if isinstance(locator.control_type, str) and locator.control_type.strip():
+            kwargs["control_type"] = locator.control_type
+        if isinstance(locator.automation_id, str) and locator.automation_id.strip():
+            kwargs["automation_id"] = locator.automation_id
+        if isinstance(locator.class_name, str) and locator.class_name.strip():
+            kwargs["class_name"] = locator.class_name
+        return kwargs
+
+    def _matching_controls(self, scope: Any, **kwargs: Any) -> list[Any]:
+        resolved_scope = self._resolve_scope_wrapper(scope)
+        descendants = getattr(resolved_scope, "descendants", None)
+        if not callable(descendants):
+            raise TypeError("Windows scope object does not support descendant lookup.")
+        query_kwargs = {key: value for key, value in kwargs.items() if key in {"title", "control_type", "class_name"}}
+        raw = descendants(**query_kwargs)
+        candidates = list(raw) if raw is not None else []
+        automation_id = kwargs.get("automation_id")
+        if automation_id is None:
+            return candidates
+        return [control for control in candidates if self._control_matches_automation_id(control, automation_id)]
+
+    @staticmethod
+    def _resolve_scope_wrapper(scope: Any) -> Any:
+        wrapper_fn = getattr(scope, "wrapper_object", None)
+        if callable(wrapper_fn):
+            wrapped = wrapper_fn()
+            if wrapped is not None:
+                return wrapped
+        return scope
+
+    def _control_matches_automation_id(self, control: Any, expected: str) -> bool:
+        actual = self._element_attr(control, "automation_id")
+        if actual is None:
+            direct = getattr(control, "automation_id", None)
+            if callable(direct):
+                direct = direct()
+            if isinstance(direct, str) and direct:
+                actual = direct
+        return actual == expected
+
+    @staticmethod
+    def _control_is_visible(control: Any) -> bool:
+        is_visible = getattr(control, "is_visible", None)
+        if callable(is_visible):
+            return bool(is_visible())
+        return bool(is_visible)
 
     def _window_size(self) -> tuple[int, int] | None:
         try:

@@ -29,8 +29,7 @@ RecordingStatus = Literal["recorded", "skipped", "failed"]
 _DEFAULT_PUBLICATION = object()
 ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE = "recording.absolute_coordinates_unsupported"
 ABSOLUTE_COORDINATE_RECORDING_MESSAGE = (
-    "Automatically recorded Cases cannot persist absolute screen coordinates or pixel regions; "
-    "the Explore Run result and evidence are preserved without publishing a Case."
+    "Automatically recorded Cases cannot persist absolute screen coordinates or pixel regions; the Explore Run result and evidence are preserved without publishing a Case."
 )
 
 
@@ -50,10 +49,7 @@ def _has_pixel_rect_mapping(value: Any) -> bool:
     rect = value.get("rect") if value.get("kind") == "image_rect" and isinstance(value.get("rect"), dict) else value
     if not isinstance(rect, dict):
         return False
-    return all(
-        isinstance(rect.get(key), (int, float)) and not isinstance(rect.get(key), bool)
-        for key in ("left", "top", "right", "bottom")
-    )
+    return all(isinstance(rect.get(key), (int, float)) and not isinstance(rect.get(key), bool) for key in ("left", "top", "right", "bottom"))
 
 
 def _find_absolute_coordinate_fields(params: Any, *, prefix: str = "") -> list[str]:
@@ -90,6 +86,7 @@ def _find_absolute_coordinate_commands(commands: list[Any]) -> list[dict[str, An
         if fields:
             violations.append({"command_index": index, "alias": str(alias), "fields": fields})
     return violations
+
 
 @dataclass
 class _StrictCaseRecording:
@@ -264,10 +261,7 @@ def _record_dynamic_run_as_strict_case(
         command_mapping = []
     coordinate_violations = _find_absolute_coordinate_commands(commands)
     if coordinate_violations:
-        summary_items = ", ".join(
-            f"step {item['command_index'] + 1} ({item['alias']}: {', '.join(item['fields'])})"
-            for item in coordinate_violations[:5]
-        )
+        summary_items = ", ".join(f"step {item['command_index'] + 1} ({item['alias']}: {', '.join(item['fields'])})" for item in coordinate_violations[:5])
         reason_message = f"{ABSOLUTE_COORDINATE_RECORDING_MESSAGE} Detected: {summary_items}."
         warnings = [*collector.warnings, ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE, reason_message]
         effective_publication_directory = settings.cases.dir if publication_directory is _DEFAULT_PUBLICATION else publication_directory

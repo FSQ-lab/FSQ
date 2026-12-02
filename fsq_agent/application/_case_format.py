@@ -145,22 +145,13 @@ def format_cases(request: CaseFormatBatchRequest) -> CaseFormatBatchResult:
         root_path = resolved_target.parent
 
     if request.mode == "write" and len(case_files) > 1:
-        preflight = [
-            format_case(CaseFormatRequest(current_directory=request.current_directory, case_path=file_path, mode="check"))
-            for file_path in case_files
-        ]
+        preflight = [format_case(CaseFormatRequest(current_directory=request.current_directory, case_path=file_path, mode="check")) for file_path in case_files]
         if any(not item.valid for item in preflight):
             results = [item.model_copy(update={"mode": "write", "changed": False}) for item in preflight]
         else:
-            results = [
-                format_case(CaseFormatRequest(current_directory=request.current_directory, case_path=file_path, mode="write"))
-                for file_path in case_files
-            ]
+            results = [format_case(CaseFormatRequest(current_directory=request.current_directory, case_path=file_path, mode="write")) for file_path in case_files]
     else:
-        results = [
-            format_case(CaseFormatRequest(current_directory=request.current_directory, case_path=file_path, mode=request.mode))
-            for file_path in case_files
-        ]
+        results = [format_case(CaseFormatRequest(current_directory=request.current_directory, case_path=file_path, mode=request.mode)) for file_path in case_files]
     valid_count = sum(1 for item in results if item.valid)
     invalid_count = len(results) - valid_count
     formatted_count = sum(1 for item in results if item.valid and item.formatted)

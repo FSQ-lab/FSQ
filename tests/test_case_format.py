@@ -99,7 +99,6 @@ def test_ordered_steps_and_actual_values_produce_differences():
     assert first != serialize(HEADER + "---\n- startBrowser: {}\n- waitMs: {duration_ms: 2}\n")
 
 
-
 def test_cli_format_directory_check_diff_write_and_empty_error(tmp_path: Path) -> None:
     root = tmp_path / "fsq-tests"
     mod_a = root / "web" / "auth"

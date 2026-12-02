@@ -349,6 +349,25 @@
   gap: 4px;
 }
 
+.quick-test-case-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.quick-test-case-row > input[type="checkbox"] {
+  flex: 0 0 auto;
+  margin: 0 0 0 4px;
+}
+
+.quick-test-batch-banner progress {
+  width: 100%;
+  height: 10px;
+}
+
+.quick-test-batch-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+.quick-test-batch-table th, .quick-test-batch-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--cp-border); vertical-align: top; }
+.quick-test-batch-table th { color: var(--cp-muted); font-weight: 600; }
 .quick-test-case-item {
   width: 100%;
   text-align: left;

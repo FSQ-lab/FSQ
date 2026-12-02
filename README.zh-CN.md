@@ -115,7 +115,7 @@ fsq ui
 
 ## 文档
 
-[CLI reference](docs/cli-reference.md) · [Case 格式](docs/case-format.md) · [Codex 高级兼容性](docs/codex-integration.md)
+[CLI reference](docs/cli-reference.md) · [Case 格式](docs/case-format.md)
 
 ## 许可证
 

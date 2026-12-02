@@ -239,16 +239,39 @@ def test_cli_quick_test_replay_spec_stdin_and_platform_mismatch(tmp_path: Path, 
     )
     seen_requests = []
     monkeypatch.setattr(
-        "fsq_agent.adapters.cli._main.replay_quick_test",
+        "fsq_agent.adapters.cli._main.replay_quick_test_suite",
         lambda req, **_kw: (
             seen_requests.append(req)
             or SimpleNamespace(
                 status="failed",
                 model_dump=lambda **_kw: {
+                    "suite_id": "suite-fail-1",
+                    "platform": "macos",
                     "status": "failed",
-                    "run_id": "replay-fail-1",
-                    "case_path": str(case_path),
-                    "summary": "Assertion failed on step 1",
+                    "total": 1,
+                    "passed": 0,
+                    "failed": 1,
+                    "inconclusive": 0,
+                    "error": 0,
+                    "skipped": 0,
+                    "duration_ms": 10,
+                    "cases": [
+                        {
+                            "status": "failed",
+                            "run_id": "replay-fail-1",
+                            "platform": "macos",
+                            "case_id": "sample",
+                            "case_path": str(case_path),
+                            "summary": "Assertion failed on step 1",
+                            "diagnosis": {
+                                "stage": "execution",
+                                "failure_category": "assertion_failed",
+                                "summary": "Assertion failed on step 1",
+                                "repro_case_path": str(case_path),
+                            },
+                            "warnings": [],
+                        }
+                    ],
                     "warnings": [],
                 },
             )
@@ -266,9 +289,8 @@ def test_cli_quick_test_replay_spec_stdin_and_platform_mismatch(tmp_path: Path, 
     assert seen_requests[-1].app == "com.apple.Notes"
     env = json.loads(res.output)
     assert env["type"] == "result"
-    assert env["result"]["diagnosis"]["stage"] == "execution"
-    assert env["result"]["diagnosis"]["repro_case_path"] == str(case_path)
-
+    assert env["result"]["cases"][0]["diagnosis"]["stage"] == "execution"
+    assert env["result"]["cases"][0]["diagnosis"]["repro_case_path"] == str(case_path)
     # Platform mismatch rejected with exit 2
     mismatch = runner.invoke(
         cli_main,
@@ -799,7 +821,7 @@ def test_wsb_quick_test_replay_guest_args_and_strip_sandbox_paths(tmp_path: Path
         guest_mount_root=r"C:\Users\WDAGUtilityAccount\.fsq\quick-test",
         guest_app=r"C:\fsq_app\msedge.exe",
     )
-    assert external_case == case_path.resolve()
+    assert external_case == [(rf"C:\fsq_sandbox\case_src\{case_path.name}", case_path.resolve())]
     assert "quick-test" in args
     assert "replay" in args
     assert "--app" in args

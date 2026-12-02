@@ -162,8 +162,16 @@ def test_case(
 
 __all__ = ["create_case", "test_case"]
 
-from fsq_agent.application._case_format import format_case
-from fsq_agent.application.contracts.cases import CaseFormatDiagnostic, CaseFormatRequest, CaseFormatResult, CaseSaveRequest, CaseSaveResult
+from fsq_agent.application._case_format import format_case, format_cases
+from fsq_agent.application.contracts.cases import (
+    CaseFormatBatchRequest,
+    CaseFormatBatchResult,
+    CaseFormatDiagnostic,
+    CaseFormatRequest,
+    CaseFormatResult,
+    CaseSaveRequest,
+    CaseSaveResult,
+)
 
 
 def save_recorded_case(request: CaseSaveRequest) -> CaseSaveResult:
@@ -185,4 +193,15 @@ def save_recorded_case(request: CaseSaveRequest) -> CaseSaveResult:
     return CaseSaveResult(path=path, outcome=outcome, draft=draft)
 
 
-__all__ += ["CaseFormatDiagnostic", "CaseFormatRequest", "CaseFormatResult", "CaseSaveRequest", "CaseSaveResult", "format_case", "save_recorded_case"]
+__all__ += [
+    "CaseFormatBatchRequest",
+    "CaseFormatBatchResult",
+    "CaseFormatDiagnostic",
+    "CaseFormatRequest",
+    "CaseFormatResult",
+    "CaseSaveRequest",
+    "CaseSaveResult",
+    "format_case",
+    "format_cases",
+    "save_recorded_case",
+]

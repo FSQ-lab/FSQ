@@ -45,7 +45,8 @@ class DoctorRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     current_directory: Path
     sandbox: SandboxBackend | None = None
-
+    platform: Literal["android", "web", "windows", "macos", "ios"] | None = None
+    user_config_root: Path | None = None
 
 class RegisteredPlatformDoctorRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)

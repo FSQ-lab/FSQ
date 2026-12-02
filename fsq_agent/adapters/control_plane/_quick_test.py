@@ -6,9 +6,11 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any
+import uuid
 
 import yaml
 
@@ -18,9 +20,11 @@ from fsq_agent.application import (
     QuickTestContextRequest,
     QuickTestPrepareRequest,
     QuickTestReplayRequest,
+    QuickTestSuiteReplayRequest,
     get_quick_test_context,
     prepare_quick_test,
     replay_quick_test,
+    replay_quick_test_suite,
 )
 from fsq_agent.case_dsl import FSQ_CASE_SUFFIX, FsqCaseLoader, is_fsq_case_file
 from fsq_agent.config import load_platform_settings, load_project_config
@@ -767,6 +771,482 @@ def _run_quick_test_replay(
         )
 
 
+def _batch_registry(server) -> tuple[Lock, dict[str, dict[str, Any]]]:
+    lock = getattr(server, "_quick_test_batch_lock", None)
+    store = getattr(server, "_quick_test_batches", None)
+    if lock is None or store is None:
+        lock = Lock()
+        store = {}
+        server._quick_test_batch_lock = lock
+        server._quick_test_batches = store
+    return lock, store
+
+
+def _resolve_batch_case_paths(project_root: Path, raw_paths: Any) -> list[tuple[str, Path, str, str]]:
+    if not isinstance(raw_paths, list) or not raw_paths or len(raw_paths) > QUICK_TEST_CASES_LIMIT:
+        raise ValueError("casePaths must be a non-empty list of fsq-tests/ paths.")
+    cases_root = project_root / "fsq-tests"
+    resolved_items: list[tuple[str, Path, str, str]] = []
+    seen: set[str] = set()
+    loader = FsqCaseLoader()
+    platforms: set[str] = set()
+    for raw in raw_paths:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("Each casePath must be a non-empty string.")
+        rel_norm = raw.strip().replace("\\", "/")
+        rel_parts = tuple(part for part in PurePosixPath(rel_norm).parts if part not in {"", "."})
+        if not rel_parts or any(part == ".." for part in rel_parts) or rel_parts[0] != "fsq-tests":
+            raise QuickTestAPIError(
+                400,
+                "invalid_quick_test_path",
+                "Batch replay casePaths must stay within fsq-tests/.",
+                "Select Cases saved under fsq-tests/ and retry.",
+            )
+        _ensure_no_symlink_components(project_root, rel_parts)
+        candidate = (project_root / Path(*rel_parts)).resolve()
+        if not _is_contained_without_symlinks(candidate, cases_root) or not candidate.is_file() or not is_fsq_case_file(candidate):
+            raise QuickTestAPIError(
+                404,
+                "case.not_found",
+                f"Case not found under fsq-tests/: {rel_norm}",
+                "Refresh the Cases list and retry.",
+            )
+        rel_display = candidate.relative_to(project_root).as_posix()
+        if rel_display in seen:
+            continue
+        seen.add(rel_display)
+        try:
+            parsed = loader.load_case(candidate)
+        except Exception as exc:  # noqa: BLE001
+            raise QuickTestAPIError(
+                400,
+                "case.invalid",
+                f"Case is invalid: {rel_display}",
+                "Run `fsq case format` to inspect validation diagnostics.",
+            ) from exc
+        platform = parsed.config.platform
+        if platform not in _SUPPORTED_PLATFORMS:
+            raise QuickTestAPIError(
+                400,
+                "case.invalid",
+                f"Case {rel_display} has unsupported platform '{platform}'.",
+                "Select Cases with a supported platform.",
+            )
+        platforms.add(platform)
+        case_name = (parsed.config.name or "").strip() or candidate.stem.removesuffix(".fsq")
+        resolved_items.append((rel_display, candidate, platform, case_name))
+    if len(platforms) > 1:
+        raise QuickTestAPIError(
+            400,
+            "quick_test.platform_required",
+            f"Selected Cases span multiple platforms ({', '.join(sorted(platforms))}).",
+            "Select Cases from a single platform before starting a batch replay.",
+            details={"platforms": sorted(platforms)},
+        )
+    return resolved_items
+
+
+def _batch_snapshot(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "batchId": record["batchId"],
+        "platform": record["platform"],
+        "status": record["status"],
+        "terminal": record["terminal"],
+        "cancelRequested": record["cancelRequested"],
+        "failFast": record["failFast"],
+        "sandbox": record["sandbox"],
+        "total": record["total"],
+        "completed": record["completed"],
+        "passed": record["passed"],
+        "failed": record["failed"],
+        "inconclusive": record["inconclusive"],
+        "error": record["errorCount"],
+        "skipped": record["skipped"],
+        "durationMs": record["durationMs"],
+        "startedAt": record["startedAt"],
+        "completedAt": record["completedAt"],
+        "currentCasePath": record["currentCasePath"],
+        "currentIndex": record["currentIndex"],
+        "suiteId": record["suiteId"],
+        "suiteResultPath": record["suiteResultPath"],
+        "summary": record["summary"],
+        "cases": list(record["cases"]),
+        "warnings": list(record["warnings"]),
+        "errorDetail": record["errorDetail"],
+    }
+
+
+def _diagnosis_summary_from_obj(diagnosis: Any) -> str | None:
+    if diagnosis is None:
+        return None
+    raw = getattr(diagnosis, "summary", None)
+    if raw is None and isinstance(diagnosis, dict):
+        raw = diagnosis.get("summary")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return safe_text(raw, secret_values=())
+
+
+def start_replay_batch(server, body: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(body, dict) or set(body) - {"casePaths", "app", "device", "sandbox", "failFast"}:
+        raise ValueError("Invalid batch replay fields.")
+    project_root = _project_root(server)
+    resolved_items = _resolve_batch_case_paths(project_root, body.get("casePaths"))
+    platform = resolved_items[0][2]
+    app = _validate_optional_text(body.get("app"), field_name="app")
+    device = _validate_optional_text(body.get("device"), field_name="device", max_length=256)
+    sandbox = _validate_optional_sandbox(body.get("sandbox"), platform=platform)
+    fail_fast_raw = body.get("failFast", False)
+    if not isinstance(fail_fast_raw, bool):
+        raise TypeError("failFast must be a boolean.")
+
+    from ._state import BusyError
+
+    try:
+        request_id = server.state.reserve(
+            workspace_name=None,
+            platform=platform,
+            target_id=device,
+            mode="strict",
+            source={
+                "kind": "quick-test-replay-batch",
+                "casePaths": [rel for rel, _abs, _plat, _name in resolved_items],
+                "failFast": fail_fast_raw,
+                "sandbox": sandbox,
+            },
+            workflow="quick-test",
+        )
+    except BusyError as exc:
+        raise QuickTestAPIError(
+            409,
+            "busy",
+            "Another Control Plane task or batch replay is already running.",
+            "Wait for the active task to finish or cancel it.",
+        ) from exc
+
+    batch_id = request_id
+    lock, store = _batch_registry(server)
+    with lock:
+        initial_cases = [
+            {
+                "casePath": rel_path,
+                "caseName": case_name,
+                "caseId": abs_path.stem.removesuffix(".fsq"),
+                "platform": item_platform,
+                "status": "pending",
+                "runId": None,
+                "reportPath": None,
+                "durationMs": None,
+                "diagnosisSummary": None,
+                "errorMessage": None,
+                "warnings": [],
+            }
+            for rel_path, abs_path, item_platform, case_name in resolved_items
+        ]
+        record: dict[str, Any] = {
+            "batchId": batch_id,
+            "platform": platform,
+            "status": "running",
+            "terminal": False,
+            "cancelRequested": False,
+            "failFast": fail_fast_raw,
+            "sandbox": sandbox,
+            "total": len(resolved_items),
+            "completed": 0,
+            "passed": 0,
+            "failed": 0,
+            "inconclusive": 0,
+            "errorCount": 0,
+            "skipped": 0,
+            "durationMs": None,
+            "startedAt": datetime.now(UTC).isoformat(),
+            "completedAt": None,
+            "currentCasePath": None,
+            "currentIndex": None,
+            "suiteId": None,
+            "suiteResultPath": None,
+            "summary": f"Running batch replay ({len(resolved_items)} case{'s' if len(resolved_items) != 1 else ''}).",
+            "cases": initial_cases,
+            "warnings": [],
+            "errorDetail": None,
+        }
+        store[batch_id] = record
+        snapshot = _batch_snapshot(record)
+
+    class _BatchCancelHandle:
+        def cancel(self) -> None:
+            cancel_replay_batch(server, batch_id)
+
+    server._handles[request_id] = _BatchCancelHandle()
+    server.state.transition(request_id, "running", summary=record["summary"])
+
+    thread = Thread(
+        target=_run_quick_test_replay_batch,
+        args=(server, batch_id, project_root, resolved_items, platform, app, device, sandbox, fail_fast_raw),
+        name=f"fsq-qt-batch-{batch_id}",
+        daemon=True,
+    )
+    thread.start()
+    return snapshot
+
+
+def get_replay_batch(server, batch_id: str) -> dict[str, Any]:
+    lock, store = _batch_registry(server)
+    with lock:
+        record = store.get(batch_id)
+        if record is None:
+            raise QuickTestAPIError(404, "batch_not_found", f"Quick Test batch replay '{batch_id}' was not found.", "Start a new batch replay from the Cases view.")
+        return _batch_snapshot(record)
+
+
+def cancel_replay_batch(server, batch_id: str) -> dict[str, Any]:
+    lock, store = _batch_registry(server)
+    with lock:
+        record = store.get(batch_id)
+        if record is None:
+            raise QuickTestAPIError(404, "batch_not_found", f"Quick Test batch replay '{batch_id}' was not found.", "Start a new batch replay from the Cases view.")
+        if not record["terminal"]:
+            record["cancelRequested"] = True
+            record["summary"] = "Cancellation requested; stopping after current Case."
+        snapshot = _batch_snapshot(record)
+    try:
+        server.state.request_cancel(batch_id)
+    except Exception:  # noqa: BLE001
+        pass
+    return snapshot
+
+def _run_quick_test_replay_batch(
+    server,
+    batch_id: str,
+    project_root: Path,
+    resolved_items: list[tuple[str, Path, str, str]],
+    platform: str,
+    app: str | None,
+    device: str | None,
+    sandbox: str | None,
+    fail_fast: bool,
+) -> None:
+    lock, store = _batch_registry(server)
+    path_by_resolved = {str(abs_path.resolve()): idx for idx, (_rel, abs_path, _plat, _name) in enumerate(resolved_items)}
+
+    def _is_cancelled() -> bool:
+        with lock:
+            rec = store.get(batch_id)
+            if rec and rec["cancelRequested"]:
+                return True
+        try:
+            return bool(server.state.is_cancel_requested(batch_id))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _finish_state(status: str, summary: str, error_detail: dict[str, Any] | None = None) -> None:
+        server._handles.pop(batch_id, None)
+        state_status = status if status in {"success", "failed", "inconclusive", "cancelled", "error"} else "error"
+        try:
+            server.state.finish(batch_id, status=state_status, summary=summary, error=error_detail)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_event(event: dict[str, Any]) -> None:
+        if not isinstance(event, dict):
+            return
+        phase = event.get("phase")
+        with lock:
+            rec = store.get(batch_id)
+            if rec is None:
+                return
+            if event.get("suite_id") and not rec["suiteId"]:
+                rec["suiteId"] = str(event.get("suite_id"))
+            if phase in {"suite_case_started", "case_started"}:
+                case_path_raw = str(event.get("case_path") or "")
+                idx = path_by_resolved.get(case_path_raw)
+                if idx is not None:
+                    rec["currentCasePath"] = rec["cases"][idx]["casePath"]
+                    rec["currentIndex"] = idx + 1
+                    rec["cases"][idx] = {**rec["cases"][idx], "status": "running"}
+            elif phase in {"suite_case_completed", "case_completed"}:
+                case_path_raw = str(event.get("case_path") or "")
+                idx = path_by_resolved.get(case_path_raw)
+                status = str(event.get("status") or "error")
+                if idx is not None:
+                    rec["cases"][idx] = {
+                        **rec["cases"][idx],
+                        "status": status,
+                        "runId": event.get("run_id"),
+                        "durationMs": event.get("duration_ms"),
+                    }
+                    rec["completed"] = sum(1 for item in rec["cases"] if item["status"] not in {"pending", "running"})
+                    rec["passed"] = sum(1 for item in rec["cases"] if item["status"] == "success")
+                    rec["failed"] = sum(1 for item in rec["cases"] if item["status"] == "failed")
+                    rec["inconclusive"] = sum(1 for item in rec["cases"] if item["status"] == "inconclusive")
+                    rec["errorCount"] = sum(1 for item in rec["cases"] if item["status"] == "error")
+                    rec["skipped"] = sum(1 for item in rec["cases"] if item["status"] == "skipped")
+
+    try:
+        if sandbox == "wsb":
+            from fsq_agent.adapters.cli._windows_sandbox import SandboxCommandSpec, execute_in_windows_sandbox
+
+            outcome = execute_in_windows_sandbox(
+                SandboxCommandSpec(
+                    kind="quick_test_replay",
+                    current_directory=project_root,
+                    output_format="jsonl",
+                    non_interactive=True,
+                    case_paths=tuple(abs_path for _rel, abs_path, _plat, _name in resolved_items),
+                    fail_fast=fail_fast,
+                    app=app,
+                    target_id=device,
+                    user_config_root=server.options.user_config_root,
+                ),
+                event_callback=_on_event,
+                cancel_check=_is_cancelled,
+            )
+            cancelled = _is_cancelled() or outcome.exit_code == 130
+            record_payload = outcome.terminal_record if isinstance(outcome.terminal_record, dict) else {}
+            suite_payload = record_payload.get("result") if isinstance(record_payload.get("result"), dict) else record_payload
+            suite_status = "cancelled" if cancelled else str(suite_payload.get("status") or ("success" if outcome.exit_code == 0 else "failed"))
+            if suite_status not in {"success", "failed", "inconclusive", "cancelled", "error"}:
+                suite_status = "success" if outcome.exit_code == 0 else "error"
+            cases_out = suite_payload.get("cases") if isinstance(suite_payload.get("cases"), list) else []
+            with lock:
+                rec = store[batch_id]
+                if cases_out:
+                    updated_cases = []
+                    for idx, (rel_path, abs_path, item_platform, case_name) in enumerate(resolved_items):
+                        raw_case = cases_out[idx] if idx < len(cases_out) and isinstance(cases_out[idx], dict) else {}
+                        raw_status = str(raw_case.get("status") or ("skipped" if cancelled else suite_status))
+                        diag_summary = _diagnosis_summary_from_obj(raw_case.get("diagnosis"))
+                        raw_summary = safe_text(str(raw_case.get("summary") or ""), secret_values=())
+                        err_msg = None if raw_status in {"success", "skipped"} else (diag_summary or raw_summary or None)
+                        updated_cases.append(
+                            {
+                                "casePath": rel_path,
+                                "caseName": case_name,
+                                "caseId": str(raw_case.get("case_id") or abs_path.stem.removesuffix(".fsq")),
+                                "platform": item_platform,
+                                "status": raw_status,
+                                "runId": raw_case.get("run_id"),
+                                "reportPath": raw_case.get("report_path"),
+                                "durationMs": raw_case.get("duration_ms"),
+                                "diagnosisSummary": diag_summary,
+                                "errorMessage": err_msg,
+                                "warnings": [safe_text(str(w), secret_values=()) for w in (raw_case.get("warnings") or [])],
+                            }
+                        )
+                    rec["cases"] = updated_cases
+                elif cancelled:
+                    rec["cases"] = [
+                        {**item, "status": "cancelled"}
+                        if item["status"] == "running"
+                        else ({**item, "status": "skipped"} if item["status"] == "pending" else item)
+                        for item in rec["cases"]
+                    ]
+                rec["suiteId"] = suite_payload.get("suite_id") or rec["suiteId"]
+                rec["suiteResultPath"] = suite_payload.get("suite_result_path")
+                rec["status"] = suite_status
+                rec["terminal"] = True
+                rec["currentCasePath"] = None
+                rec["currentIndex"] = None
+                rec["completed"] = sum(1 for c in rec["cases"] if c["status"] not in {"pending", "running"})
+                rec["passed"] = sum(1 for c in rec["cases"] if c["status"] == "success")
+                rec["failed"] = sum(1 for c in rec["cases"] if c["status"] == "failed")
+                rec["inconclusive"] = sum(1 for c in rec["cases"] if c["status"] == "inconclusive")
+                rec["errorCount"] = sum(1 for c in rec["cases"] if c["status"] == "error")
+                rec["skipped"] = sum(1 for c in rec["cases"] if c["status"] == "skipped")
+                rec["durationMs"] = suite_payload.get("duration_ms")
+                rec["completedAt"] = datetime.now(UTC).isoformat()
+                rec["warnings"] = [safe_text(str(w), secret_values=()) for w in (suite_payload.get("warnings") or [])]
+                rec["summary"] = f"Batch replay {suite_status}: {rec['passed']}/{rec['total']} passed."
+                final_summary = rec["summary"]
+            _finish_state(suite_status, final_summary)
+            return
+
+        suite_result = replay_quick_test_suite(
+            QuickTestSuiteReplayRequest(
+                case_paths=[abs_path for _rel, abs_path, _plat, _name in resolved_items],
+                current_directory=project_root,
+                platform=platform,  # type: ignore[arg-type]
+                fail_fast=fail_fast,
+                app=app,
+                device=device,
+                user_config_root=server.options.user_config_root,
+            ),
+            event_sink=_on_event,
+            visual_assertion_policy_resolver=server.options.visual_assertion_policy_resolver,
+            cancel_check=_is_cancelled,
+        )
+        with lock:
+            rec = store[batch_id]
+            mapped_cases = []
+            for idx, item in enumerate(suite_result.cases):
+                rel_path = resolved_items[idx][0] if idx < len(resolved_items) else item.case_path.name
+                case_name = resolved_items[idx][3] if idx < len(resolved_items) else item.case_id
+                diag_summary = _diagnosis_summary_from_obj(item.diagnosis)
+                safe_summary = safe_text(item.summary, secret_values=())
+                err_msg = None if item.status in {"success", "skipped"} else (diag_summary or safe_summary or None)
+                mapped_cases.append(
+                    {
+                        "casePath": rel_path,
+                        "caseName": case_name,
+                        "caseId": item.case_id,
+                        "platform": item.platform,
+                        "status": item.status,
+                        "runId": item.run_id,
+                        "reportPath": str(item.report_path) if item.report_path is not None else None,
+                        "durationMs": item.duration_ms,
+                        "diagnosisSummary": diag_summary,
+                        "errorMessage": err_msg,
+                        "warnings": [safe_text(w, secret_values=()) for w in item.warnings],
+                    }
+                )
+            rec["cases"] = mapped_cases
+            rec["suiteId"] = suite_result.suite_id
+            rec["suiteResultPath"] = str(suite_result.suite_result_path) if suite_result.suite_result_path is not None else None
+            rec["status"] = suite_result.status
+            rec["terminal"] = True
+            rec["currentCasePath"] = None
+            rec["currentIndex"] = None
+            rec["completed"] = suite_result.total
+            rec["passed"] = suite_result.passed
+            rec["failed"] = suite_result.failed
+            rec["inconclusive"] = suite_result.inconclusive
+            rec["errorCount"] = suite_result.error
+            rec["skipped"] = suite_result.skipped
+            rec["durationMs"] = suite_result.duration_ms
+            rec["completedAt"] = datetime.now(UTC).isoformat()
+            rec["warnings"] = [safe_text(w, secret_values=()) for w in suite_result.warnings]
+            rec["summary"] = f"Batch replay {suite_result.status}: {suite_result.passed}/{suite_result.total} passed."
+            final_status = suite_result.status
+            final_summary = rec["summary"]
+        _finish_state(final_status, final_summary)
+    except ApplicationError as exc:
+        error_detail = {"code": exc.code.value, "message": safe_text(exc.message, secret_values=()), "action": exc.action or ""}
+        with lock:
+            rec = store[batch_id]
+            rec["status"] = "error"
+            rec["terminal"] = True
+            rec["currentCasePath"] = None
+            rec["currentIndex"] = None
+            rec["completedAt"] = datetime.now(UTC).isoformat()
+            rec["summary"] = error_detail["message"]
+            rec["errorDetail"] = error_detail
+        _finish_state("error", error_detail["message"], error_detail)
+    except Exception as exc:  # noqa: BLE001
+        error_detail = {
+            "code": "quick_test.batch_replay_failed",
+            "message": "Quick Test batch replay failed.",
+            "action": "Inspect the Cases and target configuration, then retry.",
+        }
+        with lock:
+            rec = store[batch_id]
+            rec["status"] = "error"
+            rec["terminal"] = True
+            rec["currentCasePath"] = None
+            rec["currentIndex"] = None
+            rec["completedAt"] = datetime.now(UTC).isoformat()
+            rec["summary"] = safe_text(str(exc), secret_values=()) or error_detail["message"]
+            rec["errorDetail"] = error_detail
+        _finish_state("error", rec["summary"], error_detail)
 def _prepare(server, request_id, request, sandbox: str | None = None):
     state = server.state
     try:

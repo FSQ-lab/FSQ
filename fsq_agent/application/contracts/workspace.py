@@ -246,11 +246,11 @@ class QuickTestReplayRequest(BaseModel):
 
 class QuickTestReplayResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    run_id: str
+    run_id: str | None = None
     platform: Literal["android", "web", "windows", "macos", "ios"]
     case_id: str
     case_path: Path
-    status: Literal["success", "failed", "inconclusive", "cancelled", "error"]
+    status: Literal["success", "failed", "inconclusive", "cancelled", "error", "skipped"]
     summary: str
     duration_ms: int | None = None
     report_path: Path | None = None
@@ -260,6 +260,75 @@ class QuickTestReplayResult(BaseModel):
     diagnosis: "QuickTestDiagnosis | None" = None
     warnings: list[str] = Field(default_factory=list)
 
+
+class QuickTestSuiteReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    case_paths: list[Path] = Field(min_length=1, max_length=500)
+    current_directory: Path
+    platform: Literal["android", "web", "windows", "macos", "ios"] | None = None
+    tags: list[str] = Field(default_factory=list, max_length=64)
+    filter_pattern: str | None = Field(default=None, strict=True, min_length=1, max_length=256)
+    fail_fast: bool = False
+    app: str | None = Field(default=None, strict=True, min_length=1, max_length=2048)
+    device: str | None = Field(default=None, strict=True, min_length=1, max_length=256)
+    url: str | None = Field(default=None, strict=True, min_length=1)
+    launch_args: list[str] = Field(default_factory=list, max_length=64)
+    window_title_re: str | None = Field(default=None, strict=True, min_length=1, max_length=512)
+    junit_xml_path: Path | None = None
+    markdown_summary_path: Path | None = None
+    user_config_root: Path | None = None
+
+    @field_validator("app", "device", "window_title_re", "filter_pattern")
+    @classmethod
+    def nonblank_safe_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped or any(ord(char) < 32 or ord(char) == 127 for char in stripped):
+            raise ValueError("Option value must be non-blank without control characters.")
+        return stripped
+
+    @field_validator("tags")
+    @classmethod
+    def safe_tags(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise TypeError("Tag values must be strings.")
+            stripped = item.strip()
+            if not stripped or any(ord(char) < 32 or ord(char) == 127 for char in stripped):
+                raise ValueError("Tag values must be non-blank without control characters.")
+            cleaned.append(stripped)
+        return cleaned
+
+    @field_validator("launch_args")
+    @classmethod
+    def safe_launch_args(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or any(ord(char) < 32 or ord(char) == 127 for char in item):
+                raise ValueError("launch_args entries must be strings without control characters.")
+            cleaned.append(item)
+        return cleaned
+
+
+class QuickTestSuiteReplayResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    suite_id: str
+    platform: Literal["android", "web", "windows", "macos", "ios"]
+    status: Literal["success", "failed", "inconclusive", "cancelled", "error"]
+    total: int
+    passed: int
+    failed: int
+    inconclusive: int
+    error: int
+    skipped: int
+    duration_ms: int
+    suite_result_path: Path | None = None
+    junit_xml_path: Path | None = None
+    markdown_summary_path: Path | None = None
+    cases: list[QuickTestReplayResult] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 QuickTestPlatform = Literal["android", "web", "windows", "macos", "ios"]
 QuickTestDiagnosisStage = Literal["preparation", "sandbox_setup", "execution", "verification", "save_case"]
@@ -398,3 +467,4 @@ class QuickTestDiagnosis(BaseModel):
 
 QuickTestRunResult.model_rebuild()
 QuickTestReplayResult.model_rebuild()
+QuickTestSuiteReplayResult.model_rebuild()

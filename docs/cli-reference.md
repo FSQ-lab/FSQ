@@ -16,15 +16,16 @@ FSQ installs `fsq` and the compatibility alias `fsq-agent`. Both invoke the same
 | Command | Purpose | Workspace required |
 |---|---|---|
 | `fsq init` | Initialize a Workspace platform, a project-local Coding Agent integration, or both. | No |
-| `fsq doctor [--sandbox BACKEND]` | Diagnose configured platforms without mutation (optional `--sandbox wsb` checks Windows Sandbox readiness). | Yes |
+| `fsq doctor [--platform PLATFORM] [--sandbox BACKEND]` | Diagnose Workspace or host platforms without mutation (optional `--sandbox wsb` checks Windows Sandbox readiness). | No |
 | `fsq providers configure/status` | Configure or inspect the user-level Provider. | No |
 | `fsq quick-test context` | Discover platform readiness and device/browser choices without execution. | No project Workspace |
 | `fsq quick-test run` | Execute one standalone Explore goal in the dedicated Quick Test Workspace. | No project Workspace |
-| `fsq case create` | Execute one AI-driven goal. | Yes |
-| `fsq case test` | Execute an existing Case exactly once. | Yes |
-| `fsq case test --suggest` | Execute once, then analyze persisted facts. | Yes |
-| `fsq runs list/show/logs` | Query Workspace Run history without execution readiness. | Yes |
-| `fsq runs export RUN_ID` | Export JSON, JUnit, standalone HTML, or an evidence bundle. | Yes |
+| `fsq quick-test replay CASE_PATHS...` | Deterministically replay one or more Cases/directories without Workspace registration. | No project Workspace |
+| `fsq case create` | (Deprecated) Execute one AI-driven goal in a registered Workspace. | Yes |
+| `fsq case test` | (Deprecated) Execute an existing Case once in a registered Workspace. | Yes |
+| `fsq case test --suggest` | (Deprecated) Execute once, then analyze persisted facts. | Yes |
+| `fsq runs list/show/logs` | Query Workspace Run history (or Quick Test Run history when outside a Workspace). | No |
+| `fsq runs export RUN_ID` | Export JSON, JUnit, standalone HTML, or an evidence bundle. | No |
 | `fsq ui` | Start the local browser entry for Quick Test or FSQ Case Manager. | No |
 
 Except when creating an unregistered Workspace, Workspace commands use the exact current directory. They do not search ancestors or accept an alternate Workspace flag.
@@ -96,8 +97,7 @@ Explicit Case creation remains a separately requested execution with its
 existing publication behavior. Separately confirmed strict replay uses the
 exact unchanged, statically valid Case in its registered Workspace at most once
 without `--suggest`; Quick Test success does not prove replay success. The Skill
-does not author or rewrite Case YAML. The separate Codex compatibility agent
-retains terminal `--output json` for Goal-based Case creation.
+does not author or rewrite Case YAML.
 
 Review the installed instructions and use the compatible host's discovery/reload
 flow. Because installation copies package resources, upgrading the package or
@@ -107,21 +107,10 @@ review its backup/update result at `.agents/skills/fsq/`, then reload discovery
 or start a new session. `--no-overwrite` deliberately
 preserves an older existing copy.
 
-`fsq init --agent codex` retains the compatibility integration: it installs the
-two FSQ Codex TOML definitions byte-for-byte in the current project and uses the
-packaged `AGENTS.md` workflow content without path rendering. When `AGENTS.md`
-is absent, installation creates it with one FSQ managed block. Any existing
-entry at that path is always skipped without reading or modification.
-
 Compatible GitHub Copilot and Codex clients discover the same
 `.agents/skills/fsq/` installation; there is no separate Codex Skill
-distribution. `--agent codex` is a different, advanced compatibility path for
-the older TOML/managed-`AGENTS.md` workflow. Installing one integration does not
-create or remove the other's files, and users should not install both for the
-first self-check. For either integration, `--no-overwrite` skips each existing
-managed destination independently. At least one of `--platform` or `--agent` is
-required.
-
+distribution. `--no-overwrite` skips each existing managed destination
+independently. At least one of `--platform` or `--agent` is required.
 `init` never installs Driver/Runtime packages or system prerequisites. The public CLI has no `environments` command, `providers list`, or `--install-driver` option.
 
 ## Provider configuration

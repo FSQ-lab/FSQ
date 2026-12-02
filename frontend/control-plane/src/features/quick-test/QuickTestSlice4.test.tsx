@@ -676,4 +676,146 @@ describe('Quick Test Slice 4 UI', () => {
     expect(banner?.textContent).toContain('Updated fsq.yaml defaults.');
     expect(banner?.querySelector('button')?.textContent).toContain('Replay Case');
   });
+
+  it('Phase 2 Slice 4: supports module select-all, Replay Selected/Filtered, summary table, Stop Batch, and Retry Failed', async () => {
+    const batchPayloads: Array<Record<string, unknown>> = [];
+    let batchCall = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (url.endsWith('/api/control-plane/bootstrap')) {
+        return jsonResponse({ version: 1, activeTask: null });
+      }
+      if (url.includes('/api/control-plane/quick-test/cases')) {
+        const c1 = {
+          path: 'fsq-tests/windows/auth/login.fsq.yaml',
+          platform: 'windows',
+          module: 'auth',
+          slug: 'login',
+          name: 'Login',
+          description: null,
+          appId: 'notepad',
+          commandCount: 2,
+          requiresAiAssertion: false,
+          validationStatus: 'validated',
+          selectable: true,
+          diagnostics: [],
+          yamlPreview: 'schemaVersion: fsq.ai-test/v1\nname: Login\nplatform: windows\n',
+        };
+        const c2 = {
+          path: 'fsq-tests/windows/auth/logout.fsq.yaml',
+          platform: 'windows',
+          module: 'auth',
+          slug: 'logout',
+          name: 'Logout',
+          description: null,
+          appId: 'notepad',
+          commandCount: 2,
+          requiresAiAssertion: false,
+          validationStatus: 'validated',
+          selectable: true,
+          diagnostics: [],
+          yamlPreview: 'schemaVersion: fsq.ai-test/v1\nname: Logout\nplatform: windows\n',
+        };
+        return jsonResponse({
+          root: 'fsq-tests',
+          truncated: false,
+          cases: [c1, c2],
+          groups: [{ platform: 'windows', module: 'auth', cases: [c1, c2] }],
+        });
+      }
+      if (url.endsWith('/api/control-plane/quick-test/replay-batch') && method === 'POST') {
+        batchCall += 1;
+        batchPayloads.push(body);
+        if (batchCall === 1) {
+          return jsonResponse({
+            batchId: 'batch-1',
+            platform: 'windows',
+            status: 'failed',
+            terminal: true,
+            cancelRequested: false,
+            failFast: false,
+            sandbox: null,
+            total: 2,
+            completed: 2,
+            passed: 1,
+            failed: 1,
+            inconclusive: 0,
+            error: 0,
+            skipped: 0,
+            durationMs: 120,
+            startedAt: '2026-12-02T00:00:00Z',
+            completedAt: '2026-12-02T00:00:01Z',
+            currentCasePath: null,
+            currentIndex: null,
+            suiteId: 'suite-1',
+            suiteResultPath: '/tmp/suite-1/suite-result.json',
+            summary: 'Batch replay failed: 1/2 passed.',
+            cases: [
+              { casePath: 'fsq-tests/windows/auth/login.fsq.yaml', caseName: 'Login', caseId: 'login', platform: 'windows', status: 'success', runId: 'r1', reportPath: '/tmp/r1/report.html', durationMs: 50, diagnosisSummary: null, errorMessage: null, warnings: [] },
+              { casePath: 'fsq-tests/windows/auth/logout.fsq.yaml', caseName: 'Logout', caseId: 'logout', platform: 'windows', status: 'failed', runId: 'r2', reportPath: '/tmp/r2/report.html', durationMs: 70, diagnosisSummary: 'Logout button missing', errorMessage: 'Logout button missing', warnings: [] },
+            ],
+            warnings: [],
+          }, 202);
+        }
+        return jsonResponse({
+          batchId: 'batch-2',
+          platform: 'windows',
+          status: 'success',
+          terminal: true,
+          cancelRequested: false,
+          failFast: false,
+          sandbox: null,
+          total: 1,
+          completed: 1,
+          passed: 1,
+          failed: 0,
+          inconclusive: 0,
+          error: 0,
+          skipped: 0,
+          durationMs: 60,
+          startedAt: '2026-12-02T00:00:02Z',
+          completedAt: '2026-12-02T00:00:03Z',
+          currentCasePath: null,
+          currentIndex: null,
+          suiteId: 'suite-2',
+          suiteResultPath: '/tmp/suite-2/suite-result.json',
+          summary: 'Batch replay success: 1/1 passed.',
+          cases: [
+            { casePath: 'fsq-tests/windows/auth/logout.fsq.yaml', caseName: 'Logout', caseId: 'logout', platform: 'windows', status: 'success', runId: 'r3', reportPath: '/tmp/r3/report.html', durationMs: 60, diagnosisSummary: null, errorMessage: null, warnings: [] },
+          ],
+          warnings: [],
+        }, 202);
+      }
+      return jsonResponse({}, 404);
+    }));
+
+    render(<EntryApp />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Cases' }));
+
+    const selectAllModule = await screen.findByLabelText('Select all cases in windows/auth');
+    fireEvent.click(selectAllModule);
+
+    const runSelectedBtn = screen.getByRole('button', { name: 'Replay Selected (2)' });
+    fireEvent.click(runSelectedBtn);
+
+    await screen.findByText(/Batch 2 \/ 2 · Passed 1 · Failed 1/);
+    expect(screen.getByText('Logout button missing')).toBeInTheDocument();
+    const reportLinks = screen.getAllByRole('link', { name: 'Open report' });
+    expect(reportLinks).toHaveLength(2);
+    expect(reportLinks[0]).toHaveAttribute('href', '#runs?workspace=quick-test&platform=windows&run=r1');
+    expect(reportLinks[1]).toHaveAttribute('href', '#runs?workspace=quick-test&platform=windows&run=r2');
+    expect(batchPayloads[0].casePaths).toEqual([
+      'fsq-tests/windows/auth/login.fsq.yaml',
+      'fsq-tests/windows/auth/logout.fsq.yaml',
+    ]);
+
+    const retryBtn = screen.getByRole('button', { name: 'Retry Failed (1)' });
+    fireEvent.click(retryBtn);
+
+    await screen.findByText(/Batch 1 \/ 1 · Passed 1 · Failed 0/);
+    expect(batchPayloads[1].casePaths).toEqual(['fsq-tests/windows/auth/logout.fsq.yaml']);
+  });
 });

@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 
 from fsq_agent.application._errors import normalize_application_error
-from fsq_agent.application.cases import create_case, format_case, save_recorded_case, test_case
+from fsq_agent.application.cases import create_case, format_case, format_cases, save_recorded_case, test_case
 from fsq_agent.application.coding_agents import install_coding_agent
 from fsq_agent.application.contracts import (
     SANDBOX_BACKEND_PLATFORMS,
@@ -48,6 +48,8 @@ from fsq_agent.application.contracts import (
     QuickTestSandboxSpec,
     QuickTestSpec,
     QuickTestTargetSpec,
+    QuickTestSuiteReplayRequest,
+    QuickTestSuiteReplayResult,
     ReadRunLogsRequest,
     ReadRunLogsResult,
     RegisteredPlatformDoctorRequest,
@@ -70,7 +72,15 @@ from fsq_agent.application.contracts import (
     event_record,
     result_record,
 )
-from fsq_agent.application.contracts.cases import CaseFormatDiagnostic, CaseFormatRequest, CaseFormatResult, CaseSaveRequest, CaseSaveResult
+from fsq_agent.application.contracts.cases import (
+    CaseFormatBatchRequest,
+    CaseFormatBatchResult,
+    CaseFormatDiagnostic,
+    CaseFormatRequest,
+    CaseFormatResult,
+    CaseSaveRequest,
+    CaseSaveResult,
+)
 from fsq_agent.application.contracts.runs import ExportRunReportRequest, ExportRunReportResult, GetRunReportRequest, GetRunReportResult, ResolvedRunArtifact, ResolveRunArtifactRequest
 from fsq_agent.application.doctor import diagnose_platform_settings, diagnose_registered_platform, diagnose_workspace
 from fsq_agent.application.environments import list_environments
@@ -102,6 +112,10 @@ from fsq_agent.application.workspace import (
     prepare_quick_test,
     promote_recorded_quick_test_candidate,
     replay_quick_test,
+    discover_quick_test_suite_cases,
+    render_suite_junit_xml,
+    render_suite_markdown_summary,
+    replay_quick_test_suite,
     require_initialized_workspace,
     resolve_workspace_target,
     run_quick_test,
@@ -117,6 +131,8 @@ __all__ = [
     "CaseCreateEventSink",
     "CaseCreateRequest",
     "CaseCreateResult",
+    "CaseFormatBatchRequest",
+    "CaseFormatBatchResult",
     "CaseFormatDiagnostic",
     "CaseFormatRequest",
     "CaseFormatResult",
@@ -162,6 +178,8 @@ __all__ = [
     "QuickTestSpec",
     "QuickTestTargetSpec",
     "ReadRunLogsRequest",
+    "QuickTestSuiteReplayRequest",
+    "QuickTestSuiteReplayResult",
     "ReadRunLogsResult",
     "RegisteredPlatformDoctorRequest",
     "ResolveRunArtifactRequest",
@@ -201,6 +219,7 @@ __all__ = [
     "execute_prepared_quick_test",
     "export_run_report",
     "format_case",
+    "format_cases",
     "generate_run_html",
     "get_quick_test_context",
     "get_run_report",
@@ -219,6 +238,10 @@ __all__ = [
     "provider_status",
     "read_run_logs",
     "replay_quick_test",
+    "discover_quick_test_suite_cases",
+    "render_suite_junit_xml",
+    "render_suite_markdown_summary",
+    "replay_quick_test_suite",
     "request_github_device_code",
     "require_initialized_workspace",
     "resolve_run_artifact",

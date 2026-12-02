@@ -19,6 +19,8 @@ class ApplicationErrorCode(StrEnum):
     QUICK_TEST_PREREQUISITES = "quick_test.prerequisites"
     QUICK_TEST_WORKSPACE_CONFLICT = "quick_test.workspace_conflict"
     QUICK_TEST_PERSISTENCE_FAILED = "quick_test.persistence_failed"
+    QUICK_TEST_PLATFORM_REQUIRED = "quick_test.platform_required"
+    QUICK_TEST_NO_CASES_MATCHED = "quick_test.no_cases_matched"
     WORKSPACE_NOT_INITIALIZED = "workspace.not_initialized"
     CASE_GOAL_INVALID = "case.goal_invalid"
     CASE_NOT_FOUND = "case.not_found"

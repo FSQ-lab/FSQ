@@ -614,31 +614,10 @@ def test_init_maps_web_options_to_application(monkeypatch, tmp_path: Path) -> No
     assert captured["request"].browser_executable_path is None
 
 
-def test_init_agent_codex_is_independent_of_platform(monkeypatch, tmp_path: Path) -> None:
-    captured = {}
-    monkeypatch.setattr("fsq_agent.adapters.cli._main.initialize_workspace", lambda _request: pytest.fail("workspace initialization must not run"))
-    monkeypatch.setattr(
-        "fsq_agent.adapters.cli._main.install_coding_agent",
-        lambda request: (
-            captured.update(request=request)
-            or CodingAgentInstallResult(
-                agent="codex",
-                project_directory=request.project_directory,
-                workspace_root=request.workspace_root,
-                files=(CodingAgentInstallFileResult(path=request.project_directory / "AGENTS.md", status="created"),),
-            )
-        ),
-    )
-    runner = CliRunner()
-    with runner.isolated_filesystem(temp_dir=tmp_path):
-        result = runner.invoke(main, ["--output", "json", "init", "--agent", "codex"])
-        current = Path.cwd().resolve()
-
-    assert result.exit_code == 0, result.output
-    assert captured["request"].project_directory == current
-    assert captured["request"].workspace_root == current / "workspace"
-    assert json.loads(result.output)["result"]["agent"] == "codex"
-
+def test_init_agent_codex_is_rejected() -> None:
+    result = CliRunner().invoke(main, ["init", "--agent", "codex"])
+    assert result.exit_code == 2
+    assert "Invalid value for '--agent'" in result.output
 
 def test_init_agent_skill_is_independent_of_platform(monkeypatch, tmp_path: Path) -> None:
     captured = {}
@@ -668,32 +647,10 @@ def test_init_agent_skill_is_independent_of_platform(monkeypatch, tmp_path: Path
 
 
 def test_init_rejects_removed_agents_md_update_option() -> None:
-    result = CliRunner().invoke(main, ["init", "--agent", "codex", "--update-agents-md"])
+    result = CliRunner().invoke(main, ["init", "--agent", "skill", "--update-agents-md"])
 
     assert result.exit_code == 2
     assert "No such option: --update-agents-md" in result.output
-
-
-def test_init_combines_workspace_and_codex_agent(monkeypatch, tmp_path: Path) -> None:
-    actual_workspace = tmp_path / "registered-workspace"
-    captured = {}
-    monkeypatch.setattr(
-        "fsq_agent.adapters.cli._main.initialize_workspace",
-        lambda _request: WorkspaceInitializeResult(status="initialized", name="project", root_path=actual_workspace, platform="android", driver_status="ready"),
-    )
-    monkeypatch.setattr(
-        "fsq_agent.adapters.cli._main.install_coding_agent",
-        lambda request: captured.update(request=request) or CodingAgentInstallResult(agent="codex", project_directory=request.project_directory, workspace_root=request.workspace_root, files=()),
-    )
-
-    result = CliRunner().invoke(main, ["--output", "json", "init", "--platform", "android", "--app-id", "com.example", "--agent", "codex"])
-    payload = json.loads(result.output)["result"]
-
-    assert result.exit_code == 0, result.output
-    assert captured["request"].workspace_root == actual_workspace
-    assert payload["workspace"]["root_path"] == str(actual_workspace)
-    assert payload["coding_agent"]["agent"] == "codex"
-
 
 def test_init_combines_workspace_and_skill(monkeypatch, tmp_path: Path) -> None:
     actual_workspace = tmp_path / "registered-workspace"
@@ -720,7 +677,7 @@ def test_init_combines_workspace_and_skill(monkeypatch, tmp_path: Path) -> None:
     "arguments",
     [
         [],
-        ["--app-id", "com.example", "--agent", "codex"],
+        ["--app-id", "com.example", "--agent", "skill"],
         ["--platform", "android", "--app-id", "com.example", "--no-overwrite"],
     ],
 )

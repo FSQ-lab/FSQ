@@ -118,7 +118,12 @@ def generate_run_html(request: GenerateRunHtmlRequest) -> GenerateRunHtmlResult:
         path = generate_static_run_report(run_dir, facts)
     except Exception as exc:
         raise _error(ApplicationErrorCode.RUN_REPORT_GENERATION_FAILED, "Static Run report generation failed.", "Inspect the Run artifacts and retry.", internal=True) from exc
-    return GenerateRunHtmlResult(run_id=shown.run.run_id, platform=shown.run.platform, html_path=str(path.relative_to(root)))
+    return GenerateRunHtmlResult(run_id=shown.run.run_id, platform=shown.run.platform, html_path=str(path.relative_to(root)), root_path=root)
+
+
+def _quick_test_fallback_root(user_config_root: Path | None) -> Path:
+    base = user_config_root.expanduser().resolve() if user_config_root is not None else (Path.home() / ".fsq").resolve()
+    return base / "quick-test"
 
 
 def _workspace_scope(
@@ -130,27 +135,53 @@ def _workspace_scope(
     allowed_platforms: tuple[str, ...] | None = None,
 ) -> tuple[str, Path, tuple]:
     entries = list_workspace_registry(user_config_root) if user_config_root else list_workspace_registry()
+    scope_platforms = tuple(item for item in PLATFORMS if item in allowed_platforms) if allowed_platforms is not None else PLATFORMS
     if workspace_name is not None:
         entry = next((item for item in entries if item.name.casefold() == workspace_name.casefold()), None)
-    else:
-        current = current.expanduser().resolve() if current else None
-        entry = next((item for item in entries if item.root_path.resolve() == current), None)
-    if entry is None or not entry.root_path.is_dir():
-        raise _error(ApplicationErrorCode.WORKSPACE_NOT_INITIALIZED, "Registered Workspace is unavailable.", "Select a readable registered Workspace.")
-    root = entry.root_path.resolve()
-    scope_platforms = tuple(item for item in PLATFORMS if item in allowed_platforms) if allowed_platforms is not None else PLATFORMS
+        if entry is None or not entry.root_path.is_dir():
+            raise _error(ApplicationErrorCode.WORKSPACE_NOT_INITIALIZED, "Registered Workspace is unavailable.", "Select a readable registered Workspace.")
+        root = entry.root_path.resolve()
+        known = set()
+        try:
+            known.update(item.platform for item in inspect_registered_workspace(entry.name, user_config_root, validate_target_paths=False).platforms if item.platform in scope_platforms)
+        except Exception as exc:
+            raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "Workspace platform inventory is unavailable.", "Repair the registered Workspace configuration.") from exc
+        known.update(item for item in scope_platforms if (root / ".fsq" / "runs" / item).is_dir() and not (root / ".fsq" / "runs" / item).is_symlink())
+        platforms = tuple(item for item in scope_platforms if item in known)
+        if platform is not None and platform not in platforms:
+            raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "The requested Workspace platform cannot be identified.", "Select a recorded platform.")
+        return entry.name, root, (platform,) if platform else platforms
+
+    current_resolved = current.expanduser().resolve() if current else None
+    entry = next((item for item in entries if item.root_path.resolve() == current_resolved), None)
+    if entry is not None and entry.root_path.is_dir():
+        root = entry.root_path.resolve()
+        known = set()
+        try:
+            known.update(item.platform for item in inspect_registered_workspace(entry.name, user_config_root, validate_target_paths=False).platforms if item.platform in scope_platforms)
+        except Exception as exc:
+            raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "Workspace platform inventory is unavailable.", "Repair the registered Workspace configuration.") from exc
+        known.update(item for item in scope_platforms if (root / ".fsq" / "runs" / item).is_dir() and not (root / ".fsq" / "runs" / item).is_symlink())
+        platforms = tuple(item for item in scope_platforms if item in known)
+        if platform is not None and platform not in platforms:
+            raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "The requested Workspace platform cannot be identified.", "Select a recorded platform.")
+        return entry.name, root, (platform,) if platform else platforms
+
+    # Zero-Workspace fallback: read-only Quick Test Run storage under <user-config-root>/quick-test
+    qt_root = _quick_test_fallback_root(user_config_root)
+    if qt_root.is_symlink():
+        raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Run scope contains a symbolic link.", "Use contained regular Run directories.")
+    fsq_dir = qt_root / ".fsq"
+    runs_parent = fsq_dir / "runs"
+    if fsq_dir.is_symlink() or runs_parent.is_symlink():
+        raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Run scope contains a symbolic link.", "Use contained regular Run directories.")
     known = set()
-    try:
-        known.update(item.platform for item in inspect_registered_workspace(entry.name, user_config_root, validate_target_paths=False).platforms if item.platform in scope_platforms)
-    except Exception as exc:
-        raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "Workspace platform inventory is unavailable.", "Repair the registered Workspace configuration.") from exc
-    known.update(item for item in scope_platforms if (root / ".fsq" / "runs" / item).is_dir() and not (root / ".fsq" / "runs" / item).is_symlink())
+    if qt_root.is_dir() and runs_parent.is_dir():
+        known.update(item for item in scope_platforms if (runs_parent / item).is_dir() and not (runs_parent / item).is_symlink())
     platforms = tuple(item for item in scope_platforms if item in known)
     if platform is not None and platform not in platforms:
-        raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "The requested Workspace platform cannot be identified.", "Select a recorded platform.")
-    return entry.name, root, (platform,) if platform else platforms
-
-
+        raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "The requested Quick Test platform cannot be identified.", "Select a recorded platform or omit --platform.")
+    return "quick-test", qt_root, (platform,) if platform else platforms
 def _run_directories(root: Path, platform: str):
     path = _trusted_platform_root(root, platform)
     return sorted((item for item in path.iterdir() if item.is_dir() and not item.is_symlink()), key=lambda item: item.name) if path.is_dir() else []

@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
-import { FileCode2, Play, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ExternalLink, FileCode2, Play, RefreshCw, RotateCcw, Square } from 'lucide-react';
 import { controlPlaneClient, toApiError } from '../../api/controlPlaneClient';
+import { runHash } from '../runs/runRoute';
 import type {
   ApiErrorBody,
   QuickTestCasesResponse,
   QuickTestPlatformId,
   QuickTestProjectCase,
+  QuickTestReplayBatchSnapshot,
   QuickTestReplayPayload,
 } from '../../api/types';
 
@@ -30,9 +32,14 @@ export function QuickTestCasesPage({ active, onReplayCase, onNewQuickTest }: Qui
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<ApiErrorBody | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [checkedPaths, setCheckedPaths] = useState<string[]>([]);
   const [replayingPath, setReplayingPath] = useState<string | null>(null);
   const [sandboxOverride, setSandboxOverride] = useState(false);
+  const [failFastOverride, setFailFastOverride] = useState(false);
   const [appOverride, setAppOverride] = useState('');
+  const [batch, setBatch] = useState<QuickTestReplayBatchSnapshot | null>(null);
+  const [batchStarting, setBatchStarting] = useState(false);
+  const [batchError, setBatchError] = useState<ApiErrorBody | null>(null);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -41,6 +48,8 @@ export function QuickTestCasesPage({ active, onReplayCase, onNewQuickTest }: Qui
       const response = await controlPlaneClient.quickTestCases(platformFilter || undefined, signal);
       if (signal?.aborted) return;
       setData(response);
+      const validPaths = new Set(response.cases.filter(item => item.selectable).map(item => item.path));
+      setCheckedPaths(current => current.filter(path => validPaths.has(path)));
       setSelectedPath(current => {
         if (current && response.cases.some(item => item.path === current)) return current;
         return response.cases[0]?.path ?? null;
@@ -58,13 +67,85 @@ export function QuickTestCasesPage({ active, onReplayCase, onNewQuickTest }: Qui
     if (!active) return;
     const controller = new AbortController();
     void load(controller.signal);
+    void controlPlaneClient.bootstrap(controller.signal).then(boot => {
+      if (controller.signal.aborted) return;
+      const activeTask = boot.activeTask;
+      if (activeTask && activeTask.workflow === 'quick-test' && activeTask.mode === 'strict' && activeTask.requestId) {
+        void controlPlaneClient.getQuickTestReplayBatch(activeTask.requestId, controller.signal).then(snapshot => {
+          if (!controller.signal.aborted) setBatch(snapshot);
+        }).catch(() => {
+          // Active task may be a single-case replay rather than a batch; ignore 404.
+        });
+      }
+    }).catch(() => {});
     return () => controller.abort();
   }, [active, load]);
+  useEffect(() => {
+    if (!active || !batch || batch.terminal) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void controlPlaneClient.getQuickTestReplayBatch(batch.batchId).then(snapshot => {
+        if (!cancelled) setBatch(snapshot);
+      }).catch(caught => {
+        if (!cancelled) {
+          const apiError = toApiError(caught);
+          if (apiError.code !== 'aborted') setBatchError(apiError);
+        }
+      });
+    }, 600);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [active, batch]);
 
   const selectedCase: QuickTestProjectCase | null = data?.cases.find(item => item.path === selectedPath) ?? null;
+  const batchRunning = Boolean(batch && !batch.terminal);
 
+  const filteredSelectableCases = useMemo(
+    () => (data?.cases ?? []).filter(item => item.selectable),
+    [data],
+  );
+  const filteredPlatforms = useMemo(
+    () => Array.from(new Set(filteredSelectableCases.map(item => item.platform).filter(Boolean))),
+    [filteredSelectableCases],
+  );
+  const checkedCases = useMemo(
+    () => (data?.cases ?? []).filter(item => checkedPaths.includes(item.path) && item.selectable),
+    [data, checkedPaths],
+  );
+  const checkedPlatforms = useMemo(
+    () => Array.from(new Set(checkedCases.map(item => item.platform).filter(Boolean))),
+    [checkedCases],
+  );
+  const batchCaseStatusByPath = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of batch?.cases ?? []) {
+      map.set(item.casePath, item.status);
+    }
+    return map;
+  }, [batch]);
+
+  const failedBatchCasePaths = useMemo(
+    () => (batch?.cases ?? []).filter(item => item.status !== 'success' && item.status !== 'pending' && item.status !== 'running').map(item => item.casePath),
+    [batch],
+  );
+
+  const toggleCheck = (path: string) => {
+    setCheckedPaths(current => (current.includes(path) ? current.filter(item => item !== path) : [...current, path]));
+  };
+
+  const toggleModuleCheck = (paths: string[]) => {
+    setCheckedPaths(current => {
+      const allSelected = paths.length > 0 && paths.every(path => current.includes(path));
+      if (allSelected) return current.filter(path => !paths.includes(path));
+      const next = new Set(current);
+      for (const path of paths) next.add(path);
+      return Array.from(next);
+    });
+  };
   const triggerReplay = async (item: QuickTestProjectCase) => {
-    if (!item.selectable || replayingPath) return;
+    if (!item.selectable || replayingPath || batchRunning) return;
     setReplayingPath(item.path);
     try {
       const payload: QuickTestReplayPayload = {
@@ -75,6 +156,38 @@ export function QuickTestCasesPage({ active, onReplayCase, onNewQuickTest }: Qui
       await onReplayCase(payload);
     } finally {
       setReplayingPath(null);
+    }
+  };
+
+  const startBatchReplay = async (casePaths: string[], platform?: QuickTestPlatformId | null) => {
+    if (!casePaths.length || batchStarting || batchRunning) return;
+    setBatchStarting(true);
+    setBatchError(null);
+    try {
+      const effectivePlatform = platform ?? checkedPlatforms[0] ?? null;
+      const snapshot = await controlPlaneClient.replayQuickTestBatch({
+        casePaths,
+        ...(appOverride.trim() ? { app: appOverride.trim() } : {}),
+        ...(effectivePlatform === 'windows' && sandboxOverride ? { sandbox: 'wsb' } : {}),
+        failFast: failFastOverride,
+      });
+      setBatch(snapshot);
+    } catch (caught) {
+      const apiError = toApiError(caught);
+      if (apiError.code !== 'aborted') setBatchError(apiError);
+    } finally {
+      setBatchStarting(false);
+    }
+  };
+
+  const cancelBatch = async () => {
+    if (!batch || batch.terminal) return;
+    try {
+      const snapshot = await controlPlaneClient.cancelQuickTestReplayBatch(batch.batchId);
+      setBatch(snapshot);
+    } catch (caught) {
+      const apiError = toApiError(caught);
+      if (apiError.code !== 'aborted') setBatchError(apiError);
     }
   };
 
@@ -95,8 +208,40 @@ export function QuickTestCasesPage({ active, onReplayCase, onNewQuickTest }: Qui
             </select>
           </div>
           <span className="status-pill">{data ? `${data.cases.length} case${data.cases.length === 1 ? '' : 's'}` : loading ? 'Scanning…' : 'Ready'}</span>
+          {checkedCases.length > 0 && (
+            <span className="status-pill">{checkedCases.length} selected</span>
+          )}
         </div>
         <div className="toolbar-actions">
+          <label className="quick-test-checkbox" htmlFor="quick-test-batch-fail-fast">
+            <input
+              id="quick-test-batch-fail-fast"
+              type="checkbox"
+              checked={failFastOverride}
+              onChange={event => setFailFastOverride(event.target.checked)}
+            />
+            <span>Fail-fast</span>
+          </label>
+          <button
+            className="button button--primary button--compact"
+            type="button"
+            disabled={checkedCases.length === 0 || checkedPlatforms.length !== 1 || batchStarting || batchRunning}
+            title={checkedPlatforms.length > 1 ? 'Select Cases from one platform for batch replay' : undefined}
+            onClick={() => void startBatchReplay(checkedCases.map(item => item.path), checkedPlatforms[0] as QuickTestPlatformId)}
+          >
+            <Play size={14} aria-hidden="true" />
+            <span>{batchStarting ? 'Starting…' : `Replay Selected (${checkedCases.length})`}</span>
+          </button>
+          <button
+            className="button button--compact"
+            type="button"
+            disabled={filteredSelectableCases.length === 0 || filteredPlatforms.length !== 1 || batchStarting || batchRunning}
+            title={filteredPlatforms.length > 1 ? 'Filter to a single platform to replay all filtered Cases' : undefined}
+            onClick={() => void startBatchReplay(filteredSelectableCases.map(item => item.path), filteredPlatforms[0] as QuickTestPlatformId)}
+          >
+            <Play size={14} aria-hidden="true" />
+            <span>Replay Filtered</span>
+          </button>
           <button className="button button--compact" type="button" onClick={() => void load()} disabled={loading}>
             <RefreshCw size={14} aria-hidden="true" />
             <span>Refresh</span>
@@ -107,6 +252,98 @@ export function QuickTestCasesPage({ active, onReplayCase, onNewQuickTest }: Qui
         </div>
       </div>
 
+      {checkedPlatforms.length > 1 && (
+        <div className="error-box" role="alert">
+          <strong>Selected Cases span multiple platforms ({checkedPlatforms.join(', ')}).</strong>
+          <p>Select Cases from a single platform before starting a batch replay.</p>
+        </div>
+      )}
+
+      {batchError && (
+        <div className="error-box" role="alert">
+          <strong>{batchError.message}</strong>
+          {batchError.action && <p>{batchError.action}</p>}
+        </div>
+      )}
+
+      {batch && (
+        <section className="operation-card quick-test-batch-banner" aria-label="Batch replay progress">
+          <header className="card-header">
+            <div>
+              <h2>Batch Replay ({batch.platform}) — {batch.status}</h2>
+              <p>
+                Batch {batch.currentIndex ?? batch.completed} / {batch.total} · Passed {batch.passed} · Failed {batch.failed + batch.error + batch.inconclusive}
+                {batch.skipped > 0 ? ` · Skipped ${batch.skipped}` : ''}
+              </p>
+            </div>
+            <div className="toolbar-actions">
+              {!batch.terminal ? (
+                <button className="button button--compact" type="button" onClick={() => void cancelBatch()} disabled={batch.cancelRequested}>
+                  <Square size={14} aria-hidden="true" />
+                  <span>{batch.cancelRequested ? 'Stopping…' : 'Stop Batch'}</span>
+                </button>
+              ) : failedBatchCasePaths.length > 0 ? (
+                <button
+                  className="button button--primary button--compact"
+                  type="button"
+                  disabled={batchStarting}
+                  onClick={() => void startBatchReplay(failedBatchCasePaths, batch.platform)}
+                >
+                  <RotateCcw size={14} aria-hidden="true" />
+                  <span>Retry Failed ({failedBatchCasePaths.length})</span>
+                </button>
+              ) : null}
+            </div>
+          </header>
+          <div className="quick-test-fields">
+            <progress value={batch.completed} max={Math.max(batch.total, 1)} aria-label="Batch replay completion" />
+            <div className="toolbar-controls">
+              <span className="status-pill">{batch.completed}/{batch.total} done</span>
+              <span className="status-pill">{batch.passed} passed</span>
+              <span className="status-pill">{batch.failed + batch.error + batch.inconclusive} failed</span>
+              {batch.skipped > 0 && <span className="status-pill">{batch.skipped} skipped</span>}
+              {batch.currentCasePath && <span className="quick-test-muted">Running: <code>{batch.currentCasePath}</code></span>}
+            </div>
+            {batch.terminal && (
+              <table className="quick-test-batch-table" aria-label="Batch replay summary">
+                <thead>
+                  <tr>
+                    <th>Case</th>
+                    <th>Status</th>
+                    <th>Duration</th>
+                    <th>Diagnosis</th>
+                    <th>Report</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {batch.cases.map(item => (
+                    <tr key={item.casePath}>
+                      <td>
+                        <strong>{item.caseName || item.caseId}</strong>
+                        <div className="quick-test-muted"><code>{item.casePath}</code></div>
+                      </td>
+                      <td><span className="status-pill">{item.status}</span></td>
+                      <td>{typeof item.durationMs === 'number' ? `${(item.durationMs / 1000).toFixed(2)}s` : '—'}</td>
+                      <td>{item.diagnosisSummary || item.errorMessage || '—'}</td>
+                      <td>
+                        {item.runId ? (
+                          <a
+                            className="button button--compact"
+                            href={runHash({ workspace: 'quick-test', platform: item.platform, run: item.runId })}
+                          >
+                            <ExternalLink size={12} aria-hidden="true" />
+                            <span>Open report</span>
+                          </a>
+                        ) : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </section>
+      )}
       {error && (
         <div className="error-box" role="alert">
           <strong>{error.message}</strong>
@@ -147,39 +384,74 @@ export function QuickTestCasesPage({ active, onReplayCase, onNewQuickTest }: Qui
               {loading && !data ? (
                 <p className="quick-test-muted">Scanning <code>fsq-tests/</code>…</p>
               ) : (
-                (data?.groups ?? []).map(group => (
-                  <div key={`${group.platform}/${group.module}`} className="quick-test-case-group">
-                    <div className="quick-test-case-group-header">
-                      <span className="quick-test-badge">{group.platform}</span>
-                      <strong>{group.module}</strong>
-                      <span className="quick-test-muted">{group.cases.length}</span>
+                (data?.groups ?? []).map(group => {
+                  const runnableGroupCases = group.cases.filter(item => item.selectable);
+                  const runnableGroupPaths = runnableGroupCases.map(item => item.path);
+                  const allModuleSelected = runnableGroupPaths.length > 0 && runnableGroupPaths.every(path => checkedPaths.includes(path));
+                  return (
+                    <div key={`${group.platform}/${group.module}`} className="quick-test-case-group">
+                      <div className="quick-test-case-group-header">
+                        {runnableGroupPaths.length > 0 && (
+                          <input
+                            type="checkbox"
+                            aria-label={`Select all cases in ${group.platform}/${group.module}`}
+                            checked={allModuleSelected}
+                            disabled={batchRunning}
+                            onChange={() => toggleModuleCheck(runnableGroupPaths)}
+                          />
+                        )}
+                        <span className="quick-test-badge">{group.platform}</span>
+                        <strong>{group.module}</strong>
+                        <span className="quick-test-muted">{group.cases.length}</span>
+                        {runnableGroupCases.length > 0 && (
+                          <button
+                            type="button"
+                            className="button button--compact"
+                            disabled={batchStarting || batchRunning}
+                            onClick={() => void startBatchReplay(runnableGroupPaths, group.platform as QuickTestPlatformId)}
+                          >
+                            <Play size={12} aria-hidden="true" />
+                            <span>Run Module</span>
+                          </button>
+                        )}
+                      </div>
+                      <ul className="quick-test-case-items">
+                        {group.cases.map(item => {
+                          const selected = item.path === selectedPath;
+                          const checked = checkedPaths.includes(item.path);
+                          const batchStatus = batchCaseStatusByPath.get(item.path);
+                          return (
+                            <li key={item.path} className="quick-test-case-row">
+                              <input
+                                type="checkbox"
+                                aria-label={`Select ${item.name} for batch replay`}
+                                checked={checked}
+                                disabled={!item.selectable || batchRunning}
+                                onChange={() => toggleCheck(item.path)}
+                              />
+                              <button
+                                type="button"
+                                className={`quick-test-case-item${selected ? ' quick-test-case-item--selected' : ''}`}
+                                aria-current={selected ? 'true' : undefined}
+                                onClick={() => { setSelectedPath(item.path); setAppOverride(''); setSandboxOverride(false); }}
+                              >
+                                <span className="quick-test-case-item-title">
+                                  <FileCode2 size={14} aria-hidden="true" />
+                                  <span>{item.name}</span>
+                                  {batchStatus && <span className="status-pill">{batchStatus}</span>}
+                                </span>
+                                <span className="quick-test-case-item-meta">
+                                  <span>{item.slug}.fsq.yaml</span>
+                                  <span>{item.validationStatus === 'validated' ? `${item.commandCount} steps` : 'Invalid'}</span>
+                                </span>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
                     </div>
-                    <ul className="quick-test-case-items">
-                      {group.cases.map(item => {
-                        const selected = item.path === selectedPath;
-                        return (
-                          <li key={item.path}>
-                            <button
-                              type="button"
-                              className={`quick-test-case-item${selected ? ' quick-test-case-item--selected' : ''}`}
-                              aria-current={selected ? 'true' : undefined}
-                              onClick={() => { setSelectedPath(item.path); setAppOverride(''); setSandboxOverride(false); }}
-                            >
-                              <span className="quick-test-case-item-title">
-                                <FileCode2 size={14} aria-hidden="true" />
-                                <span>{item.name}</span>
-                              </span>
-                              <span className="quick-test-case-item-meta">
-                                <span>{item.slug}.fsq.yaml</span>
-                                <span>{item.validationStatus === 'validated' ? `${item.commandCount} steps` : 'Invalid'}</span>
-                              </span>
-                            </button>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </section>

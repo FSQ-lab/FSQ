@@ -315,6 +315,17 @@ class ControlPlaneServer:
                     return exc.status, _error(exc.code, exc.message, exc.action, details=exc.details), dict(_JSON_HEADERS)
                 except (TypeError, ValueError):
                     return 400, _error("invalid_quick_test", "Invalid Quick Test cases query.", "Provide a supported platform filter or omit it."), dict(_JSON_HEADERS)
+            if path.startswith(f"{_API_PREFIX}/quick-test/replay-batch/"):
+                from ._quick_test import QuickTestAPIError, get_replay_batch
+
+                self._require_config_access(peer_host)
+                batch_id = unquote(path.removeprefix(f"{_API_PREFIX}/quick-test/replay-batch/")).strip()
+                if not batch_id or "/" in batch_id:
+                    return 404, _error("not_found", "Quick Test batch replay endpoint not found.", "Check the API path."), dict(_JSON_HEADERS)
+                try:
+                    return 200, get_replay_batch(self, batch_id), {**_JSON_HEADERS, "X-Content-Type-Options": "nosniff"}
+                except QuickTestAPIError as exc:
+                    return exc.status, _error(exc.code, exc.message, exc.action, details=exc.details), dict(_JSON_HEADERS)
             if path == _HISTORY_PREFIX or path.startswith(_HISTORY_PREFIX + "/"):
                 self._require_config_access(peer_host)
                 if path == _HISTORY_PREFIX:
@@ -535,6 +546,33 @@ class ControlPlaneServer:
                 return exc.status, _error(exc.code, exc.message, exc.action, details=exc.details)
             except (TypeError, ValueError):
                 return 400, _error("invalid_quick_test", "Invalid Quick Test replay fields.", "Provide a valid fsq-tests/ case path and optional overrides.")
+        if path == f"{_API_PREFIX}/quick-test/replay-batch":
+            from ._quick_test import QuickTestAPIError, start_replay_batch
+
+            try:
+                self._require_config_access(peer_host)
+                require_same_origin_write(origin, host)
+                return 202, start_replay_batch(self, body)
+            except ConfigAPIError as exc:
+                return exc.status, _error(exc.code, exc.message, exc.action)
+            except QuickTestAPIError as exc:
+                return exc.status, _error(exc.code, exc.message, exc.action, details=exc.details)
+            except (TypeError, ValueError):
+                return 400, _error("invalid_quick_test", "Invalid Quick Test batch replay fields.", "Provide valid fsq-tests/ casePaths and optional overrides.")
+        if path.startswith(f"{_API_PREFIX}/quick-test/replay-batch/") and path.endswith("/cancel"):
+            from ._quick_test import QuickTestAPIError, cancel_replay_batch
+
+            batch_id = unquote(path.removeprefix(f"{_API_PREFIX}/quick-test/replay-batch/").removesuffix("/cancel")).strip()
+            if not batch_id or "/" in batch_id:
+                return 404, _error("not_found", "Quick Test batch replay endpoint not found.", "Check the API path.")
+            try:
+                self._require_config_access(peer_host)
+                require_same_origin_write(origin, host)
+                return 200, cancel_replay_batch(self, batch_id)
+            except ConfigAPIError as exc:
+                return exc.status, _error(exc.code, exc.message, exc.action)
+            except QuickTestAPIError as exc:
+                return exc.status, _error(exc.code, exc.message, exc.action, details=exc.details)
         if path.startswith(_HISTORY_PREFIX + "/"):
             try:
                 self._require_config_access(peer_host)

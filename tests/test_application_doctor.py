@@ -271,14 +271,26 @@ def test_target_configuration_failure_is_error_not_external_unavailable(tmp_path
     assert detail.code == "doctor.target_configuration_invalid"
 
 
-def test_doctor_rejects_unregistered_current_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_doctor_unregistered_current_directory_runs_zero_workspace_host_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _base(monkeypatch, tmp_path, [])
+    monkeypatch.setattr("fsq_agent.application.doctor.list_workspace_registry", list)
+    monkeypatch.setattr("fsq_agent.application.doctor.load_platform_settings", lambda platform, *_args, **_kwargs: _settings(platform))
+
+    result = diagnose_workspace(DoctorRequest(current_directory=tmp_path, platform="web"))
+    assert result.workspace.name == "host"
+    assert result.workspace.root == tmp_path.resolve()
+    assert [item.platform for item in result.platforms] == ["web"]
+    assert result.platforms[0].checks.configuration.status == "pending"
+    assert not (tmp_path / ".fsq").exists()
+
+
+def test_doctor_zero_workspace_rejects_sandbox_wsb_with_non_windows_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("fsq_agent.application.doctor.list_workspace_registry", list)
 
     with pytest.raises(ApplicationError) as error:
-        diagnose_workspace(DoctorRequest(current_directory=tmp_path))
+        diagnose_workspace(DoctorRequest(current_directory=tmp_path, platform="web", sandbox="wsb"))
 
-    assert error.value.code.value == "workspace.not_initialized"
-
+    assert error.value.category.value == "request_validation"
 
 def test_doctor_preserves_safe_registry_configuration_error_without_copying_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fail_registry():

@@ -250,28 +250,36 @@ exact returned candidate instead and label it unpublished. Never reconstruct,
 repair, rewrite, copy, or replace generated Case YAML. Read-only Case review is
 user-requested and uses only an exact confirmed retained path.
 
-## User-initiated strict replay
+## User-initiated strict replay (single or batch)
 
-Only an explicit user replay request begins consideration. Require an exact
-user-provided or returned retained Case path and current target. Validate syntax
-statically first without requiring a registered Workspace:
+Only an explicit user replay request begins consideration. Require exact
+user-provided or returned retained Case paths/directories and current target.
+Validate syntax statically first (single file or entire `fsq-tests/` directory)
+without requiring a registered Workspace:
 
-`fsq case format "<exact-case-path>" --check --json`
+`fsq case format "<exact-case-or-dir-path>" --check --json`
 
-Prefer zero-Workspace strict replay via `fsq quick-test replay`, which works
-from any directory or git worktree without `fsq init` or LLM inference, supports
-runtime target override (`--app`, `--device`, `--url`), Windows Sandbox
-(`--sandbox wsb`), and structured `--spec -` overrides (with inline `diagnosis`
-on non-passing/error machine output):
+Prefer zero-Workspace strict replay via `fsq quick-test replay`, which accepts
+one or more `CASE_PATHS...` (files and/or directories), works from any directory
+or git worktree without `fsq init` or LLM inference, supports `--platform`,
+`--tag` (repeatable OR), `--filter`, `--fail-fast`, `--junit-xml`,
+`--markdown-summary`, runtime target overrides (`--app`, `--device`, `--url`),
+Windows Sandbox (`--sandbox wsb`, sharing one WSB instance across the batch),
+and structured `--spec -` overrides. It always returns the unified
+`QuickTestSuiteReplayResult` contract (with per-case inline `diagnosis` on
+non-passing items):
 
 `fsq --output json --non-interactive quick-test replay "<exact-case-path>"`
 
-`fsq --output json --non-interactive quick-test replay "<exact-case-path>" --app "<app-target>" --sandbox wsb`
+`fsq --output json --non-interactive quick-test replay fsq-tests/windows/ --tag smoke --fail-fast --junit-xml reports/junit.xml --markdown-summary reports/summary.md`
+
+`fsq --output json --non-interactive quick-test replay fsq-tests/windows/ --app "<app-target>" --sandbox wsb`
 
 `fsq --output json --non-interactive quick-test replay "<exact-case-path>" --spec -`
 
-For legacy registered-Workspace replay, run Doctor from that Workspace root and
-require `commands.case_test.status=ready`:
+Legacy Workspace commands (`fsq init --platform`, `fsq case create`,
+`fsq case test`) are deprecated for new projects. Only use legacy
+registered-Workspace replay when explicitly requested for an existing Workspace:
 
 `fsq --output json --non-interactive doctor`
 
@@ -306,5 +314,4 @@ package, rerun the existing installer from the Coding Agent project:
 Review per-file update, skip, backup, and conflict results, then reload Skill
 discovery or start a new session. Package upgrade or host reload alone does not
 update an existing copied Skill; --no-overwrite preserves the old file instead
-of upgrading it. Separate Codex custom-agent compatibility resources are not
-replaced by this host-neutral Skill installation.
+of upgrading it.

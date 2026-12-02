@@ -393,11 +393,14 @@ class SandboxCommandSpec:
     window_title_re: str | None = None
     case_name: str | None = None
     case_path: Path | None = None
+    case_paths: tuple[Path, ...] = ()
+    fail_fast: bool = False
+    junit_xml_path: Path | None = None
+    markdown_summary_path: Path | None = None
     suggest: bool = False
     save_case: str | bool | None = None
     sandbox_spec: QuickTestSandboxSpec | None = None
     user_config_root: Path | None = None
-
 
 @dataclass(frozen=True)
 class SandboxExecutionOutcome:
@@ -431,6 +434,7 @@ def execute_in_windows_sandbox(
     spec: SandboxCommandSpec,
     *,
     event_callback: Callable[[dict[str, object]], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
     timeout_seconds: float = 1800.0,
 ) -> SandboxExecutionOutcome:
     if sys.platform != "win32":
@@ -461,15 +465,15 @@ def execute_in_windows_sandbox(
         sandbox_spec=spec.sandbox_spec,
     )
     python_base, site_packages_dirs, package_root = _discover_python_mounts()
-    external_case_file, guest_cli_args = _build_guest_cli_args(
+    external_case_files, guest_cli_args = _build_guest_cli_args(
         spec,
         host_mount_root=host_mount_root,
         guest_mount_root=guest_mount_root,
         guest_app=guest_app,
     )
     path_rebases: list[tuple[str, Path]] = [(guest_mount_root, host_mount_root), *mount_rebases]
-    if external_case_file is not None:
-        path_rebases.append((rf"{_GUEST_CASE_FILE_DIR}\{external_case_file.name}", external_case_file))
+    for guest_case_path, host_case_path in external_case_files:
+        path_rebases.append((guest_case_path, host_case_path))
 
     win_cfg_path = host_mount_root / ".fsq" / "config" / "config.windows.yaml"
     original_win_cfg_bytes = win_cfg_path.read_bytes() if win_cfg_path.is_file() else None
@@ -499,7 +503,7 @@ def execute_in_windows_sandbox(
             include_package_root=package_root is not None,
             python_base=python_base,
             site_packages=site_packages_dirs,
-            external_case_file=external_case_file,
+            external_case_files=external_case_files,
         )
         if spec.sandbox_spec is not None and spec.sandbox_spec.setup:
             _write_sandbox_setup_scripts(staging_dir, spec.sandbox_spec.setup)
@@ -567,17 +571,34 @@ def execute_in_windows_sandbox(
             guest_mount_root=guest_mount_root,
             extra_path_rebases=path_rebases[1:],
             event_callback=event_callback,
+            cancel_check=cancel_check,
             timeout_seconds=timeout_seconds,
         )
-        if (
-            spec.kind == "quick_test_replay"
-            and spec.app_source == "project_config"
-            and isinstance(terminal_record, dict)
-            and isinstance(terminal_record.get("result"), dict)
-            and isinstance(terminal_record["result"].get("resolved_target"), dict)
-            and terminal_record["result"]["resolved_target"].get("source") == "cli"
-        ):
-            terminal_record["result"]["resolved_target"]["source"] = "project_config"
+        if spec.kind == "quick_test_replay" and isinstance(terminal_record, dict) and isinstance(terminal_record.get("result"), dict):
+            result_payload = terminal_record["result"]
+            if spec.app_source == "project_config":
+                if isinstance(result_payload.get("resolved_target"), dict) and result_payload["resolved_target"].get("source") == "cli":
+                    result_payload["resolved_target"]["source"] = "project_config"
+                if isinstance(result_payload.get("cases"), list):
+                    for item in result_payload["cases"]:
+                        if isinstance(item, dict) and isinstance(item.get("resolved_target"), dict) and item["resolved_target"].get("source") == "cli":
+                            item["resolved_target"]["source"] = "project_config"
+            if spec.junit_xml_path is not None:
+                staged_junit = staging_dir / "_suite_junit.xml"
+                if staged_junit.is_file():
+                    dest = spec.junit_xml_path if spec.junit_xml_path.is_absolute() else (spec.current_directory / spec.junit_xml_path)
+                    dest = dest.resolve()
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(staged_junit, dest)
+                    result_payload["junit_xml_path"] = str(dest)
+            if spec.markdown_summary_path is not None:
+                staged_md = staging_dir / "_suite_summary.md"
+                if staged_md.is_file():
+                    dest = spec.markdown_summary_path if spec.markdown_summary_path.is_absolute() else (spec.current_directory / spec.markdown_summary_path)
+                    dest = dest.resolve()
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(staged_md, dest)
+                    result_payload["markdown_summary_path"] = str(dest)
         if spec.kind == "quick_test_run" and spec.save_case is not None and spec.save_case is not False:
             recovered_candidate_bytes = _recover_sandbox_recorded_case_bytes(
                 staging_dir=staging_dir,
@@ -912,7 +933,7 @@ def _build_guest_cli_args(
     host_mount_root: Path,
     guest_mount_root: str,
     guest_app: str | None = None,
-) -> tuple[Path | None, list[str]]:
+) -> tuple[list[tuple[str, Path]], list[str]]:
     args: list[str] = ["--output", "jsonl"]
     if spec.non_interactive:
         args.append("--non-interactive")
@@ -927,12 +948,57 @@ def _build_guest_cli_args(
             args.extend(["--url", spec.url])
         if spec.launch_args or spec.window_title_re is not None:
             args.extend(["--spec", rf"{_GUEST_OUT_DIR}\_guest_spec.json"])
-        return None, args
+        return [], args
     if spec.kind == "case_create":
         args.extend(["case", "create", "--platform", "windows", "--goal", spec.goal or ""])
         if spec.case_name is not None:
             args.extend(["--name", spec.case_name])
-        return None, args
+        return [], args
+
+    if spec.kind == "quick_test_replay":
+        raw_paths = list(spec.case_paths) if spec.case_paths else ([spec.case_path] if spec.case_path is not None else [])
+        if not raw_paths:
+            raise ApplicationError(
+                code=ApplicationErrorCode.CASE_NOT_FOUND,
+                category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                message="Case not found.",
+                action="Provide an existing *.fsq.yaml Case path.",
+            )
+        external_files: list[tuple[str, Path]] = []
+        guest_case_args: list[str] = []
+        for idx, raw_case_path in enumerate(raw_paths):
+            resolved_case = _resolve_host_case_path_for_sandbox(raw_case_path, workspace_root=host_mount_root, current_directory=spec.current_directory)
+            if resolved_case is None:
+                raise ApplicationError(
+                    code=ApplicationErrorCode.CASE_NOT_FOUND,
+                    category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                    message=f"Case not found: {raw_case_path}",
+                    action="Provide an existing *.fsq.yaml Case path.",
+                )
+            if _is_subpath(resolved_case, host_mount_root):
+                rel = resolved_case.relative_to(host_mount_root)
+                guest_case_args.append(str(Path(guest_mount_root) / rel))
+            else:
+                staged_rel = f"{idx:03d}_{resolved_case.name}" if len(raw_paths) > 1 else resolved_case.name
+                guest_case_str = rf"{_GUEST_CASE_FILE_DIR}\{staged_rel}"
+                external_files.append((guest_case_str, resolved_case))
+                guest_case_args.append(guest_case_str)
+        args.extend(["quick-test", "replay", *guest_case_args])
+        if guest_app is not None:
+            args.extend(["--app", guest_app])
+        if spec.target_id is not None:
+            args.extend(["--device", spec.target_id])
+        if spec.url is not None:
+            args.extend(["--url", spec.url])
+        if spec.fail_fast:
+            args.append("--fail-fast")
+        if spec.junit_xml_path is not None:
+            args.extend(["--junit-xml", rf"{_GUEST_OUT_DIR}\_suite_junit.xml"])
+        if spec.markdown_summary_path is not None:
+            args.extend(["--markdown-summary", rf"{_GUEST_OUT_DIR}\_suite_summary.md"])
+        if spec.launch_args or spec.window_title_re is not None:
+            args.extend(["--spec", rf"{_GUEST_OUT_DIR}\_guest_spec.json"])
+        return external_files, args
 
     if spec.case_path is None:
         raise ApplicationError(
@@ -943,7 +1009,6 @@ def _build_guest_cli_args(
         )
     resolved_case = _resolve_host_case_path_for_sandbox(spec.case_path, workspace_root=host_mount_root, current_directory=spec.current_directory)
     if resolved_case is None:
-        # Delegate missing-file reporting to guest/Application using relative/supplied spelling when safe, or raise canonical CASE_NOT_FOUND directly.
         raise ApplicationError(
             code=ApplicationErrorCode.CASE_NOT_FOUND,
             category=ApplicationErrorCategory.REQUEST_VALIDATION,
@@ -953,28 +1018,14 @@ def _build_guest_cli_args(
     if _is_subpath(resolved_case, host_mount_root):
         rel = resolved_case.relative_to(host_mount_root)
         guest_case_str = str(Path(guest_mount_root) / rel)
-        external_case_file = None
+        external_files = []
     else:
-        external_case_file = resolved_case
         guest_case_str = rf"{_GUEST_CASE_FILE_DIR}\{resolved_case.name}"
-
-    if spec.kind == "quick_test_replay":
-        args.extend(["quick-test", "replay", guest_case_str])
-        if guest_app is not None:
-            args.extend(["--app", guest_app])
-        if spec.target_id is not None:
-            args.extend(["--device", spec.target_id])
-        if spec.url is not None:
-            args.extend(["--url", spec.url])
-        if spec.launch_args or spec.window_title_re is not None:
-            args.extend(["--spec", rf"{_GUEST_OUT_DIR}\_guest_spec.json"])
-        return external_case_file, args
-
+        external_files = [(guest_case_str, resolved_case)]
     args.extend(["case", "test", guest_case_str, "--platform", "windows"])
     if spec.suggest:
         args.append("--suggest")
-    return external_case_file, args
-
+    return external_files, args
 
 def _resolve_host_case_path_for_sandbox(case_path: Path, *, workspace_root: Path, current_directory: Path) -> Path | None:
     cases_dir = workspace_root / "cases" / "windows"
@@ -1087,6 +1138,7 @@ def _stage_sandbox_files(
     python_base: Path | None = None,
     site_packages: Path | Sequence[Path] | None = None,
     external_case_file: Path | None = None,
+    external_case_files: Sequence[tuple[str, Path]] = (),
 ) -> None:
     site_dirs = _normalize_site_packages_dirs(site_packages)
     guest_site_dirs = tuple(_guest_site_mount_path(idx) for idx in range(max(len(site_dirs), 1)))
@@ -1098,18 +1150,23 @@ def _stage_sandbox_files(
         json.dumps({"cwd": guest_cwd, "cli_args": list(guest_cli_args)}, ensure_ascii=False),
         encoding="utf-8",
     )
-    if external_case_file is not None:
+    staged_pairs = list(external_case_files)
+    if external_case_file is not None and not staged_pairs:
+        staged_pairs.append((rf"{_GUEST_CASE_FILE_DIR}\{external_case_file.name}", external_case_file))
+    if staged_pairs:
         case_src_dir = staging_dir / "case_src"
         case_src_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            shutil.copy2(external_case_file, case_src_dir / external_case_file.name)
-        except OSError as exc:
-            raise ApplicationError(
-                code=ApplicationErrorCode.CASE_NOT_FOUND,
-                category=ApplicationErrorCategory.REQUEST_VALIDATION,
-                message=f"Unable to read Case file for Sandbox staging: {external_case_file}",
-                action="Verify the Case file exists and is readable, then retry.",
-            ) from exc
+        for guest_path, host_path in staged_pairs:
+            staged_name = PureWindowsPath(guest_path).name
+            try:
+                shutil.copy2(host_path, case_src_dir / staged_name)
+            except OSError as exc:
+                raise ApplicationError(
+                    code=ApplicationErrorCode.CASE_NOT_FOUND,
+                    category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                    message=f"Unable to read Case file for Sandbox staging: {host_path}",
+                    action="Verify the Case file exists and is readable, then retry.",
+                ) from exc
     vc_dll_dir = staging_dir / "vc_dlls"
     vc_dll_dir.mkdir(parents=True, exist_ok=True)
     _stage_runtime_dlls(vc_dll_dir=vc_dll_dir, python_base=python_base, site_packages=site_packages)
@@ -1637,6 +1694,7 @@ def _stream_and_collect_guest_result(
     guest_mount_root: str,
     extra_path_rebases: Sequence[tuple[str, Path]] = (),
     event_callback: Callable[[dict[str, object]], None] | None,
+    cancel_check: Callable[[], bool] | None = None,
     timeout_seconds: float,
 ) -> tuple[int, dict[str, object] | None, str]:
     done_marker = staging_dir / "done.marker"
@@ -1703,6 +1761,9 @@ def _stream_and_collect_guest_result(
                 process_line(trailing)
 
     while not done_marker.is_file():
+        if cancel_check is not None and cancel_check():
+            drain_lines(flush_partial=True)
+            return 130, terminal_record, ""
         if time.monotonic() > deadline:
             raise _sandbox_unavailable(
                 "Windows Sandbox guest execution timed out before completion.",

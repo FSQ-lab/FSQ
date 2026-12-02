@@ -133,7 +133,7 @@ class GenerateRunHtmlResult(BaseModel):
     run_id: str
     platform: Platform
     html_path: str
-
+    root_path: Path | None = Field(default=None, exclude_if=lambda value: value is None)
 
 class GetRunReportRequest(ShowRunRequest):
     baseline_run_id: str | None = None

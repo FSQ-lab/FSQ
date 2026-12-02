@@ -86,6 +86,31 @@ class CaseFormatResult(BaseModel):
     validation_scope: str = "document-local static validation; referenced files and runtime readiness are not checked"
 
 
+class CaseFormatBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    current_directory: Path
+    target_path: Path
+    mode: Literal["check", "diff", "write"] = "check"
+
+
+class CaseFormatBatchResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    root_path: Path
+    mode: Literal["check", "diff", "write"]
+    total: int
+    valid_count: int
+    formatted_count: int
+    changed_count: int
+    needs_formatting_count: int
+    invalid_count: int
+    valid: bool
+    formatted: bool
+    changed: bool
+    needs_formatting: bool
+    files: list[CaseFormatResult] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
 class CaseSaveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     candidate_path: Path

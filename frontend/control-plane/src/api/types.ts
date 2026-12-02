@@ -235,6 +235,53 @@ export interface QuickTestReplayPayload {
   baselineRunId?: string;
   baselineDurationMs?: number;
 }
+export interface QuickTestReplayBatchPayload {
+  casePaths: string[];
+  app?: string;
+  device?: string;
+  sandbox?: 'wsb';
+  failFast?: boolean;
+}
+export interface QuickTestReplayBatchCaseResult {
+  casePath: string;
+  caseName: string;
+  caseId: string;
+  platform: QuickTestPlatformId;
+  status: 'pending' | 'running' | 'success' | 'failed' | 'inconclusive' | 'cancelled' | 'error' | 'skipped';
+  runId: string | null;
+  reportPath: string | null;
+  durationMs: number | null;
+  diagnosisSummary: string | null;
+  errorMessage: string | null;
+  warnings: string[];
+}
+export interface QuickTestReplayBatchSnapshot {
+  batchId: string;
+  platform: QuickTestPlatformId;
+  status: 'running' | 'success' | 'failed' | 'inconclusive' | 'cancelled' | 'error';
+  terminal: boolean;
+  cancelRequested: boolean;
+  failFast: boolean;
+  sandbox: 'wsb' | null;
+  total: number;
+  completed: number;
+  passed: number;
+  failed: number;
+  inconclusive: number;
+  error: number;
+  skipped: number;
+  durationMs: number | null;
+  startedAt: string;
+  completedAt: string | null;
+  currentCasePath: string | null;
+  currentIndex: number | null;
+  suiteId: string | null;
+  suiteResultPath: string | null;
+  summary: string;
+  cases: QuickTestReplayBatchCaseResult[];
+  warnings: string[];
+  errorDetail?: ApiErrorBody | null;
+}
 export interface QuickTestChoice {
   id: string;
   label: string;

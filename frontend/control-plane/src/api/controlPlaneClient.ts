@@ -1,5 +1,5 @@
 import type {
-  QuickTestContext, QuickTestPayload, QuickDiagnostics, QuickTestNameSuggestionResponse, QuickTestSaveCasePayload, QuickTestSaveCaseResponse, QuickTestCasesResponse, QuickTestReplayPayload,
+  QuickTestContext, QuickTestPayload, QuickDiagnostics, QuickTestNameSuggestionResponse, QuickTestSaveCasePayload, QuickTestSaveCaseResponse, QuickTestCasesResponse, QuickTestReplayPayload, QuickTestReplayBatchPayload, QuickTestReplayBatchSnapshot,
   HistoryResponse, RunReportResponse, ReportExportResponse, ReportFormat,
   ApiErrorBody,
   AzureConfigPayload,
@@ -57,6 +57,16 @@ function validateRunReport(value: unknown): RunReportResponse {
 function validateReportExport(value: unknown): ReportExportResponse {
   if (!exportValid(value)) invalidResponse('export', 'Invalid report download mapping.');
   return value;
+}
+function validateQuickTestReplayBatch(value: unknown): QuickTestReplayBatchSnapshot {
+  if (!record(value) || !string(value.batchId) || !quickTestPlatform(value.platform)
+    || !string(value.status) || !bool(value.terminal) || !bool(value.cancelRequested)
+    || typeof value.total !== 'number' || typeof value.completed !== 'number'
+    || typeof value.passed !== 'number' || typeof value.failed !== 'number'
+    || !Array.isArray(value.cases)) {
+    invalidResponse('quick-test replay-batch', 'Invalid batch replay snapshot fields.');
+  }
+  return value as unknown as QuickTestReplayBatchSnapshot;
 }
 const platforms = new Set<PlatformId>(['android', 'web', 'windows', 'macos']);
 const modes = new Set(['explore', 'strict']);
@@ -618,6 +628,12 @@ export const controlPlaneClient = {
   },
   replayQuickTestCase: (payload: QuickTestReplayPayload, signal?: AbortSignal) =>
     jsonRequest('/quick-test/replay', validateStart, { method: 'POST', body: JSON.stringify(payload), signal }),
+  replayQuickTestBatch: (payload: QuickTestReplayBatchPayload, signal?: AbortSignal) =>
+    jsonRequest('/quick-test/replay-batch', validateQuickTestReplayBatch, { method: 'POST', body: JSON.stringify(payload), signal }),
+  getQuickTestReplayBatch: (batchId: string, signal?: AbortSignal) =>
+    jsonRequest(`/quick-test/replay-batch/${encodeURIComponent(batchId)}`, validateQuickTestReplayBatch, { signal }),
+  cancelQuickTestReplayBatch: (batchId: string, signal?: AbortSignal) =>
+    jsonRequest(`/quick-test/replay-batch/${encodeURIComponent(batchId)}/cancel`, validateQuickTestReplayBatch, { method: 'POST', signal }),
   readiness: (workspaceName: string, platform: PlatformId, signal?: AbortSignal, targetId?: string | null) =>
     platform === 'android' ? jsonRequest('/readiness', validateReadiness, { method: 'POST', body: JSON.stringify({workspaceName, platform, targetId: targetId || null}), signal })
       : jsonRequest(`/readiness?workspace=${encodeURIComponent(workspaceName)}&platform=${encodeURIComponent(platform)}`, validateReadiness, { signal }),

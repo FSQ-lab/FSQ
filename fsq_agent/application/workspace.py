@@ -4,7 +4,7 @@
 from fsq_agent.application._quick_test import get_quick_test_context, prepare_quick_test
 from fsq_agent.application._quick_test_diagnosis import build_quick_test_error_diagnosis, build_quick_test_run_diagnosis
 from fsq_agent.application._quick_test_execution import execute_prepared_quick_test, promote_recorded_quick_test_candidate, run_quick_test
-from fsq_agent.application._quick_test_replay import replay_quick_test
+from fsq_agent.application._quick_test_replay import discover_quick_test_suite_cases, render_suite_junit_xml, render_suite_markdown_summary, replay_quick_test, replay_quick_test_suite
 from fsq_agent.application._workspace_init import (
     add_workspace_platform as _add_workspace_platform,
 )
@@ -38,6 +38,8 @@ from fsq_agent.application.contracts import (
     QuickTestSandboxSpec,
     QuickTestSpec,
     QuickTestTargetSpec,
+    QuickTestSuiteReplayRequest,
+    QuickTestSuiteReplayResult,
     WorkspaceInitializeRequest,
     WorkspaceInitializeResult,
     WorkspaceRequest,
@@ -116,6 +118,8 @@ __all__ = [
     "QuickTestSandboxSpec",
     "QuickTestSpec",
     "QuickTestTargetSpec",
+    "QuickTestSuiteReplayRequest",
+    "QuickTestSuiteReplayResult",
     "add_workspace_platform",
     "build_quick_test_error_diagnosis",
     "build_quick_test_run_diagnosis",
@@ -126,6 +130,10 @@ __all__ = [
     "prepare_quick_test",
     "promote_recorded_quick_test_candidate",
     "replay_quick_test",
+    "replay_quick_test_suite",
+    "discover_quick_test_suite_cases",
+    "render_suite_junit_xml",
+    "render_suite_markdown_summary",
     "require_initialized_workspace",
     "resolve_workspace_target",
     "run_quick_test",

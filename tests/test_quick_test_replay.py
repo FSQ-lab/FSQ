@@ -327,9 +327,11 @@ def test_cli_quick_test_replay_zero_workspace_smoke_and_sandbox_rejection(tmp_pa
     assert envelope["operation"] == "quick-test.replay"
     assert envelope["status"] == "success"
     assert envelope["result"]["platform"] == "macos"
-    assert envelope["result"]["resolved_target"]["bundle_id"] == "com.apple.Notes"
-    assert Path(envelope["result"]["report_path"]).is_file()
-    assert Path(envelope["result"]["execution_result_path"]).is_file()
+    assert envelope["result"]["total"] == 1
+    assert envelope["result"]["passed"] == 1
+    assert envelope["result"]["cases"][0]["resolved_target"]["bundle_id"] == "com.apple.Notes"
+    assert Path(envelope["result"]["cases"][0]["report_path"]).is_file()
+    assert Path(envelope["result"]["cases"][0]["execution_result_path"]).is_file()
     assert not (isolated_dir / ".fsq").exists()
 
     # --sandbox wsb on Windows Case now delegates to Windows Sandbox runner (quick_test_replay)
@@ -537,8 +539,8 @@ def test_replay_quick_test_event_sink_and_cli_jsonl_progress(tmp_path: Path, mon
     # CLI --output jsonl emits event records followed by a single terminal result record (no duplicate events)
     monkeypatch.chdir(work_dir)
     monkeypatch.setattr(
-        "fsq_agent.adapters.cli._main.replay_quick_test",
-        lambda req, *, event_sink=None: (
+        "fsq_agent.application._quick_test_replay.replay_quick_test",
+        lambda req, *, event_sink=None, visual_assertion_policy_resolver=None: (
             (event_sink({"phase": "preparing", "message": "Preparing..."}) if event_sink else None),
             (event_sink({"phase": "running", "event_type": "step_start", "step_id": "step-1"}) if event_sink else None),
             (event_sink({"phase": "finalizing", "run_id": res.run_id, "status": "success", "message": "Finalizing..."}) if event_sink else None),
@@ -550,11 +552,16 @@ def test_replay_quick_test_event_sink_and_cli_jsonl_progress(tmp_path: Path, mon
     records = [json.loads(line) for line in cli_res.output.splitlines() if line.strip()]
     event_records = [rec for rec in records if rec["type"] == "event"]
     result_records = [rec for rec in records if rec["type"] == "result"]
-    assert len(event_records) == 3
-    assert [rec["event"]["phase"] for rec in event_records] == ["preparing", "running", "finalizing"]
+    phases = [rec["event"]["phase"] for rec in event_records]
+    assert phases[0] == "suite_preparing"
+    assert "suite_case_started" in phases
+    assert "preparing" in phases
+    assert "running" in phases
+    assert "finalizing" in phases
+    assert "suite_case_completed" in phases
+    assert phases[-1] == "suite_finalizing"
     assert len(result_records) == 1
     assert records[-1]["type"] == "result"
-
 
 def test_cli_quick_test_replay_wsb_forwards_app_source_from_project_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from fsq_agent.adapters.cli._windows_sandbox import SandboxExecutionOutcome

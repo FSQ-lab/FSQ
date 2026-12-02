@@ -115,7 +115,7 @@ Remove credentials, personal data, private URLs, paths, and device identifiers f
 
 ## Documentation
 
-[CLI reference](docs/cli-reference.md) · [Case format](docs/case-format.md) · [Advanced Codex compatibility](docs/codex-integration.md)
+[CLI reference](docs/cli-reference.md) · [Case format](docs/case-format.md)
 
 ## License
 

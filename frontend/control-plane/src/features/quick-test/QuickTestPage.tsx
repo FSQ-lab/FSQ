@@ -37,6 +37,27 @@ function shellQuote(value: string): string {
   return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
+function renderSavedBannerMessage(savedBanner: QuickTestSaveCaseResponse) {
+  if (savedBanner.path) {
+    const idx = savedBanner.message.indexOf(savedBanner.path);
+    if (idx !== -1) {
+      return (
+        <>
+          {savedBanner.message.slice(0, idx)}
+          <code>{savedBanner.path}</code>
+          {savedBanner.message.slice(idx + savedBanner.path.length)}
+        </>
+      );
+    }
+    return (
+      <>
+        {savedBanner.message} <code>{savedBanner.path}</code>
+      </>
+    );
+  }
+  return savedBanner.message;
+}
+
 export function QuickTestPage({
   active,
   pendingReplay = null,
@@ -120,23 +141,38 @@ export function QuickTestPage({
     ? 'Save this Case first to run an independent strict replay.'
     : null;
 
-  const specPreview = {
-    schemaVersion: 'fsq.quick-test/v1',
+  const targetSpec: Record<string, unknown> = {};
+  if (test.platform === 'windows' && test.effectiveWindowsApp) {
+    if (test.windowsPreset === 'custom') {
+      targetSpec.app_path = test.effectiveWindowsApp;
+    } else {
+      targetSpec.app_id = test.effectiveWindowsApp;
+    }
+  }
+  if (test.targetNeeded && test.targetId) {
+    targetSpec.device_id = test.targetId;
+  }
+
+  const specPreview: Record<string, unknown> = {
     platform: test.platform || 'windows',
     goal: test.goal.trim() || '<goal>',
-    ...(test.targetNeeded && test.targetId ? { targetId: test.targetId } : {}),
-    ...(test.effectiveWindowsApp ? { app: test.effectiveWindowsApp } : {}),
-    ...(test.effectiveSandbox ? { sandbox: { provider: 'wsb' } } : {}),
+    ...(Object.keys(targetSpec).length > 0 ? { target: targetSpec } : {}),
+    ...(test.platform === 'windows' && test.windowsSandbox && test.hostWindowsReady
+      ? { sandbox: { backend: 'wsb' } }
+      : {}),
   };
 
-  const cliParts = ['fsq', 'quick-test', 'run'];
-  if (test.platform) cliParts.push('--platform', test.platform);
+  const cliParts = ['fsq', 'quick-test', 'run', '--platform', test.platform || 'windows'];
   if (test.targetNeeded && test.targetId) {
-    cliParts.push(test.platform === 'web' ? '--browser' : '--device', shellQuote(test.targetId));
+    cliParts.push('--target-id', shellQuote(test.targetId));
   }
-  if (test.effectiveWindowsApp) cliParts.push('--app', shellQuote(test.effectiveWindowsApp));
-  if (test.effectiveSandbox) cliParts.push('--sandbox', 'wsb');
-  cliParts.push(shellQuote(test.goal.trim() || 'Describe your test goal'));
+  if (test.effectiveWindowsApp) {
+    cliParts.push('--app', shellQuote(test.effectiveWindowsApp));
+  }
+  if (test.platform === 'windows' && test.windowsSandbox && test.hostWindowsReady) {
+    cliParts.push('--sandbox', 'wsb');
+  }
+  cliParts.push('--goal', shellQuote(test.goal.trim() || 'Describe your test goal'));
   const cliCommand = cliParts.join(' ');
 
   const copyCli = async () => {
@@ -427,7 +463,7 @@ export function QuickTestPage({
       {savedBanner && (
         <div className="page-notice quick-test-saved-banner" role="status">
           <span>
-            {savedBanner.message} <code>{savedBanner.path}</code>
+            {renderSavedBannerMessage(savedBanner)}
             {savedBanner.projectConfigUpdated ? ' · Updated fsq.yaml defaults.' : ''}
           </span>
           <button className="button button--compact" type="button" onClick={triggerReplay}>

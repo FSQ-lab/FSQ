@@ -16,7 +16,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NoReturn
 from xml.sax.saxutils import escape as _xml_escape
 
 import yaml
@@ -386,8 +386,11 @@ class SandboxCommandSpec:
     non_interactive: bool
     goal: str | None = None
     app: str | None = None
+    app_source: Literal["cli", "project_config"] | None = None
     target_id: str | None = None
     url: str | None = None
+    launch_args: tuple[str, ...] = ()
+    window_title_re: str | None = None
     case_name: str | None = None
     case_path: Path | None = None
     suggest: bool = False
@@ -498,6 +501,18 @@ def execute_in_windows_sandbox(
             site_packages=site_packages_dirs,
             external_case_file=external_case_file,
         )
+        if spec.sandbox_spec is not None and spec.sandbox_spec.setup:
+            _write_sandbox_setup_scripts(staging_dir, spec.sandbox_spec.setup)
+        if spec.kind in {"quick_test_run", "quick_test_replay"} and (spec.launch_args or spec.window_title_re is not None):
+            guest_target_spec: dict[str, object] = {}
+            if spec.launch_args:
+                guest_target_spec["launch_args"] = list(spec.launch_args)
+            if spec.window_title_re is not None:
+                guest_target_spec["window_title_re"] = spec.window_title_re
+            (staging_dir / "_guest_spec.json").write_text(
+                json.dumps({"target": guest_target_spec}, ensure_ascii=False),
+                encoding="utf-8",
+            )
         if original_win_cfg_bytes is not None:
             _rewrite_workspace_config_root_path(win_cfg_path, guest_mount_root)
             rewrote_host_win_cfg = True
@@ -525,6 +540,7 @@ def execute_in_windows_sandbox(
                 sandbox_id=sandbox_id,
                 commands=spec.sandbox_spec.setup,
                 timeout_seconds=spec.sandbox_spec.setup_timeout_seconds,
+                staging_dir=staging_dir,
             )
 
         exec_proc = subprocess.Popen(  # noqa: S603
@@ -553,6 +569,15 @@ def execute_in_windows_sandbox(
             event_callback=event_callback,
             timeout_seconds=timeout_seconds,
         )
+        if (
+            spec.kind == "quick_test_replay"
+            and spec.app_source == "project_config"
+            and isinstance(terminal_record, dict)
+            and isinstance(terminal_record.get("result"), dict)
+            and isinstance(terminal_record["result"].get("resolved_target"), dict)
+            and terminal_record["result"]["resolved_target"].get("source") == "cli"
+        ):
+            terminal_record["result"]["resolved_target"]["source"] = "project_config"
         if spec.kind == "quick_test_run" and spec.save_case is not None and spec.save_case is not False:
             recovered_candidate_bytes = _recover_sandbox_recorded_case_bytes(
                 staging_dir=staging_dir,
@@ -900,6 +925,8 @@ def _build_guest_cli_args(
             args.extend(["--target-id", spec.target_id])
         if spec.url is not None:
             args.extend(["--url", spec.url])
+        if spec.launch_args or spec.window_title_re is not None:
+            args.extend(["--spec", rf"{_GUEST_OUT_DIR}\_guest_spec.json"])
         return None, args
     if spec.kind == "case_create":
         args.extend(["case", "create", "--platform", "windows", "--goal", spec.goal or ""])
@@ -939,6 +966,8 @@ def _build_guest_cli_args(
             args.extend(["--device", spec.target_id])
         if spec.url is not None:
             args.extend(["--url", spec.url])
+        if spec.launch_args or spec.window_title_re is not None:
+            args.extend(["--spec", rf"{_GUEST_OUT_DIR}\_guest_spec.json"])
         return external_case_file, args
 
     args.extend(["case", "test", guest_case_str, "--platform", "windows"])
@@ -1211,12 +1240,76 @@ def _start_sandbox_instance(wsb_executable: Path, *, mounts: Sequence[QuickTestS
     return sandbox_id.strip()
 
 
+def _read_guest_setup_stderr(staging_dir: Path, index: int, host_stderr: str) -> str:
+    stderr_path = staging_dir / f"_setup_stderr_{index}.log"
+    if stderr_path.is_file():
+        text = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+        if text:
+            return text
+    stdout_path = staging_dir / f"_setup_stdout_{index}.log"
+    if stdout_path.is_file():
+        text = stdout_path.read_text(encoding="utf-8", errors="replace").strip()
+        if text:
+            return text
+    return host_stderr
+
+
+def _parse_wsb_raw_exit_code(stdout: str | None) -> int | None:
+    raw = (stdout or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(parsed, dict) and isinstance(parsed.get("ExitCode"), int) and not isinstance(parsed.get("ExitCode"), bool):
+        return int(parsed["ExitCode"])
+    return None
+
+
+def _raise_sandbox_setup_failed(*, index: int, exit_code: int, stderr_raw: str) -> NoReturn:
+    raise ApplicationError(
+        code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
+        category=ApplicationErrorCategory.UNAVAILABLE,
+        message=f"Windows Sandbox setup command #{index + 1} failed with exit code {exit_code}.",
+        action="Fix the failing sandbox.setup command and retry.",
+        details={
+            "stage": "sandbox_setup",
+            "reason": "setup_failed",
+            "command_index": index,
+            "exit_code": exit_code,
+            "stderr_excerpt": sanitize_setup_stderr(stderr_raw),
+            **_exit_code_details("exec", exit_code),
+        },
+    )
+
+
+def _write_sandbox_setup_command_script(staging_dir: Path, index: int, command: str) -> None:
+    (staging_dir / f"_setup_inner_{index}.cmd").write_bytes(f"@echo off\r\n{command}\r\n".encode())
+    wrapper_lines = [
+        "@echo off",
+        rf"cmd.exe /d /c {_GUEST_OUT_DIR}\_setup_inner_{index}.cmd 1>{_GUEST_OUT_DIR}\_setup_stdout_{index}.log 2>{_GUEST_OUT_DIR}\_setup_stderr_{index}.log",
+        'set "__FSQ_RC=%ERRORLEVEL%"',
+        rf"(echo(%__FSQ_RC%) 1>{_GUEST_OUT_DIR}\_setup_rc_{index}.tmp",
+        rf"move /Y {_GUEST_OUT_DIR}\_setup_rc_{index}.tmp {_GUEST_OUT_DIR}\_setup_rc_{index}.txt 1>nul 2>nul",
+        "exit /b %__FSQ_RC%",
+    ]
+    (staging_dir / f"_setup_cmd_{index}.cmd").write_bytes(("\r\n".join(wrapper_lines) + "\r\n").encode())
+
+
+def _write_sandbox_setup_scripts(staging_dir: Path, commands: Sequence[str]) -> None:
+    for index, command in enumerate(commands):
+        _write_sandbox_setup_command_script(staging_dir, index, command)
+
+
 def _run_sandbox_setup_commands(
     wsb_executable: Path,
     *,
     sandbox_id: str,
     commands: Sequence[str],
     timeout_seconds: int,
+    staging_dir: Path | None = None,
+    wait_for_guest_rc: bool | None = None,
 ) -> None:
     """Execute sandbox.setup commands sequentially inside the guest under a total timeout."""
     deadline = time.monotonic() + float(timeout_seconds)
@@ -1235,9 +1328,36 @@ def _run_sandbox_setup_commands(
                     "timeout_seconds": timeout_seconds,
                 },
             )
+        if staging_dir is not None:
+            for stale_name in (
+                f"_setup_rc_{index}.txt",
+                f"_setup_rc_{index}.tmp",
+                f"_setup_stdout_{index}.log",
+                f"_setup_stderr_{index}.log",
+            ):
+                stale_path = staging_dir / stale_name
+                if stale_path.exists():
+                    stale_path.unlink(missing_ok=True)
+            inner_script = staging_dir / f"_setup_inner_{index}.cmd"
+            wrapper_script = staging_dir / f"_setup_cmd_{index}.cmd"
+            if not (inner_script.is_file() and wrapper_script.is_file()):
+                _write_sandbox_setup_command_script(staging_dir, index, command)
+            exec_cmd = [
+                str(wsb_executable),
+                "exec",
+                "--id",
+                sandbox_id,
+                "-r",
+                "ExistingLogin",
+                "-c",
+                rf"cmd.exe /d /c {_GUEST_OUT_DIR}\_setup_cmd_{index}.cmd",
+                "--raw",
+            ]
+        else:
+            exec_cmd = [str(wsb_executable), "exec", "--id", sandbox_id, "-r", "ExistingLogin", "-c", f"cmd.exe /c {command}", "--raw"]
         try:
             completed = subprocess.run(  # noqa: S603
-                [str(wsb_executable), "exec", "--id", sandbox_id, "-r", "ExistingLogin", "-c", f"cmd.exe /c {command}", "--raw"],
+                exec_cmd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1247,6 +1367,8 @@ def _run_sandbox_setup_commands(
             )
         except subprocess.TimeoutExpired as exc:
             stderr_raw = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            if staging_dir is not None:
+                stderr_raw = _read_guest_setup_stderr(staging_dir, index, stderr_raw)
             raise ApplicationError(
                 code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
                 category=ApplicationErrorCategory.UNAVAILABLE,
@@ -1274,20 +1396,58 @@ def _run_sandbox_setup_commands(
                 },
             ) from exc
         if completed.returncode != 0:
-            raise ApplicationError(
-                code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
-                category=ApplicationErrorCategory.UNAVAILABLE,
-                message=f"Windows Sandbox setup command #{index + 1} failed with exit code {completed.returncode}.",
-                action="Fix the failing sandbox.setup command and retry.",
-                details={
-                    "stage": "sandbox_setup",
-                    "reason": "setup_failed",
-                    "command_index": index,
-                    "exit_code": completed.returncode,
-                    "stderr_excerpt": sanitize_setup_stderr(completed.stderr or ""),
-                    **_exit_code_details("exec", completed.returncode),
-                },
-            )
+            stderr_raw = _read_guest_setup_stderr(staging_dir, index, completed.stderr or "") if staging_dir is not None else (completed.stderr or "")
+            _raise_sandbox_setup_failed(index=index, exit_code=completed.returncode, stderr_raw=stderr_raw)
+        raw_json_rc = _parse_wsb_raw_exit_code(completed.stdout)
+        if raw_json_rc is not None:
+            guest_rc = raw_json_rc
+            if staging_dir is not None:
+                rc_path = staging_dir / f"_setup_rc_{index}.txt"
+                if raw_json_rc != 0 and getattr(subprocess.run, "__module__", "") == "subprocess":
+                    flush_deadline = min(deadline, time.monotonic() + 0.5)
+                    for _ in range(10):
+                        if (_read_guest_setup_stderr(staging_dir, index, "") and rc_path.is_file()) or time.monotonic() >= flush_deadline:
+                            break
+                        time.sleep(0.05)
+                if rc_path.is_file():
+                    raw_rc = rc_path.read_text(encoding="utf-8", errors="replace").strip()
+                    try:
+                        guest_rc = int(raw_rc)
+                    except ValueError:
+                        guest_rc = raw_json_rc
+            if guest_rc != 0:
+                guest_stderr = _read_guest_setup_stderr(staging_dir, index, completed.stderr or "") if staging_dir is not None else (completed.stderr or "")
+                _raise_sandbox_setup_failed(index=index, exit_code=guest_rc, stderr_raw=guest_stderr)
+        elif staging_dir is not None:
+            rc_path = staging_dir / f"_setup_rc_{index}.txt"
+            should_poll = wait_for_guest_rc if wait_for_guest_rc is not None else (getattr(subprocess.run, "__module__", "") == "subprocess")
+            if should_poll:
+                while not rc_path.is_file():
+                    if time.monotonic() >= deadline:
+                        guest_stderr = _read_guest_setup_stderr(staging_dir, index, completed.stderr or "")
+                        raise ApplicationError(
+                            code=ApplicationErrorCode.ENVIRONMENT_UNAVAILABLE,
+                            category=ApplicationErrorCategory.UNAVAILABLE,
+                            message=f"Windows Sandbox setup command #{index + 1} timed out after {timeout_seconds}s.",
+                            action="Inspect the failing sandbox.setup command or increase sandbox.setup_timeout_seconds.",
+                            details={
+                                "stage": "sandbox_setup",
+                                "reason": "setup_timeout",
+                                "command_index": index,
+                                "timeout_seconds": timeout_seconds,
+                                "stderr_excerpt": sanitize_setup_stderr(guest_stderr),
+                            },
+                        )
+                    time.sleep(0.05)
+            if rc_path.is_file():
+                raw_rc = rc_path.read_text(encoding="utf-8", errors="replace").strip()
+                try:
+                    guest_rc = int(raw_rc)
+                except ValueError:
+                    guest_rc = -1
+                if guest_rc != 0:
+                    guest_stderr = _read_guest_setup_stderr(staging_dir, index, completed.stderr or "")
+                    _raise_sandbox_setup_failed(index=index, exit_code=guest_rc, stderr_raw=guest_stderr)
 
 
 def strip_sandbox_paths_from_case_yaml(
@@ -1723,6 +1883,7 @@ def _find_sandbox_client_pids() -> set[int]:
 __all__ = [
     "SandboxCommandSpec",
     "SandboxExecutionOutcome",
+    "_is_windows_preset_id",
     "describe_windows_exit_code",
     "ensure_sandbox_platform_supported",
     "execute_in_windows_sandbox",

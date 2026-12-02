@@ -20,31 +20,37 @@ _MAX_SCREENSHOTS = 6
 _MAX_RUNTIME_ERRORS = 12
 
 
-def sanitize_diagnosis_text(text: str, *, secrets: Iterable[str | None] = (), max_chars: int = _MAX_SUMMARY_CHARS) -> str:
+def sanitize_diagnosis_text(
+    text: str,
+    *,
+    secrets: Iterable[str | None] = (),
+    max_chars: int = _MAX_SUMMARY_CHARS,
+    fallback: str = "Quick Test did not pass.",
+) -> str:
     cleaned = _safe_text(str(text or ""), tuple(secrets))
     cleaned = "".join(ch if (ord(ch) >= 32 or ch in ("\n", "\t")) and ord(ch) != 127 else " " for ch in cleaned).strip()
     if len(cleaned) > max_chars:
         cleaned = cleaned[: max_chars - 3].rstrip() + "..."
-    return cleaned or "Quick Test did not pass."
+    return cleaned if cleaned else fallback
 
 
 def _sanitize_runtime_error_entry(entry: Mapping[str, Any], *, secrets: tuple[str | None, ...]) -> dict[str, Any]:
     safe_obj = RunLifecycleService.safe_value(dict(entry), secrets)
     safe_obj = _safe_encoded_values(safe_obj, secrets)
     if not isinstance(safe_obj, dict):
-        return {"message": sanitize_diagnosis_text(str(safe_obj), secrets=secrets, max_chars=512)}
+        return {"message": sanitize_diagnosis_text(str(safe_obj), secrets=secrets, max_chars=512, fallback="")}
     bounded: dict[str, Any] = {}
     for key, value in list(safe_obj.items())[:16]:
         if isinstance(value, str):
-            bounded[str(key)] = sanitize_diagnosis_text(value, secrets=secrets, max_chars=512)
+            bounded[str(key)] = sanitize_diagnosis_text(value, secrets=secrets, max_chars=512, fallback="")
         elif isinstance(value, (int, float, bool)) or value is None:
             bounded[str(key)] = value
         elif isinstance(value, list):
-            bounded[str(key)] = [sanitize_diagnosis_text(str(item), secrets=secrets, max_chars=256) if isinstance(item, str) else item for item in value[:8]]
+            bounded[str(key)] = [sanitize_diagnosis_text(str(item), secrets=secrets, max_chars=256, fallback="") if isinstance(item, str) else item for item in value[:8]]
         elif isinstance(value, dict):
-            bounded[str(key)] = {str(k): sanitize_diagnosis_text(str(v), secrets=secrets, max_chars=256) if isinstance(v, str) else v for k, v in list(value.items())[:8]}
+            bounded[str(key)] = {str(k): sanitize_diagnosis_text(str(v), secrets=secrets, max_chars=256, fallback="") if isinstance(v, str) else v for k, v in list(value.items())[:8]}
         else:
-            bounded[str(key)] = sanitize_diagnosis_text(str(value), secrets=secrets, max_chars=256)
+            bounded[str(key)] = sanitize_diagnosis_text(str(value), secrets=secrets, max_chars=256, fallback="")
     return bounded
 
 
@@ -65,23 +71,63 @@ def _extract_run_artifacts_facts(
         except (OSError, ValueError):
             raw_exec = None
         if isinstance(raw_exec, dict):
+            primary_failure = raw_exec.get("primary_failure") if isinstance(raw_exec.get("primary_failure"), dict) else None
             cat = raw_exec.get("failure_category") or raw_exec.get("error_category")
             if isinstance(cat, str) and cat.strip():
                 failure_category = cat.strip()[:128]
+            elif primary_failure is not None and isinstance(primary_failure.get("category"), str) and primary_failure["category"].strip():
+                failure_category = primary_failure["category"].strip()[:128]
             steps = raw_exec.get("steps")
             if isinstance(steps, list):
                 for idx, step in enumerate(steps):
                     if not isinstance(step, dict):
                         continue
+                    source_ref = step.get("source_ref")
+                    ref_step_idx = source_ref.get("step_index") if isinstance(source_ref, dict) else None
+                    raw_step_idx = step.get("index")
+                    if isinstance(ref_step_idx, int) and not isinstance(ref_step_idx, bool) and ref_step_idx >= 0:
+                        step_num = ref_step_idx + 1
+                    elif isinstance(raw_step_idx, int) and not isinstance(raw_step_idx, bool) and raw_step_idx >= 0:
+                        step_num = raw_step_idx + 1
+                    else:
+                        step_num = idx + 1
                     step_status = str(step.get("status") or "").lower()
-                    if step_status in {"failed", "error", "inconclusive", "timeout"}:
+                    if step_status in {"failed", "error", "inconclusive", "blocked", "timeout"}:
                         if failed_step is None:
-                            step_index = step.get("index")
-                            failed_step = step_index if isinstance(step_index, int) and step_index >= 0 else idx
-                        err_entry: dict[str, Any] = {"step": failed_step, "status": step_status}
-                        for key in ("action", "capability", "error", "error_code", "message", "reason"):
-                            if step.get(key) is not None:
-                                err_entry[key] = step[key]
+                            failed_step = step_num
+                        step_cat = step.get("failure_category")
+                        if failure_category is None and isinstance(step_cat, str) and step_cat.strip():
+                            failure_category = step_cat.strip()[:128]
+                        err_entry: dict[str, Any] = {
+                            "step": step_num,
+                            "status": step_status,
+                            **{
+                                dest_key: candidate_val
+                                for dest_key, candidate_val in (
+                                    ("step_id", step.get("step_id")),
+                                    ("action", step.get("action_name") or step.get("action")),
+                                    ("capability", step.get("capability")),
+                                    ("failure_category", step_cat),
+                                    ("error_code", step.get("error_code")),
+                                )
+                                if candidate_val is not None and candidate_val != ""
+                            },
+                        }
+                        msg_val = step.get("error_message") or step.get("message") or step.get("error")
+                        if not msg_val and isinstance(step.get("phase_reports"), list):
+                            for pr in step["phase_reports"]:
+                                if isinstance(pr, dict):
+                                    pr_msg = pr.get("error_message") or pr.get("message")
+                                    if pr_msg:
+                                        msg_val = pr_msg
+                                        break
+                        if not msg_val and primary_failure is not None and primary_failure.get("step_id") == step.get("step_id"):
+                            msg_val = primary_failure.get("message")
+                        if msg_val is not None and msg_val != "":
+                            err_entry["message"] = msg_val
+                        reason_val = step.get("reason") or step.get("skip_reason")
+                        if reason_val is not None and reason_val != "":
+                            err_entry["reason"] = reason_val
                         runtime_errors.append(_sanitize_runtime_error_entry(err_entry, secrets=secrets))
                         if len(runtime_errors) >= _MAX_RUNTIME_ERRORS:
                             break
@@ -94,6 +140,15 @@ def _extract_run_artifacts_facts(
                         runtime_errors.append(_sanitize_runtime_error_entry(err, secrets=secrets))
                     elif isinstance(err, str) and err.strip():
                         runtime_errors.append({"message": sanitize_diagnosis_text(err, secrets=secrets, max_chars=512)})
+            if not runtime_errors and primary_failure is not None and (primary_failure.get("message") or primary_failure.get("category")):
+                pf_entry: dict[str, Any] = {}
+                if primary_failure.get("step_id"):
+                    pf_entry["step_id"] = primary_failure["step_id"]
+                if primary_failure.get("category"):
+                    pf_entry["failure_category"] = primary_failure["category"]
+                if primary_failure.get("message"):
+                    pf_entry["message"] = primary_failure["message"]
+                runtime_errors.append(_sanitize_runtime_error_entry(pf_entry, secrets=secrets))
 
     if evidence_manifest_path is not None and evidence_manifest_path.is_file():
         run_dir = evidence_manifest_path.parent
@@ -219,10 +274,12 @@ def build_quick_test_error_diagnosis(
 
     repro_path = details.get("candidate_case_path") or details.get("repro_case_path")
     report_path = details.get("report_path")
+    raw_failed_step = details.get("failed_step")
+    failed_step = raw_failed_step if isinstance(raw_failed_step, int) and not isinstance(raw_failed_step, bool) and raw_failed_step >= 1 else None
     return QuickTestDiagnosis(
         stage=stage,
         failure_category=error.code.value[:128],
-        failed_step=details.get("failed_step") if isinstance(details.get("failed_step"), int) and details["failed_step"] >= 0 else None,
+        failed_step=failed_step,
         summary=sanitize_diagnosis_text(error.message, secrets=secret_tuple),
         key_screenshots=[],
         runtime_errors=[_sanitize_runtime_error_entry(runtime_error, secrets=secret_tuple)],

@@ -34,6 +34,16 @@ function needsTarget(platform: QuickTestPlatformId | ''): platform is 'android' 
   return platform === 'android' || platform === 'ios' || platform === 'web';
 }
 
+function isWindowsHostConfigurationReady(data: QuickTestContext | null): boolean {
+  return Boolean(
+    data
+    && data.platform === 'windows'
+    && data.diagnostics
+    && data.diagnostics.checks.configuration.status !== 'error'
+    && data.diagnostics.checks.configuration.status !== 'unavailable',
+  );
+}
+
 export interface QuickTestComparison {
   exploreDurationMs: number;
   replayDurationMs: number;
@@ -54,6 +64,8 @@ export function useQuickTest(active: boolean) {
   const contextController = useRef<AbortController | null>(null);
   const [goal, setGoal] = useState('');
   const [context, setContext] = useState<QuickTestContext | null>(null);
+  const [contextLoading, setContextLoading] = useState(false);
+  const [windowsHostReadyCache, setWindowsHostReadyCache] = useState(false);
   const [choices, setChoices] = useState<QuickTestContext['choices']>([]);
   const [contextError, setContextError] = useState<ApiErrorBody | null>(null);
   const [revision, setRevision] = useState(0);
@@ -90,11 +102,11 @@ export function useQuickTest(active: boolean) {
         : windowsPreset
     : undefined;
 
-  const hostWindowsReady = platform === 'windows'
-    && context?.platform === 'windows'
-    && Boolean(context.diagnostics)
-    && context.diagnostics?.checks.configuration.status !== 'error'
-    && context.diagnostics?.checks.configuration.status !== 'unavailable';
+  const hostWindowsReady = platform === 'windows' && (
+    context?.platform === 'windows'
+      ? isWindowsHostConfigurationReady(context)
+      : windowsHostReadyCache
+  );
 
   const effectiveSandbox: 'wsb' | undefined = platform === 'windows' && windowsSandbox && hostWindowsReady ? 'wsb' : undefined;
 
@@ -108,6 +120,7 @@ export function useQuickTest(active: boolean) {
       if (data.activeTask?.workflow === 'quick-test' && data.activeTask.requestId !== requestRef.current) {
         if (needsTarget(data.activeTask.platform)) contextController.current?.abort();
         ++contextGeneration.current;
+        if (data.activeTask.platform !== 'windows') setWindowsHostReadyCache(false);
         setRestoredRequest(data.activeTask.requestId);
         setRequestId(data.activeTask.requestId);
         setPlatform(data.activeTask.platform);
@@ -132,13 +145,18 @@ export function useQuickTest(active: boolean) {
   }
 
   useEffect(() => {
-    if (!platform || locked || !active) return;
+    if (platform !== 'windows') setWindowsHostReadyCache(false);
+    if (!platform || locked || !active) {
+      setContextLoading(false);
+      return;
+    }
     const controller = new AbortController();
     contextController.current = controller;
     const generation = ++contextGeneration.current;
     const applies = () => !controller.signal.aborted && (!targetNeeded || (generation === contextGeneration.current && !startLock.current));
     setContext(null);
     setContextError(null);
+    setContextLoading(true);
     const contextPromise = platform === 'windows' && windowsSandbox
       ? controlPlaneClient.quickTestContext(platform, targetId || undefined, controller.signal, 'wsb')
       : controlPlaneClient.quickTestContext(platform, targetId || undefined, controller.signal);
@@ -146,10 +164,12 @@ export function useQuickTest(active: boolean) {
       if (!applies()) return;
       const expectedTarget = targetNeeded ? targetId || null : null;
       if (data.platform !== platform || data.targetId !== expectedTarget) {
+        setContextLoading(false);
         setContextError({ code: 'context_mismatch', message: 'Environment checks do not match the selected platform or target.', action: 'Recheck environment.' });
         return;
       }
       if (targetNeeded && data.choices.some(choice => !choice.id.trim())) {
+        setContextLoading(false);
         setContextError({ code: 'invalid_response', message: 'The Control Plane server returned an invalid response.', action: 'Recheck environment.' });
         return;
       }
@@ -163,12 +183,21 @@ export function useQuickTest(active: boolean) {
           return;
         }
       }
+      if (data.platform === 'windows') {
+        setWindowsHostReadyCache(isWindowsHostConfigurationReady(data));
+      }
       setContext(data);
-    }).catch(caught => { if (applies()) setContextError(toApiError(caught)); });
+      setContextLoading(false);
+    }).catch(caught => {
+      if (applies()) {
+        setContextLoading(false);
+        setContextError(toApiError(caught));
+      }
+    });
     return () => controller.abort();
   }, [platform, targetId, targetNeeded, hasDeviceSelection, windowsSandbox, revision, locked, active]);
 
-  const matchingContext = context?.platform === platform && context.targetId === (targetId || null);
+  const matchingContext = !contextLoading && context?.platform === platform && context.targetId === (targetId || null);
   const validTarget = !targetNeeded || Boolean(targetId && context?.choices.some(choice => choice.id === targetId && choice.selectable && choice.status === 'ready'));
   const blockedDeviceDiagnosis = context?.platform === 'android' && context.diagnostics?.checks.configuration.status === 'error' ? context.diagnostics : null;
   const deviceSelectionStatus = targetNeeded && targetId && !locked
@@ -284,11 +313,20 @@ export function useQuickTest(active: boolean) {
     pendingGoal,
     windowsPreset, setWindowsPreset,
     customExePath, setCustomExePath,
-    windowsSandbox, setWindowsSandbox,
+    windowsSandbox,
+    setWindowsSandbox: (checked: boolean) => {
+      if (locked || startLock.current || checked === windowsSandbox) return;
+      contextController.current?.abort();
+      ++contextGeneration.current;
+      setWindowsSandbox(checked);
+      setContext(null);
+      setContextError(null);
+      setContextLoading(Boolean(platform && active));
+    },
     hostWindowsReady, effectiveWindowsApp, effectiveSandbox,
     lastSavedCasePath, setLastSavedCasePath,
     comparison,
-    checkingContext: Boolean(platform && !context && !contextError && !locked && active),
+    checkingContext: Boolean(platform && (contextLoading || !context) && !contextError && !locked && active),
     deviceSelectionStatus, targetNeeded, hasDeviceSelection,
     foreign, canStart, blockedReason, preparationFailed,
     error: identityError ?? error ?? snapshot?.error ?? bootstrapError ?? contextError ?? streamError,
@@ -297,6 +335,7 @@ export function useQuickTest(active: boolean) {
       if (needsTarget(value) && value !== platform) contextController.current?.abort();
       ++contextGeneration.current;
       selectionCleared.current = false;
+      if (value !== 'windows') setWindowsHostReadyCache(false);
       setPlatform(value); setTargetId(''); setContext(null); setChoices([]);
     },
     setTargetId: (value: string) => {

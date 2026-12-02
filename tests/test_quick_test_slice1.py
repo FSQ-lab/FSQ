@@ -20,6 +20,7 @@ from fsq_agent.agent_engine import EngineError, ModelResult
 from fsq_agent.ai_services import QuickTestCaseNameSuggestion, QuickTestCaseNamingAnalyzer
 from fsq_agent.application import (
     ApplicationError,
+    ApplicationErrorCategory,
     ApplicationErrorCode,
     QuickTestChoice,
     QuickTestContextResult,
@@ -571,15 +572,55 @@ def test_cli_quick_test_run_exits_case_failed_on_save_failure(monkeypatch: pytes
         return SimpleNamespace(
             status="success",
             save_case_outcome=outcome,
-            model_dump=lambda **_k: {"status": "success", "run_id": "r-1", "save_case_outcome": outcome},
+            model_dump=lambda **_k: {"status": "success", "run_id": "r-1", "save_case_outcome": outcome, "summary": "Passed"},
         )
 
     monkeypatch.setattr("fsq_agent.adapters.cli._main.run_quick_test", fake_run)
-    result = CliRunner().invoke(
-        main,
-        ["--output", "json", "--non-interactive", "quick-test", "run", "--platform", "windows", "--goal", "Check", "--save", "settings/dark-mode"],
+    for out_mode in ("json", "jsonl"):
+        result = CliRunner().invoke(
+            main,
+            ["--output", out_mode, "--non-interactive", "quick-test", "run", "--platform", "windows", "--goal", "Check", "--save", "settings/dark-mode"],
+        )
+        assert result.exit_code == 1, result.output
+        records = [json.loads(line) for line in result.output.splitlines() if line.strip()]
+        terminal = records[-1]
+        assert terminal["type"] == "result"
+        assert terminal["status"] == "failed"
+        assert terminal["result"]["status"] == "success"
+        assert terminal["result"]["save_case_outcome"] == outcome
+
+    # WSB host-side save promotion failure also sets outer envelope status="failed" while keeping result.status="success"
+    from fsq_agent.adapters.cli._windows_sandbox import SandboxExecutionOutcome
+
+    existing_dest = tmp_path / "fsq-tests" / "windows" / "settings" / "dark-mode.fsq.yaml"
+    existing_dest.parent.mkdir(parents=True, exist_ok=True)
+    existing_dest.write_text(
+        "schemaVersion: fsq.ai-test/v1\nname: dark-mode\nplatform: windows\n---\n- waitMs:\n    duration_ms: 999\n",
+        encoding="utf-8",
     )
-    assert result.exit_code == 1, result.output
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._main.execute_in_windows_sandbox",
+        lambda *_a, **_kw: SandboxExecutionOutcome(
+            exit_code=0,
+            terminal_record={
+                "type": "result",
+                "status": "success",
+                "result": {"status": "success", "run_id": "wsb-r-1", "summary": "Passed", "recording_draft": False, "warnings": []},
+            },
+            stderr_text="",
+            recovered_candidate_bytes=b"schemaVersion: fsq.ai-test/v1\nname: dark-mode\nplatform: windows\n---\n- waitMs:\n    duration_ms: 100\n",
+        ),
+    )
+    wsb_conflict = CliRunner().invoke(
+        main,
+        ["--output", "json", "--non-interactive", "quick-test", "run", "--platform", "windows", "--sandbox", "wsb", "--goal", "Check", "--save", "settings/dark-mode"],
+    )
+    assert wsb_conflict.exit_code == 1, wsb_conflict.output
+    wsb_env = json.loads(wsb_conflict.output)
+    assert wsb_env["type"] == "result"
+    assert wsb_env["status"] == "failed"
+    assert wsb_env["result"]["status"] == "success"
+    assert wsb_env["result"]["save_case_outcome"] == "conflict"
 
 
 def test_cli_quick_test_run_delegates_app_and_save_with_wsb_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -698,3 +739,84 @@ def test_prepare_quick_test_uses_fsq_yaml_web_url_and_target_id_precedence(tmp_p
         )
     assert seen_requests[-1].url == "https://from-cli.example"
     assert seen_requests[-1].target_id == "chrome"
+
+
+def test_prepare_quick_test_windows_launch_args_and_window_title_re_and_rejections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    repo = tmp_path / "win-repo"
+    repo.mkdir()
+    exe = repo / "app.exe"
+    exe.write_bytes(b"MZ")
+
+    fake_settings = Settings()
+    fake_settings.harness.platform = "windows"
+    fake_settings.workspace.root_dir = tmp_path / "qt-ws"
+
+    validated_snapshots: list[tuple[list[str], str | None]] = []
+
+    monkeypatch.setattr("fsq_agent.application._quick_test.load_platform_settings", lambda *_a, **_kw: fake_settings.model_copy(deep=True))
+    monkeypatch.setattr("fsq_agent.application._quick_test._context", lambda *_a, **_kw: SimpleNamespace(can_start=True, choices=(), checks=()))
+    monkeypatch.setattr(
+        "fsq_agent.application._quick_test.validate_runtime_settings",
+        lambda s: validated_snapshots.append((list(s.harness.windows.launch_args), s.harness.windows.window_title_re)),
+    )
+    monkeypatch.setattr("fsq_agent.application._quick_test.PlatformRuntimeService.check_target_availability", lambda *_a, **_kw: (True, "ok", ""))
+    monkeypatch.setattr(
+        "fsq_agent.application._quick_test._load_workspace_settings",
+        lambda *_a, **_kw: ("quick-test", "rev-1", fake_settings.model_copy(deep=True)),
+    )
+
+    prepared = prepare_quick_test(
+        QuickTestPrepareRequest(
+            platform="windows",
+            goal="Open custom profile",
+            app="app.exe",
+            project_directory=repo,
+            launch_args=["--user-data-dir=C:\\temp\\p 1", "--no-first-run"],
+            window_title_re="^Custom Window.*",
+        )
+    )
+    assert isinstance(prepared.target, WindowsWorkspaceTarget)
+    assert prepared.target.window_title_re == "^Custom Window.*"
+    assert prepared.target.launch_args == subprocess.list2cmdline(["--user-data-dir=C:\\temp\\p 1", "--no-first-run"])
+    assert validated_snapshots[-1] == (["--user-data-dir=C:\\temp\\p 1", "--no-first-run"], "^Custom Window.*")
+    assert prepared.settings.harness.windows.launch_args == ["--user-data-dir=C:\\temp\\p 1", "--no-first-run"]
+    assert prepared.settings.harness.windows.window_title_re == "^Custom Window.*"
+
+    # Non-Windows platform rejects launch_args and window_title_re with CASE_INVALID
+    with pytest.raises(ApplicationError) as non_win_args:
+        prepare_quick_test(
+            QuickTestPrepareRequest(
+                platform="macos",
+                goal="Open Calculator",
+                launch_args=["--flag"],
+            )
+        )
+    assert non_win_args.value.code == ApplicationErrorCode.CASE_INVALID
+    assert non_win_args.value.category == ApplicationErrorCategory.REQUEST_VALIDATION
+
+    with pytest.raises(ApplicationError) as non_win_title:
+        prepare_quick_test(
+            QuickTestPrepareRequest(
+                platform="web",
+                goal="Open site",
+                window_title_re=".*Site.*",
+            )
+        )
+    assert non_win_title.value.code == ApplicationErrorCode.CASE_INVALID
+    assert non_win_title.value.category == ApplicationErrorCategory.REQUEST_VALIDATION
+
+    # Invalid window_title_re regex raises CASE_INVALID
+    with pytest.raises(ApplicationError) as bad_re:
+        prepare_quick_test(
+            QuickTestPrepareRequest(
+                platform="windows",
+                goal="Open custom profile",
+                app="app.exe",
+                project_directory=repo,
+                window_title_re="[unclosed",
+            )
+        )
+    assert bad_re.value.code == ApplicationErrorCode.CASE_INVALID
+    assert bad_re.value.category == ApplicationErrorCategory.REQUEST_VALIDATION

@@ -89,6 +89,8 @@ class QuickTestPrepareRequest(_QuickTestBaseRequest):
     goal: str = Field(strict=True, min_length=1, max_length=16000)
     app: str | None = Field(default=None, strict=True, min_length=1, max_length=2048)
     url: str | None = Field(default=None, strict=True, min_length=1)
+    launch_args: list[str] = Field(default_factory=list, max_length=64)
+    window_title_re: str | None = Field(default=None, strict=True, min_length=1, max_length=512)
     project_directory: Path | None = None
     save_case: str | bool | None = None
 
@@ -99,15 +101,25 @@ class QuickTestPrepareRequest(_QuickTestBaseRequest):
             raise ValueError("A current goal is required.")
         return value.strip()
 
-    @field_validator("app")
+    @field_validator("app", "window_title_re")
     @classmethod
     def nonblank_app(cls, value):
         if value is None:
             return None
         stripped = value.strip()
         if not stripped or any(ord(char) < 32 or ord(char) == 127 for char in stripped):
-            raise ValueError("Explicit --app value must be non-blank without control characters.")
+            raise ValueError("Explicit target option value must be non-blank without control characters.")
         return stripped
+
+    @field_validator("launch_args")
+    @classmethod
+    def validate_launch_args(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or any(ord(char) < 32 or ord(char) == 127 for char in item):
+                raise ValueError("launch_args entries must be strings without control characters.")
+            cleaned.append(item)
+        return cleaned
 
     @field_validator("save_case")
     @classmethod
@@ -207,9 +219,11 @@ class QuickTestReplayRequest(BaseModel):
     app: str | None = Field(default=None, strict=True, min_length=1, max_length=2048)
     device: str | None = Field(default=None, strict=True, min_length=1, max_length=256)
     url: str | None = Field(default=None, strict=True, min_length=1)
+    launch_args: list[str] = Field(default_factory=list, max_length=64)
+    window_title_re: str | None = Field(default=None, strict=True, min_length=1, max_length=512)
     user_config_root: Path | None = None
 
-    @field_validator("app", "device")
+    @field_validator("app", "device", "window_title_re")
     @classmethod
     def nonblank_safe_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -218,6 +232,16 @@ class QuickTestReplayRequest(BaseModel):
         if not stripped or any(ord(char) < 32 or ord(char) == 127 for char in stripped):
             raise ValueError("Option value must be non-blank without control characters.")
         return stripped
+
+    @field_validator("launch_args")
+    @classmethod
+    def safe_launch_args(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or any(ord(char) < 32 or ord(char) == 127 for char in item):
+                raise ValueError("launch_args entries must be strings without control characters.")
+            cleaned.append(item)
+        return cleaned
 
 
 class QuickTestReplayResult(BaseModel):
@@ -364,7 +388,7 @@ class QuickTestDiagnosis(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     stage: QuickTestDiagnosisStage
     failure_category: str = Field(strict=True, min_length=1, max_length=128)
-    failed_step: int | None = Field(default=None, ge=0)
+    failed_step: int | None = Field(default=None, strict=True, ge=1)
     summary: str = Field(strict=True, min_length=1, max_length=2048)
     key_screenshots: list[str] = Field(default_factory=list, max_length=16)
     runtime_errors: list[dict[str, Any]] = Field(default_factory=list, max_length=32)

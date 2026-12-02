@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EntryApp } from '../../app/EntryApp';
 
@@ -300,7 +300,11 @@ describe('Quick Test Slice 4 UI', () => {
 
     // Advanced Spec & CLI Preview
     fireEvent.click(screen.getByRole('button', { name: /Advanced: Spec & CLI Preview/i }));
-    expect(await screen.findByText(/fsq quick-test run --platform windows --app edge-canary --sandbox wsb/i)).toBeTruthy();
+    expect(
+      await screen.findByText(
+        'fsq quick-test run --platform windows --app edge-canary --sandbox wsb --goal "Open Edge Canary and check settings"',
+      ),
+    ).toBeTruthy();
 
     // Start Quick Test
     const startBtn = screen.getByRole('button', { name: 'Start Quick Test' });
@@ -366,5 +370,310 @@ describe('Quick Test Slice 4 UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Cases' }));
     expect(await screen.findByText('Project Cases')).toBeTruthy();
     expect(await screen.findByLabelText('Saved Case YAML')).toBeTruthy();
+  });
+
+  it('F-07: emits valid fsq quick-test run CLI flags and strict QuickTestSpec JSON across presets, custom exe, and web/mobile targets', async () => {
+    window.location.hash = '#quick-test';
+    vi.stubGlobal('EventSource', FakeEventSource);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/control-plane/bootstrap') {
+        return jsonResponse({
+          apiVersion: '1.0',
+          platforms: [
+            { id: 'android', label: 'Android' },
+            { id: 'web', label: 'Web' },
+            { id: 'windows', label: 'Windows' },
+            { id: 'macos', label: 'macOS' },
+          ],
+          quickTestPlatforms: [
+            { id: 'android', label: 'Android' },
+            { id: 'web', label: 'Web' },
+            { id: 'windows', label: 'Windows' },
+            { id: 'macos', label: 'macOS' },
+          ],
+          busy: false,
+          activeTask: null,
+        });
+      }
+      if (url.pathname === '/api/control-plane/quick-test/context') {
+        const platform = url.searchParams.get('platform') ?? 'windows';
+        const targetId = url.searchParams.get('targetId');
+        if (platform === 'windows') {
+          return jsonResponse(windowsContext(true));
+        }
+        const base = windowsContext(Boolean(targetId));
+        const choiceId = platform === 'web' ? 'msedge' : 'emulator-5554';
+        const choiceLabel = platform === 'web' ? 'Microsoft Edge' : 'Pixel 8';
+        return jsonResponse({
+          ...base,
+          platform,
+          targetId: targetId ?? null,
+          choices: [{ id: choiceId, label: choiceLabel, selectable: true, status: 'ready' }],
+          diagnostics: {
+            ...base.diagnostics,
+            platformId: platform,
+            ...(platform === 'android' ? { targetId: targetId ?? null } : {}),
+          },
+          canStart: Boolean(targetId),
+        });
+      }
+      return jsonResponse({}, 404);
+    }));
+
+    const { container } = render(<EntryApp />);
+
+    const platformSelect = await screen.findByLabelText('Platform');
+    fireEvent.click(screen.getByRole('button', { name: /Advanced: Spec & CLI Preview/i }));
+
+    const getPreviewBlocks = () => {
+      const blocks = container.querySelectorAll('#quick-test-advanced-panel pre code');
+      expect(blocks.length).toBe(2);
+      return {
+        cli: blocks[0].textContent ?? '',
+        specText: blocks[1].textContent ?? '',
+        spec: JSON.parse(blocks[1].textContent ?? '{}') as Record<string, unknown>,
+      };
+    };
+
+    // Initial unselected platform defaults preview to windows with --goal and strict QuickTestSpec
+    expect(getPreviewBlocks().cli).toBe('fsq quick-test run --platform windows --goal "Describe your test goal"');
+    expect(getPreviewBlocks().spec).toEqual({
+      platform: 'windows',
+      goal: '<goal>',
+    });
+
+    // Windows preset + WSB
+    fireEvent.change(platformSelect, { target: { value: 'windows' } });
+    const wsbCheckbox = await screen.findByLabelText(/Run inside Windows Sandbox/i);
+    await waitFor(() => expect((wsbCheckbox as HTMLInputElement).disabled).toBe(false));
+    fireEvent.change(screen.getByLabelText('Target preset'), { target: { value: 'edge-canary' } });
+    fireEvent.click(wsbCheckbox);
+    fireEvent.change(screen.getByLabelText('What do you want to test?'), {
+      target: { value: 'Open Edge Canary and check version' },
+    });
+
+    await waitFor(() => {
+      const preview = getPreviewBlocks();
+      expect(preview.cli).toBe(
+        'fsq quick-test run --platform windows --app edge-canary --sandbox wsb --goal "Open Edge Canary and check version"',
+      );
+      expect(preview.spec).toEqual({
+        platform: 'windows',
+        goal: 'Open Edge Canary and check version',
+        target: { app_id: 'edge-canary' },
+        sandbox: { backend: 'wsb' },
+      });
+      expect(preview.specText).not.toContain('schemaVersion');
+      expect(preview.specText).not.toContain('"provider"');
+    });
+
+    // Windows custom .exe path -> target.app_path
+    fireEvent.change(screen.getByLabelText('Target preset'), { target: { value: 'custom' } });
+    fireEvent.change(await screen.findByLabelText('Custom executable path'), {
+      target: { value: './build/MyApp.exe' },
+    });
+    expect(getPreviewBlocks().cli).toBe(
+      'fsq quick-test run --platform windows --app ./build/MyApp.exe --sandbox wsb --goal "Open Edge Canary and check version"',
+    );
+    expect(getPreviewBlocks().spec).toEqual({
+      platform: 'windows',
+      goal: 'Open Edge Canary and check version',
+      target: { app_path: './build/MyApp.exe' },
+      sandbox: { backend: 'wsb' },
+    });
+
+    // Web browser selection -> --target-id (never --browser) and target.device_id (no sandbox)
+    fireEvent.change(platformSelect, { target: { value: 'web' } });
+    await waitFor(() => {
+      const preview = getPreviewBlocks();
+      expect(preview.cli).toBe(
+        'fsq quick-test run --platform web --target-id msedge --goal "Open Edge Canary and check version"',
+      );
+      expect(preview.cli).not.toContain('--browser');
+      expect(preview.cli).not.toContain('--sandbox');
+      expect(preview.spec).toEqual({
+        platform: 'web',
+        goal: 'Open Edge Canary and check version',
+        target: { device_id: 'msedge' },
+      });
+      expect(preview.specText).not.toContain('targetId');
+    });
+
+    // Android device selection -> --target-id (never --device) and target.device_id
+    fireEvent.change(platformSelect, { target: { value: 'android' } });
+    await waitFor(() => {
+      const preview = getPreviewBlocks();
+      expect(preview.cli).toBe(
+        'fsq quick-test run --platform android --target-id emulator-5554 --goal "Open Edge Canary and check version"',
+      );
+      expect(preview.cli).not.toContain('--device');
+      expect(preview.spec).toEqual({
+        platform: 'android',
+        goal: 'Open Edge Canary and check version',
+        target: { device_id: 'emulator-5554' },
+      });
+    });
+  });
+
+  it('F-08: keeps WSB checkbox enabled, retains --sandbox wsb preview, and disables Start Quick Test while WSB context refresh is pending', async () => {
+    window.location.hash = '#quick-test';
+    let resolveWsbContext!: (response: Response) => void;
+    const pendingWsbContext = new Promise<Response>(resolve => {
+      resolveWsbContext = resolve;
+    });
+    let wsbCallCount = 0;
+
+    vi.stubGlobal('EventSource', FakeEventSource);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/control-plane/bootstrap') {
+        return jsonResponse({
+          apiVersion: '1.0',
+          platforms: [{ id: 'windows', label: 'Windows' }],
+          quickTestPlatforms: [{ id: 'windows', label: 'Windows' }],
+          busy: false,
+          activeTask: null,
+        });
+      }
+      if (url.pathname === '/api/control-plane/quick-test/context') {
+        if (url.searchParams.get('sandbox') === 'wsb') {
+          wsbCallCount += 1;
+          if (wsbCallCount === 1) {
+            return pendingWsbContext;
+          }
+          // Second WSB check simulates WSB prerequisites unavailable while host configuration is ready
+          const unavailableWsb = windowsContext(true);
+          unavailableWsb.canStart = false;
+          unavailableWsb.diagnostics.status = 'unavailable';
+          unavailableWsb.diagnostics.commands.prepare = detail('unavailable', 'wsb.exe not enabled');
+          return jsonResponse(unavailableWsb);
+        }
+        return jsonResponse(windowsContext(true));
+      }
+      return jsonResponse({}, 404);
+    }));
+
+    const { container } = render(<EntryApp />);
+
+    const platformSelect = await screen.findByLabelText('Platform');
+    fireEvent.change(platformSelect, { target: { value: 'windows' } });
+    fireEvent.change(screen.getByLabelText('What do you want to test?'), {
+      target: { value: 'Open Notepad and type hello' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Advanced: Spec & CLI Preview/i }));
+
+    const wsbCheckbox = (await screen.findByLabelText(/Run inside Windows Sandbox/i)) as HTMLInputElement;
+    const startBtn = screen.getByRole('button', { name: 'Start Quick Test' }) as HTMLButtonElement;
+    await waitFor(() => {
+      expect(wsbCheckbox.disabled).toBe(false);
+      expect(startBtn.disabled).toBe(false);
+    });
+
+    // Toggle WSB ON while second context fetch (sandbox=wsb) remains pending
+    fireEvent.click(wsbCheckbox);
+    expect(wsbCallCount).toBe(1);
+    expect(wsbCheckbox.checked).toBe(true);
+    expect(wsbCheckbox.disabled).toBe(false);
+    expect(startBtn.disabled).toBe(true);
+
+    const blocksWhilePending = container.querySelectorAll('#quick-test-advanced-panel pre code');
+    expect(blocksWhilePending[0].textContent).toContain('--sandbox wsb');
+    expect(JSON.parse(blocksWhilePending[1].textContent ?? '{}')).toMatchObject({
+      sandbox: { backend: 'wsb' },
+    });
+
+    // Resolve pending WSB context -> Start Quick Test re-enables
+    await act(async () => {
+      resolveWsbContext(jsonResponse(windowsContext(true)));
+    });
+    await waitFor(() => expect(startBtn.disabled).toBe(false));
+    expect(wsbCheckbox.disabled).toBe(false);
+
+    // If WSB prerequisites fail on recheck while host Windows configuration is ready, WSB checkbox stays enabled so user can uncheck it
+    fireEvent.click(screen.getByRole('button', { name: 'Recheck environment' }));
+    await waitFor(() => expect(wsbCallCount).toBe(2));
+    await waitFor(() => expect(startBtn.disabled).toBe(true));
+    expect(wsbCheckbox.disabled).toBe(false);
+    fireEvent.click(wsbCheckbox);
+    expect(wsbCheckbox.checked).toBe(false);
+    await waitFor(() => expect(startBtn.disabled).toBe(false));
+  });
+
+  it('F-09: renders saved Case path exactly once inside <code> when save-case message embeds the path', async () => {
+    window.location.hash = '#quick-test';
+    const savedPath = 'fsq-tests/windows/smoke/edge.fsq.yaml';
+
+    vi.stubGlobal('EventSource', FakeEventSource);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.endsWith('/api/control-plane/bootstrap')) {
+        return jsonResponse({
+          apiVersion: '1.0',
+          platforms: [{ id: 'windows', label: 'Windows' }],
+          quickTestPlatforms: [{ id: 'windows', label: 'Windows' }],
+          busy: false,
+          activeTask: null,
+        });
+      }
+      if (url.includes('/api/control-plane/quick-test/context')) {
+        return jsonResponse(windowsContext(true));
+      }
+      if (url.endsWith('/api/control-plane/quick-test/runs') && method === 'POST') {
+        return jsonResponse({ requestId: 'req-f09' }, 202);
+      }
+      if (url.endsWith('/api/control-plane/quick-test/name-suggestion') && method === 'POST') {
+        return jsonResponse({
+          suggested: true,
+          module: 'smoke',
+          slug: 'edge',
+          path: savedPath,
+        });
+      }
+      if (url.endsWith('/api/control-plane/quick-test/save-case') && method === 'POST') {
+        return jsonResponse({
+          status: 'created',
+          path: savedPath,
+          module: 'smoke',
+          slug: 'edge',
+          platform: 'windows',
+          projectConfigUpdated: true,
+          message: `Saved Case to ${savedPath}.`,
+        }, 201);
+      }
+      if (url.includes('/api/control-plane/runs/req-f09')) {
+        return jsonResponse(passingExploreSnapshot('req-f09'));
+      }
+      return jsonResponse({}, 404);
+    }));
+
+    const { container } = render(<EntryApp />);
+
+    fireEvent.change(await screen.findByLabelText('Platform'), { target: { value: 'windows' } });
+    fireEvent.change(screen.getByLabelText('What do you want to test?'), {
+      target: { value: 'Open Edge and check start page' },
+    });
+    const startBtn = screen.getByRole('button', { name: 'Start Quick Test' }) as HTMLButtonElement;
+    await waitFor(() => expect(startBtn.disabled).toBe(false));
+    fireEvent.click(startBtn);
+
+    await waitFor(() => expect(FakeEventSource.instances.length).toBe(1));
+    act(() => {
+      FakeEventSource.instances[0].emit('snapshot', passingExploreSnapshot('req-f09'));
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Save Case' }));
+    await waitFor(() => expect((screen.getByLabelText('Case name') as HTMLInputElement).value).toBe('edge'));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save Case' })[1]);
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const banner = container.querySelector('.quick-test-saved-banner');
+    expect(banner).not.toBeNull();
+    expect(banner?.querySelector('code')?.textContent).toBe(savedPath);
+    const occurrences = (banner?.textContent ?? '').split(savedPath).length - 1;
+    expect(occurrences).toBe(1);
+    expect(banner?.textContent).toContain('Updated fsq.yaml defaults.');
+    expect(banner?.querySelector('button')?.textContent).toContain('Replay Case');
   });
 });

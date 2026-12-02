@@ -4,16 +4,18 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fsq_agent._capability_bootstrap import ai_assertion_capability_names, build_capability_registry, steps_require_provider
 from fsq_agent._strict_visual import prepare_strict_visual_evaluator
+from fsq_agent.application._result_summary import _safe_encoded_values
 from fsq_agent.application.contracts import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
 from fsq_agent.case_dsl import FsqCaseLoader, FsqExecutableStepAdapter
 from fsq_agent.config import Settings, validate_strict_core_settings
-from fsq_agent.core import ArtifactStore, HarnessFactory, RuntimeSecretStore
+from fsq_agent.core import ArtifactStore, EvidenceRecorder, HarnessFactory, RuntimeSecretStore
 from fsq_agent.environments import AndroidDeviceDiscovery, IOSDeviceDiscovery
 from fsq_agent.execution import (
     RunLifecycleService,
@@ -24,7 +26,7 @@ from fsq_agent.execution import (
     run_strict_lifecycle_case,
     transition_run,
 )
-from fsq_agent.models import AndroidVisualAssertionPolicy, ConfigurationError, EvidenceBundle, FsqCase, HarnessContext, ReportArtifact
+from fsq_agent.models import AndroidVisualAssertionPolicy, ConfigurationError, EvidenceBundle, FsqCase, HarnessContext, ReportArtifact, RunnerEvent
 from fsq_agent.report import generate_static_run_report
 
 if TYPE_CHECKING:
@@ -201,6 +203,43 @@ def _legacy_report_status(path: Path) -> tuple[str, str]:
     return status, messages.get(status, f"Case failed with {failed} failed step(s).")
 
 
+def collect_strict_secret_values(
+    settings: Settings,
+    *,
+    extra_secrets: tuple[str | None, ...] = (),
+) -> tuple[str, ...]:
+    candidates: list[str | None] = [
+        *settings.runtime_secrets.private_values().values(),
+        settings.agent_runtime.api_key,
+    ]
+    ios = getattr(settings.harness, "ios", None)
+    if ios is not None:
+        candidates.extend((ios.xcode_org_id, ios.xcode_signing_id, ios.updated_wda_bundle_id))
+    candidates.extend(extra_secrets)
+    return tuple(value for value in candidates if isinstance(value, str) and value)
+
+
+class _StreamingEvidenceRecorder(EvidenceRecorder):
+    def __init__(self, *, event_callback: Callable[[dict[str, object]], None], **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self._event_callback = event_callback
+
+    def record_event(self, event: RunnerEvent) -> None:
+        super().record_event(event)
+        sanitized = RunLifecycleService.safe_value(event.model_dump(mode="json"), self._secret_values)
+        sanitized = _safe_encoded_values(sanitized, self._secret_values)
+        if isinstance(sanitized, dict):
+            self._event_callback(sanitized)
+
+
+def _callable_accepts_recorder(fn: Callable[..., object]) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "recorder" in params or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
 def execute_strict_replay_core(
     *,
     case_path: Path,
@@ -215,6 +254,8 @@ def execute_strict_replay_core(
     visual_assertion_policy_resolver: Callable[[HarnessContext, int], AndroidVisualAssertionPolicy | None] | None = None,
     generate_html_report: bool = False,
     collaborators: StrictReplayCoreCollaborators | None = None,
+    event_callback: Callable[[dict[str, object]], None] | None = None,
+    extra_secrets: tuple[str | None, ...] = (),
 ) -> StrictReplayCoreResult:
     """Execute one deterministic strict Case run without requiring a registered Workspace."""
     ops = collaborators or StrictReplayCoreCollaborators()
@@ -257,9 +298,10 @@ def execute_strict_replay_core(
     run_dir = Path(settings.output.runs_dir) / run_id
     harness = None
     execution_failed = False
+    secret_values = collect_strict_secret_values(settings, extra_secrets=extra_secrets)
     try:
         metadata = ops.transition_run(run_dir, metadata, "running")
-        artifact_store = ArtifactStore(run_dir=run_dir, secret_values=tuple(settings.runtime_secrets.private_values().values()))
+        artifact_store = ArtifactStore(run_dir=run_dir, secret_values=secret_values)
         evaluator = ops.prepare_strict_visual_evaluator(settings, requires_ai_assertion=requires_ai)
         harness_creator = ops.create_harness or HarnessFactory().create_harness
         harness = harness_creator(
@@ -274,21 +316,30 @@ def execute_strict_replay_core(
             bundle_id=((settings.harness.ios.bundle_id or case.config.app_id) if platform == "ios" else settings.harness.macos.bundle_id if platform == "macos" else None),
             udid=ios_udid,
         )
-        artifact = ops.run_strict_lifecycle_case(
-            case_path=case_path,
-            case=case,
-            settings=settings,
-            harness=harness,
-            output_dir=run_dir,
-            run_id=run_id,
-            registry=registry,
-            registry_snapshot=snapshot,
-            resolve_steps=lambda steps, _case: steps,
-            post_action_delay_seconds=settings.execution.post_action_delay_seconds,
-            runtime_secret_store=runtime_secret_store,
-            resolved_steps_by_path=resolved_steps,
-            cases_by_path={path.resolve(): item for path, item in lifecycle_cases},
-        )
+        lifecycle_kwargs: dict[str, object] = {
+            "case_path": case_path,
+            "case": case,
+            "settings": settings,
+            "harness": harness,
+            "output_dir": run_dir,
+            "run_id": run_id,
+            "registry": registry,
+            "registry_snapshot": snapshot,
+            "resolve_steps": lambda steps, _case: steps,
+            "post_action_delay_seconds": settings.execution.post_action_delay_seconds,
+            "runtime_secret_store": runtime_secret_store,
+            "resolved_steps_by_path": resolved_steps,
+            "cases_by_path": {path.resolve(): item for path, item in lifecycle_cases},
+        }
+        if event_callback is not None and _callable_accepts_recorder(ops.run_strict_lifecycle_case):
+            lifecycle_kwargs["recorder"] = _StreamingEvidenceRecorder(
+                event_callback=event_callback,
+                run_id=run_id,
+                output_dir=run_dir,
+                metadata={"root_case_path": case_path.name, "root_case_id": case.id},
+                secret_values=secret_values,
+            )
+        artifact = ops.run_strict_lifecycle_case(**lifecycle_kwargs)
     except BaseException as exc:
         execution_failed = True
         cancelled = isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)) or type(exc).__name__ in {"TaskCancelledError", "RunCancelled", "ExecutionCancelled"}

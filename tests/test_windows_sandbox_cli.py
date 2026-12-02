@@ -1514,3 +1514,366 @@ def test_wsb_command_and_guest_exec_termination_record_windows_exit_codes(monkey
         ["--output", "json", "quick-test", "run", "--platform", "windows", "--goal", "Open Notepad", "--sandbox", "wsb"],
     )
     assert crash_res.exit_code == 5, crash_res.output
+
+
+def test_wsb_stages_guest_spec_target_options_and_preserves_project_config_source(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fsq_agent.application.contracts.workspace import QuickTestSandboxSpec
+
+    user_root = tmp_path / "host_user_fsq"
+    save_openai_provider(api_key="sk-real-secret-test-key", model="gpt-4.1", user_config_root=user_root)
+
+    case_file = tmp_path / "replay-win.fsq.yaml"
+    case_file.write_text(
+        "schemaVersion: fsq.ai-test/v1\nname: WinReplay\nplatform: windows\n---\n- waitMs:\n    duration_ms: 10\n",
+        encoding="utf-8",
+    )
+    app_exe = tmp_path / "build" / "custom.exe"
+    app_exe.parent.mkdir(parents=True)
+    app_exe.write_bytes(b"MZ")
+
+    fake_wsb = tmp_path / "wsb.exe"
+    fake_wsb.write_text("stub", encoding="utf-8")
+    fake_py_base, fake_site = _create_fake_python_env(tmp_path, monkeypatch)
+    wsb_calls: list[list[str]] = []
+
+    def fake_run_wsb(wsb_executable: Path, args: Sequence[str], *, timeout: float = 60.0, check: bool = True) -> subprocess.CompletedProcess[str]:
+        wsb_calls.append(list(args))
+        if args[0] == "list":
+            return subprocess.CompletedProcess(args, 0, stdout='{"WindowsSandboxEnvironments": []}', stderr="")
+        if args[0] == "start":
+            return subprocess.CompletedProcess(args, 0, stdout='{"Id": "sandbox-f02-f06"}', stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    setup_exec_cmds: list[list[str]] = []
+
+    def fake_setup_subproc_run(cmd: Sequence[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        setup_exec_cmds.append(list(cmd))
+        share_call = next(c for c in wsb_calls if c[0] == "share" and c[c.index("-s") + 1] == r"C:\fsq_sandbox")
+        staging = Path(share_call[share_call.index("-f") + 1])
+        (staging / "_setup_rc_0.txt").write_text("0\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    class DummyProc:
+        def poll(self) -> int | None:
+            return 0
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    observed_guest_spec: dict[str, object] = {}
+    observed_cli_args: list[str] = []
+
+    def fake_popen(args: Sequence[str], **kwargs):
+        if "exec" in args and "ExistingLogin" in args:
+            share_call = next(c for c in wsb_calls if c[0] == "share" and c[c.index("-s") + 1] == r"C:\fsq_sandbox")
+            staging = Path(share_call[share_call.index("-f") + 1])
+            guest_spec_file = staging / "_guest_spec.json"
+            assert guest_spec_file.is_file()
+            observed_guest_spec.update(json.loads(guest_spec_file.read_text(encoding="utf-8")))
+            cmd_doc = json.loads((staging / "command.json").read_text(encoding="utf-8"))
+            observed_cli_args.extend(cmd_doc["cli_args"])
+            (staging / "guest_stdout.jsonl").write_text(
+                json.dumps(
+                    {
+                        "type": "result",
+                        "status": "success",
+                        "result": {
+                            "status": "success",
+                            "run_id": "replay-wsb-1",
+                            "case_path": rf"C:\fsq_sandbox\case_src\{case_file.name}",
+                            "resolved_target": {
+                                "platform": "windows",
+                                "app_path": r"C:\fsq_app\custom.exe",
+                                "source": "cli",
+                                "launch_args": ["--flag=1"],
+                                "window_title_re": "^Custom.*",
+                            },
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (staging / "exit_code.txt").write_text("0", encoding="utf-8")
+            (staging / "done.marker").write_text("done\n", encoding="utf-8")
+        return DummyProc()
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.platform", "win32")
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._resolve_wsb_executable", lambda: fake_wsb)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._discover_python_mounts", lambda: (fake_py_base, fake_site, None))
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._run_wsb_command", fake_run_wsb)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.subprocess.run", fake_setup_subproc_run)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._find_sandbox_client_hwnd", lambda: 456)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._send_window_to_bottom_restore_foreground", lambda hwnd, fg: None)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._stop_sandbox_instance", lambda wsb, sid: None)
+
+    outcome = execute_in_windows_sandbox(
+        SandboxCommandSpec(
+            kind="quick_test_replay",
+            current_directory=tmp_path,
+            output_format="json",
+            non_interactive=True,
+            case_path=case_file,
+            app="build/custom.exe",
+            app_source="project_config",
+            launch_args=("--flag=1",),
+            window_title_re="^Custom.*",
+            sandbox_spec=QuickTestSandboxSpec(backend="wsb", setup=["echo ready"]),
+            user_config_root=user_root,
+        )
+    )
+    assert outcome.exit_code == 0
+    assert len(setup_exec_cmds) == 1
+    setup_cmd = setup_exec_cmds[0]
+    assert setup_cmd == [
+        str(fake_wsb),
+        "exec",
+        "--id",
+        "sandbox-f02-f06",
+        "-r",
+        "ExistingLogin",
+        "-c",
+        r"cmd.exe /d /c C:\fsq_sandbox\_setup_cmd_0.cmd",
+        "--raw",
+    ]
+    assert "-d" not in setup_cmd
+    assert observed_guest_spec == {"target": {"launch_args": ["--flag=1"], "window_title_re": "^Custom.*"}}
+    assert "--spec" in observed_cli_args
+    assert observed_cli_args[observed_cli_args.index("--spec") + 1] == r"C:\fsq_sandbox\_guest_spec.json"
+    assert outcome.terminal_record is not None
+    resolved_target = outcome.terminal_record["result"]["resolved_target"]
+    assert resolved_target["source"] == "project_config"
+    assert resolved_target["app_path"] == str(app_exe.resolve())
+
+
+def test_wsb_prestages_setup_scripts_before_share_without_recreating_on_exec(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import (
+        _run_sandbox_setup_commands,
+        _write_sandbox_setup_scripts,
+    )
+    from fsq_agent.application.contracts.workspace import QuickTestSandboxSpec
+
+    unit_staging = tmp_path / "unit_staging"
+    unit_staging.mkdir()
+    _write_sandbox_setup_scripts(unit_staging, ["echo one", "echo two"])
+    assert (unit_staging / "_setup_inner_0.cmd").read_bytes() == b"@echo off\r\necho one\r\n"
+    assert (unit_staging / "_setup_inner_1.cmd").read_bytes() == b"@echo off\r\necho two\r\n"
+    assert (unit_staging / "_setup_cmd_0.cmd").is_file()
+    assert (unit_staging / "_setup_cmd_1.cmd").is_file()
+
+    # Partial staging (missing wrapper) auto-heals when _run_sandbox_setup_commands is called directly
+    partial_staging = tmp_path / "partial_staging"
+    partial_staging.mkdir()
+    (partial_staging / "_setup_inner_0.cmd").write_bytes(b"@echo off\r\necho stale\r\n")
+    wsb_stub = tmp_path / "wsb.exe"
+    wsb_stub.write_text("stub", encoding="utf-8")
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._windows_sandbox.subprocess.run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout='{"ExitCode": 0}\n', stderr=""),
+    )
+    _run_sandbox_setup_commands(
+        wsb_stub,
+        sandbox_id="sb-partial",
+        commands=["echo healed"],
+        timeout_seconds=10,
+        staging_dir=partial_staging,
+    )
+    assert (partial_staging / "_setup_inner_0.cmd").read_bytes() == b"@echo off\r\necho healed\r\n"
+    assert (partial_staging / "_setup_cmd_0.cmd").is_file()
+
+    # Full execute_in_windows_sandbox flow: scripts exist BEFORE start & share, and are NOT unlinked/rewritten before exec
+    user_root = tmp_path / "host_user_fsq"
+    save_openai_provider(api_key="sk-real-secret-test-key", model="gpt-4.1", user_config_root=user_root)
+    fake_py_base, fake_site = _create_fake_python_env(tmp_path, monkeypatch)
+
+    events_timeline: list[str] = []
+    staged_before_share_snapshot: dict[str, bytes] = {}
+    post_share_mutations: list[str] = []
+    shared_staging_holder: list[Path] = []
+
+    orig_unlink = Path.unlink
+    orig_write_bytes = Path.write_bytes
+
+    def spy_unlink(self: Path, *args, **kwargs) -> None:
+        if shared_staging_holder and self.parent == shared_staging_holder[0] and self.name.startswith(("_setup_inner_", "_setup_cmd_")):
+            post_share_mutations.append(f"unlink:{self.name}")
+        return orig_unlink(self, *args, **kwargs)
+
+    def spy_write_bytes(self: Path, data: bytes) -> int:
+        if shared_staging_holder and self.parent == shared_staging_holder[0] and self.name.startswith(("_setup_inner_", "_setup_cmd_")):
+            post_share_mutations.append(f"write_bytes:{self.name}")
+        return orig_write_bytes(self, data)
+
+    monkeypatch.setattr(Path, "unlink", spy_unlink)
+    monkeypatch.setattr(Path, "write_bytes", spy_write_bytes)
+
+    def fake_run_wsb(wsb_executable: Path, args: Sequence[str], *, timeout: float = 60.0, check: bool = True) -> subprocess.CompletedProcess[str]:
+        verb = args[0]
+        if verb == "list":
+            return subprocess.CompletedProcess(args, 0, stdout='{"WindowsSandboxEnvironments": []}', stderr="")
+        if verb == "start":
+            events_timeline.append("start")
+            return subprocess.CompletedProcess(args, 0, stdout='{"Id": "sandbox-prestage-1"}', stderr="")
+        if verb == "share" and "-s" in args and args[args.index("-s") + 1] == r"C:\fsq_sandbox":
+            events_timeline.append("share_staging")
+            staging = Path(args[args.index("-f") + 1])
+            for name in ("_setup_inner_0.cmd", "_setup_cmd_0.cmd", "_setup_inner_1.cmd", "_setup_cmd_1.cmd"):
+                target = staging / name
+                assert target.is_file(), f"{name} must be staged before wsb share"
+                staged_before_share_snapshot[name] = target.read_bytes()
+            shared_staging_holder.append(staging)
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    def fake_setup_exec(cmd: Sequence[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        events_timeline.append(f"setup_exec:{cmd[cmd.index('-c') + 1]}")
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"ExitCode": 0}\n', stderr="")
+
+    class DummyProc:
+        def poll(self) -> int | None:
+            return 0
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def fake_popen(args: Sequence[str], **_kwargs):
+        if "exec" in args and "ExistingLogin" in args:
+            staging = shared_staging_holder[0]
+            (staging / "guest_stdout.jsonl").write_text(
+                json.dumps({"type": "result", "status": "success", "result": {"status": "success", "run_id": "r-prestage"}}) + "\n",
+                encoding="utf-8",
+            )
+            (staging / "exit_code.txt").write_text("0", encoding="utf-8")
+            (staging / "done.marker").write_text("done\n", encoding="utf-8")
+        return DummyProc()
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.platform", "win32")
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._resolve_wsb_executable", lambda: wsb_stub)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._discover_python_mounts", lambda: (fake_py_base, fake_site, None))
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._run_wsb_command", fake_run_wsb)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.subprocess.run", fake_setup_exec)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._find_sandbox_client_hwnd", lambda: 789)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._send_window_to_bottom_restore_foreground", lambda hwnd, fg: None)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._stop_sandbox_instance", lambda wsb, sid: None)
+
+    outcome = execute_in_windows_sandbox(
+        SandboxCommandSpec(
+            kind="quick_test_run",
+            current_directory=tmp_path,
+            output_format="json",
+            non_interactive=True,
+            goal="Verify prestage",
+            sandbox_spec=QuickTestSandboxSpec(backend="wsb", setup=["echo alpha", "echo beta"]),
+            user_config_root=user_root,
+        )
+    )
+    assert outcome.exit_code == 0
+    assert events_timeline == [
+        "start",
+        "share_staging",
+        r"setup_exec:cmd.exe /d /c C:\fsq_sandbox\_setup_cmd_0.cmd",
+        r"setup_exec:cmd.exe /d /c C:\fsq_sandbox\_setup_cmd_1.cmd",
+    ]
+    assert staged_before_share_snapshot["_setup_inner_0.cmd"] == b"@echo off\r\necho alpha\r\n"
+    assert staged_before_share_snapshot["_setup_inner_1.cmd"] == b"@echo off\r\necho beta\r\n"
+    assert post_share_mutations == []
+
+
+def test_wsb_setup_commands_waits_briefly_for_vsmb_stderr_flush_on_nonzero_raw_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import (
+        _run_sandbox_setup_commands,
+        _write_sandbox_setup_scripts,
+    )
+
+    wsb_stub = tmp_path / "wsb.exe"
+    wsb_stub.write_text("stub", encoding="utf-8")
+
+    # 1. Delayed VSMB flush: rc appears on sleep #1, stderr flushes on sleep #2
+    staging_delayed = tmp_path / "staging_delayed"
+    staging_delayed.mkdir()
+    _write_sandbox_setup_scripts(staging_delayed, ["echo guest_setup_failure_marker 1>&2 & exit /b 7"])
+
+    def fake_real_subproc_delayed(cmd: Sequence[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout='{\n  "ExitCode": 7\n}\n', stderr="")
+
+    fake_real_subproc_delayed.__module__ = "subprocess"
+    sleep_delays: list[float] = []
+
+    def fake_sleep_delayed(seconds: float) -> None:
+        sleep_delays.append(seconds)
+        if len(sleep_delays) == 1:
+            (staging_delayed / "_setup_stderr_0.log").write_text("", encoding="utf-8")
+            (staging_delayed / "_setup_rc_0.txt").write_text("7\n", encoding="utf-8")
+        elif len(sleep_delays) == 2:
+            (staging_delayed / "_setup_stderr_0.log").write_text(
+                "guest_setup_failure_marker api_key=FLUSH_SECRET_321\n",
+                encoding="utf-8",
+            )
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.subprocess.run", fake_real_subproc_delayed)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.time.sleep", fake_sleep_delayed)
+
+    with pytest.raises(ApplicationError) as delayed_exc:
+        _run_sandbox_setup_commands(
+            wsb_stub,
+            sandbox_id="sb-vsmb-flush",
+            commands=["echo guest_setup_failure_marker 1>&2 & exit /b 7"],
+            timeout_seconds=10,
+            staging_dir=staging_delayed,
+        )
+    assert sleep_delays == [0.05, 0.05]
+    assert delayed_exc.value.details["stage"] == "sandbox_setup"
+    assert delayed_exc.value.details["reason"] == "setup_failed"
+    assert delayed_exc.value.details["exit_code"] == 7
+    assert "guest_setup_failure_marker" in str(delayed_exc.value.details["stderr_excerpt"])
+    assert "FLUSH_SECRET_321" not in str(delayed_exc.value.details["stderr_excerpt"])
+    assert "[REDACTED]" in str(delayed_exc.value.details["stderr_excerpt"])
+
+    # 2. Bounded VSMB wait when failing command never writes stderr/rc files (<= 0.5s total)
+    staging_empty = tmp_path / "staging_empty"
+    staging_empty.mkdir()
+    _write_sandbox_setup_scripts(staging_empty, ["exit /b 1"])
+
+    def fake_real_subproc_empty(cmd: Sequence[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout='{\n  "ExitCode": 1\n}\n', stderr="")
+
+    fake_real_subproc_empty.__module__ = "subprocess"
+    bounded_sleeps: list[float] = []
+    fake_clock = [200.0]
+
+    def fake_monotonic() -> float:
+        return fake_clock[0]
+
+    def fake_sleep_bounded(seconds: float) -> None:
+        bounded_sleeps.append(seconds)
+        fake_clock[0] += seconds
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.subprocess.run", fake_real_subproc_empty)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.time.sleep", fake_sleep_bounded)
+
+    with pytest.raises(ApplicationError) as empty_exc:
+        _run_sandbox_setup_commands(
+            wsb_stub,
+            sandbox_id="sb-vsmb-empty",
+            commands=["exit /b 1"],
+            timeout_seconds=10,
+            staging_dir=staging_empty,
+        )
+    assert 1 <= len(bounded_sleeps) <= 10
+    assert sum(bounded_sleeps) <= 0.5 + 1e-9
+    assert empty_exc.value.details["exit_code"] == 1

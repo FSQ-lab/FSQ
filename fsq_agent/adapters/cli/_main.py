@@ -11,6 +11,7 @@ from enum import IntEnum
 from importlib import metadata as importlib_metadata
 from math import isfinite
 from pathlib import Path
+from typing import Literal
 
 import click
 from pydantic import ValidationError
@@ -76,6 +77,7 @@ from ._composition import create_case_agent
 from ._quick_test_spec import load_quick_test_spec, merge_quick_test_replay_inputs, merge_quick_test_run_inputs
 from ._windows_sandbox import (
     SandboxCommandSpec,
+    _is_windows_preset_id,
     describe_windows_exit_code,
     ensure_sandbox_platform_supported,
     execute_in_windows_sandbox,
@@ -544,6 +546,8 @@ def quick_test_run(
     resolved_app = merged["app"] if isinstance(merged["app"], str) else None
     resolved_target_id = merged["target_id"] if isinstance(merged["target_id"], str) else None
     resolved_url = merged["url"] if isinstance(merged["url"], str) else None
+    resolved_launch_args: list[str] = list(merged.get("launch_args") or [])  # type: ignore[arg-type]
+    resolved_window_title_re = merged["window_title_re"] if isinstance(merged.get("window_title_re"), str) else None
     resolved_save_case: str | bool | None = merged["save_case"]  # type: ignore[assignment]
     normalized_sandbox = merged["sandbox_backend"] if isinstance(merged["sandbox_backend"], str) else None
     sandbox_spec = merged["sandbox_spec"]
@@ -551,11 +555,7 @@ def quick_test_run(
     if normalized_sandbox == "wsb":
         try:
             ensure_sandbox_platform_supported(sandbox=normalized_sandbox, platform=resolved_platform)  # type: ignore[arg-type]
-            effective_app = resolved_app
-            if effective_app is None and project_cfg is not None:
-                win_cfg = project_cfg.platform_config("windows")
-                if win_cfg is not None and win_cfg.app is not None:
-                    effective_app = win_cfg.app
+            effective_app, app_source = _resolve_wsb_effective_app(resolved_app=resolved_app, project_cfg=project_cfg)
             outcome = execute_in_windows_sandbox(
                 SandboxCommandSpec(
                     kind="quick_test_run",
@@ -564,8 +564,11 @@ def quick_test_run(
                     non_interactive=context.obj["non_interactive"],
                     goal=resolved_goal,
                     app=effective_app,
+                    app_source=app_source,
                     target_id=resolved_target_id,
                     url=resolved_url,
+                    launch_args=tuple(resolved_launch_args),
+                    window_title_re=resolved_window_title_re,
                     save_case=resolved_save_case,
                     sandbox_spec=sandbox_spec,  # type: ignore[arg-type]
                 ),
@@ -597,6 +600,8 @@ def quick_test_run(
         app=resolved_app,
         target_id=resolved_target_id,
         url=resolved_url,
+        launch_args=resolved_launch_args,
+        window_title_re=resolved_window_title_re,
         project_directory=cwd,
         save_case=resolved_save_case,
     )
@@ -621,6 +626,33 @@ def quick_test_run(
         raise click.exceptions.Exit(_case_exit_code(result.status))
     if getattr(result, "save_case_outcome", None) in {"conflict", "naming_failed", "failed"}:
         raise click.exceptions.Exit(ExitCode.CASE_FAILED)
+
+
+def _resolve_wsb_effective_app(
+    *,
+    resolved_app: str | None,
+    project_cfg,
+) -> tuple[str | None, Literal["cli", "project_config"] | None]:
+    if resolved_app is not None:
+        return resolved_app, "cli"
+    if project_cfg is None:
+        return None, None
+    win_cfg = project_cfg.platform_config("windows")
+    if win_cfg is None or win_cfg.app is None:
+        return None, None
+    effective_app = win_cfg.app
+    if not _is_windows_preset_id(effective_app):
+        try:
+            effective_app = str(project_cfg.resolve_app_path(effective_app))
+        except ConfigurationError as exc:
+            raise ApplicationError(
+                code=ApplicationErrorCode.CONFIGURATION_INVALID,
+                category=ApplicationErrorCategory.CONFIGURATION,
+                message=str(exc),
+                action="Fix or remove the invalid fsq.yaml configuration.",
+                details=getattr(exc, "context", None) or {},
+            ) from exc
+    return effective_app, "project_config"
 
 
 def _apply_host_sandbox_save_promotion(
@@ -689,8 +721,10 @@ def _apply_host_sandbox_save_promotion(
     updated_record["result"] = updated_payload
     updated_record["warnings"] = updated_payload["warnings"]
     effective_exit = int(getattr(outcome, "exit_code", 0))
-    if effective_exit == 0 and save_outcome in {"conflict", "naming_failed", "failed"}:
-        effective_exit = int(ExitCode.CASE_FAILED)
+    if save_outcome in {"conflict", "naming_failed", "failed"}:
+        updated_record["status"] = "failed"
+        if effective_exit == 0:
+            effective_exit = int(ExitCode.CASE_FAILED)
     return SandboxExecutionOutcome(
         exit_code=effective_exit,
         terminal_record=updated_record,
@@ -767,28 +801,22 @@ def quick_test_replay(
     resolved_app = merged["app"] if isinstance(merged["app"], str) else None
     resolved_device = merged["device"] if isinstance(merged["device"], str) else None
     resolved_url = merged["url"] if isinstance(merged["url"], str) else None
+    resolved_launch_args: list[str] = list(merged.get("launch_args") or [])  # type: ignore[arg-type]
+    resolved_window_title_re = merged["window_title_re"] if isinstance(merged.get("window_title_re"), str) else None
     normalized_sandbox = merged["sandbox_backend"] if isinstance(merged["sandbox_backend"], str) else None
     sandbox_spec = merged["sandbox_spec"]
 
+    def progress(event):
+        if context.obj["output"] == "jsonl":
+            click.echo(json.dumps(event_record(event, operation=_context_operation(context)), ensure_ascii=False, default=str))
+        elif context.obj["output"] == "human":
+            click.echo(event.get("message") or event.get("title") or event.get("phase", ""))
+
     if normalized_sandbox == "wsb":
-        if case_platform is not None:
-            try:
-                ensure_sandbox_platform_supported(sandbox=normalized_sandbox, platform=case_platform)  # type: ignore[arg-type]
-            except ApplicationError as error:
-                _application_error(context, error)
-        effective_app = resolved_app
-        if effective_app is None and project_cfg is not None:
-            win_cfg = project_cfg.platform_config("windows")
-            if win_cfg is not None and win_cfg.app is not None:
-                effective_app = win_cfg.app
-
-        def progress(event):
-            if context.obj["output"] == "jsonl":
-                click.echo(json.dumps(event_record(event, operation=_context_operation(context)), ensure_ascii=False, default=str))
-            elif context.obj["output"] == "human":
-                click.echo(event.get("message") or event.get("title") or event.get("phase", ""))
-
         try:
+            if case_platform is not None:
+                ensure_sandbox_platform_supported(sandbox=normalized_sandbox, platform=case_platform)  # type: ignore[arg-type]
+            effective_app, app_source = _resolve_wsb_effective_app(resolved_app=resolved_app, project_cfg=project_cfg)
             outcome = execute_in_windows_sandbox(
                 SandboxCommandSpec(
                     kind="quick_test_replay",
@@ -797,8 +825,11 @@ def quick_test_replay(
                     non_interactive=context.obj["non_interactive"],
                     case_path=case_path,
                     app=effective_app,
+                    app_source=app_source,
                     target_id=resolved_device,
                     url=resolved_url,
+                    launch_args=tuple(resolved_launch_args),
+                    window_title_re=resolved_window_title_re,
                     sandbox_spec=sandbox_spec,  # type: ignore[arg-type]
                 ),
                 event_callback=progress,
@@ -828,8 +859,10 @@ def quick_test_replay(
             app=resolved_app,
             device=resolved_device,
             url=resolved_url,
+            launch_args=resolved_launch_args,
+            window_title_re=resolved_window_title_re,
         )
-        result = replay_quick_test(request)
+        result = replay_quick_test(request, event_sink=progress)
         _emit_terminal(context, result.model_dump(mode="json"))
     except (KeyboardInterrupt, asyncio.CancelledError):
         _application_error(
@@ -1394,6 +1427,15 @@ def _inject_result_diagnosis(operation: str, value: object) -> object:
     return updated
 
 
+def _envelope_result_status(operation: str, payload: object) -> str:
+    if not isinstance(payload, dict):
+        return "success"
+    raw_status = str(payload.get("status", "success"))
+    if operation == "quick-test.run" and raw_status == "success" and payload.get("save_case_outcome") in {"conflict", "naming_failed", "failed"}:
+        return "failed"
+    return raw_status
+
+
 def _emit(context: click.Context, value: object) -> None:
     output = context.obj["output"]
     operation = _context_operation(context)
@@ -1405,11 +1447,11 @@ def _emit(context: click.Context, value: object) -> None:
         else:
             click.echo(json.dumps(enriched, indent=2, ensure_ascii=False, default=str))
     else:
-        status = enriched.get("status", "success") if isinstance(enriched, dict) else "success"
+        status = _envelope_result_status(operation, enriched)
         warnings = enriched.get("warnings", []) if isinstance(enriched, dict) else []
         click.echo(
             json.dumps(
-                result_record(enriched, operation=operation, status=str(status), warnings=warnings),
+                result_record(enriched, operation=operation, status=status, warnings=warnings),
                 ensure_ascii=False,
                 default=str,
             )
@@ -1419,14 +1461,14 @@ def _emit(context: click.Context, value: object) -> None:
 def _emit_terminal(context: click.Context, value: object, *, events: list[dict[str, object]] | None = None) -> None:
     operation = _context_operation(context)
     enriched = _inject_result_diagnosis(operation, value) if context.obj["output"] != "human" else value
-    status = enriched.get("status", "success") if isinstance(enriched, dict) else "success"
+    status = _envelope_result_status(operation, enriched)
     warnings = enriched.get("warnings", []) if isinstance(enriched, dict) else []
     if context.obj["output"] == "jsonl":
         for event in events or []:
             click.echo(json.dumps(event_record(event, operation=operation), ensure_ascii=False, default=str))
         click.echo(
             json.dumps(
-                result_record(enriched, operation=operation, status=str(status), warnings=warnings),
+                result_record(enriched, operation=operation, status=status, warnings=warnings),
                 ensure_ascii=False,
                 default=str,
             )

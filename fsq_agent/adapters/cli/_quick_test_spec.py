@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -128,6 +129,29 @@ def _check_conflict(field_label: str, cli_value: object, spec_value: object) -> 
         )
 
 
+def _validate_spec_windows_target_options(spec: QuickTestSpec | None, *, platform: str | None) -> tuple[list[str], str | None]:
+    launch_args = list(spec.target.launch_args) if (spec is not None and spec.target is not None) else []
+    window_title_re = spec.target.window_title_re if (spec is not None and spec.target is not None) else None
+    if (launch_args or window_title_re is not None) and platform is not None and platform != "windows":
+        raise ApplicationError(
+            code=ApplicationErrorCode.CASE_INVALID,
+            category=ApplicationErrorCategory.REQUEST_VALIDATION,
+            message="Quick Test --spec fields 'target.launch_args' and 'target.window_title_re' are supported only for Windows.",
+            action="Omit target.launch_args / target.window_title_re or target the Windows platform.",
+        )
+    if window_title_re is not None:
+        try:
+            re.compile(window_title_re)
+        except re.error as exc:
+            raise ApplicationError(
+                code=ApplicationErrorCode.CASE_INVALID,
+                category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                message=f"Invalid target.window_title_re regular expression: {exc}",
+                action="Provide a valid Python regular expression in target.window_title_re.",
+            ) from exc
+    return launch_args, window_title_re
+
+
 def merge_quick_test_run_inputs(
     *,
     spec: QuickTestSpec | None,
@@ -166,14 +190,7 @@ def merge_quick_test_run_inputs(
         criteria_lines = "\n".join(f"- {item}" for item in spec.acceptance_criteria)
         resolved_goal = f"{resolved_goal}\n\nAcceptance criteria:\n{criteria_lines}"
 
-    if spec is not None and spec.target is not None:
-        if spec.target.launch_args or spec.target.window_title_re is not None:
-            raise ApplicationError(
-                code=ApplicationErrorCode.CASE_INVALID,
-                category=ApplicationErrorCategory.REQUEST_VALIDATION,
-                message="Quick Test --spec fields 'target.launch_args' and 'target.window_title_re' are not yet supported in direct CLI execution.",
-                action="Use a Windows preset in applications.windows.yaml or omit target.launch_args / target.window_title_re.",
-            )
+    launch_args, window_title_re = _validate_spec_windows_target_options(spec, platform=resolved_platform)
     spec_app = (spec.target.app_path or spec.target.app_id) if (spec is not None and spec.target is not None) else None
     _check_conflict("--app / spec.target", app, spec_app)
     resolved_app = app if app is not None else spec_app
@@ -211,6 +228,8 @@ def merge_quick_test_run_inputs(
         "app": resolved_app,
         "target_id": resolved_target_id,
         "url": resolved_url,
+        "launch_args": launch_args,
+        "window_title_re": window_title_re,
         "save_case": resolved_save_case,
         "sandbox_backend": resolved_sandbox_backend,
         "sandbox_spec": resolved_sandbox_spec,
@@ -237,14 +256,8 @@ def merge_quick_test_replay_inputs(
             details={"spec_platform": spec.platform, "case_platform": case_platform},
         )
 
-    if spec is not None and spec.target is not None:
-        if spec.target.launch_args or spec.target.window_title_re is not None:
-            raise ApplicationError(
-                code=ApplicationErrorCode.CASE_INVALID,
-                category=ApplicationErrorCategory.REQUEST_VALIDATION,
-                message="Quick Test --spec fields 'target.launch_args' and 'target.window_title_re' are not yet supported in direct CLI replay.",
-                action="Use a Windows preset in applications.windows.yaml or omit target.launch_args / target.window_title_re.",
-            )
+    effective_platform = case_platform or (spec.platform if spec is not None else None)
+    launch_args, window_title_re = _validate_spec_windows_target_options(spec, platform=effective_platform)
     spec_app = (spec.target.app_path or spec.target.app_id) if (spec is not None and spec.target is not None) else None
     _check_conflict("--app / spec.target", app, spec_app)
     resolved_app = app if app is not None else spec_app
@@ -276,6 +289,8 @@ def merge_quick_test_replay_inputs(
         "app": resolved_app,
         "device": resolved_device,
         "url": resolved_url,
+        "launch_args": launch_args,
+        "window_title_re": window_title_re,
         "sandbox_backend": resolved_sandbox_backend,
         "sandbox_spec": resolved_sandbox_spec,
     }

@@ -8,9 +8,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, get_args
 
 from fsq_agent.ai_services import validate_quick_test_web_url
-from fsq_agent.application._quick_test import _resolve_explicit_native_app
+from fsq_agent.application._quick_test import _resolve_explicit_native_app, _validate_windows_target_options
 from fsq_agent.application._quick_test_diagnosis import build_quick_test_run_diagnosis
+from fsq_agent.application._result_summary import _safe_encoded_values
 from fsq_agent.application._strict_replay_core import (
+    collect_strict_secret_values,
     execute_strict_replay_core,
     load_strict_case,
     resolve_android_run_serial,
@@ -25,6 +27,7 @@ from fsq_agent.application.contracts import (
 )
 from fsq_agent.config import ProjectConfig, Settings, load_platform_settings, load_project_config, load_windows_application_catalogue
 from fsq_agent.environments import PlatformRuntimeService
+from fsq_agent.execution import RunLifecycleService
 from fsq_agent.models import (
     AndroidWorkspaceTarget,
     ConfigurationError,
@@ -35,7 +38,7 @@ from fsq_agent.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from fsq_agent.models import AndroidVisualAssertionPolicy, HarnessContext
 
@@ -143,6 +146,7 @@ def _bind_native_replay_target(
     ios_udid: str | None,
     preset_id: str | None,
     source: str,
+    launch_args: Sequence[str] = (),
 ) -> dict[str, object]:
     if isinstance(target, AndroidWorkspaceTarget):
         settings.harness.android.app_id = target.app_id
@@ -170,10 +174,12 @@ def _bind_native_replay_target(
     # Windows
     settings.harness.windows.app_path = target.app_path
     settings.harness.windows.window_title_re = target.window_title_re
-    settings.harness.windows.launch_args = []
+    settings.harness.windows.launch_args = list(launch_args)
     resolved = {"platform": "windows", "app_path": str(target.app_path), "source": source}
     if target.window_title_re:
         resolved["window_title_re"] = target.window_title_re
+    if launch_args:
+        resolved["launch_args"] = list(launch_args)
     if preset_id:
         resolved["preset_id"] = preset_id
     return resolved
@@ -182,13 +188,28 @@ def _bind_native_replay_target(
 def replay_quick_test(
     request: QuickTestReplayRequest,
     *,
+    event_sink: Callable[[dict[str, object]], object] | None = None,
     visual_assertion_policy_resolver: Callable[[HarnessContext, int], AndroidVisualAssertionPolicy | None] | None = None,
 ) -> QuickTestReplayResult:
     """Deterministically replay one FSQ Case without Workspace registration, fsq init, or LLM target inference."""
+    replay_secrets: tuple[str, ...] = ()
+
+    def _emit_progress(payload: dict[str, object]) -> None:
+        if event_sink is None:
+            return
+        sanitized = RunLifecycleService.safe_value(dict(payload), replay_secrets)
+        sanitized = _safe_encoded_values(sanitized, replay_secrets)
+        if isinstance(sanitized, dict):
+            event_sink(sanitized)
+
+    _emit_progress({"phase": "preparing", "message": "Preparing Quick Test Case replay..."})
+
     current_directory = request.current_directory.expanduser().resolve()
     case_path = _resolve_replay_case_path(request.case_path, current_directory)
     case, source_before = load_strict_case(case_path)
     platform = case.config.platform
+
+    _validate_windows_target_options(platform, launch_args=request.launch_args, window_title_re=request.window_title_re)
 
     if platform == "web" and request.app is not None:
         raise ApplicationError(
@@ -287,6 +308,8 @@ def replay_quick_test(
             catalogue=windows_catalogue,
             runtime=PlatformRuntimeService(),
         )
+        if isinstance(target, WindowsWorkspaceTarget) and request.window_title_re is not None:
+            target = target.model_copy(update={"window_title_re": request.window_title_re})
         resolved_target = _bind_native_replay_target(
             platform=platform,
             target=target,
@@ -295,9 +318,21 @@ def replay_quick_test(
             ios_udid=ios_udid,
             preset_id=preset_id,
             source=app_source,
+            launch_args=request.launch_args,
         )
 
+    replay_secrets = collect_strict_secret_values(settings)
     os.makedirs(runs_dir, exist_ok=True)
+    _emit_progress({"phase": "running", "case_id": case.id, "platform": platform, "message": f"Replaying Case '{case.id}'..."})
+
+    def _forward_runner_event(raw_event: dict[str, object]) -> None:
+        if event_sink is None:
+            return
+        forwarded = dict(raw_event)
+        if not forwarded.get("phase"):
+            forwarded["phase"] = "running"
+        _emit_progress(forwarded)
+
     core_result = execute_strict_replay_core(
         case_path=case_path,
         case=case,
@@ -310,8 +345,10 @@ def replay_quick_test(
         ios_udid=ios_udid,
         visual_assertion_policy_resolver=visual_assertion_policy_resolver,
         generate_html_report=True,
+        event_callback=_forward_runner_event if event_sink is not None else None,
+        extra_secrets=replay_secrets,
     )
-    replay_secrets = (*settings.runtime_secrets.private_values().values(), settings.agent_runtime.api_key)
+    _emit_progress({"phase": "finalizing", "run_id": core_result.run_id, "status": core_result.status, "message": "Finalizing Quick Test replay result..."})
     replay_diagnosis = build_quick_test_run_diagnosis(
         status=core_result.status,
         summary=core_result.summary,

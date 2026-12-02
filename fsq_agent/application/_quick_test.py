@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, get_args
 
@@ -350,9 +351,30 @@ def _resolve_explicit_native_app(
     return IOSWorkspaceTarget(bundle_id=raw_app), raw_app, None
 
 
+def _validate_windows_target_options(platform: str, *, launch_args: Sequence[str], window_title_re: str | None) -> None:
+    if (launch_args or window_title_re is not None) and platform != "windows":
+        raise ApplicationError(
+            code=ApplicationErrorCode.CASE_INVALID,
+            category=ApplicationErrorCategory.REQUEST_VALIDATION,
+            message="'launch_args' and 'window_title_re' are supported only for Windows targets.",
+            action="Omit launch_args / window_title_re or target the Windows platform.",
+        )
+    if window_title_re is not None:
+        try:
+            re.compile(window_title_re)
+        except re.error as exc:
+            raise ApplicationError(
+                code=ApplicationErrorCode.CASE_INVALID,
+                category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                message=f"Invalid window_title_re regular expression: {exc}",
+                action="Provide a valid Python regular expression for window_title_re.",
+            ) from None
+
+
 def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Callable[[], None] | None = None) -> QuickTestPrepareResult:
     cancel = check_cancelled or (lambda: None)
     cancel()
+    _validate_windows_target_options(request.platform, launch_args=request.launch_args, window_title_re=request.window_title_re)
 
     project_config: ProjectConfig | None = None
     project_base_dir = request.project_directory.resolve() if request.project_directory is not None else None
@@ -606,8 +628,17 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
             else:
                 raise _error("application_missing", target_name=intent.target_name, reason=intent.explanation or "missing_application")
 
+    if request.platform == "windows" and isinstance(target, WindowsWorkspaceTarget):
+        target_updates: dict[str, object] = {}
+        if request.window_title_re is not None:
+            target_updates["window_title_re"] = request.window_title_re
+        if request.launch_args:
+            target_updates["launch_args"] = subprocess.list2cmdline(request.launch_args)
+        if target_updates:
+            target = target.model_copy(update=target_updates)
+
     cancel()
-    _bind_target(settings, target, effective_target_id)
+    _bind_target(settings, target, effective_target_id, launch_args=request.launch_args)
     try:
         validate_runtime_settings(settings)
         available, _, _ = runtime.check_target_availability(settings)
@@ -622,7 +653,7 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
     elif request.platform == "ios":
         for field in _IOS_SIGNING_FIELDS:
             setattr(frozen.harness.ios, field, None)
-    _bind_target(frozen, target, effective_target_id)
+    _bind_target(frozen, target, effective_target_id, launch_args=request.launch_args)
     if request.platform == "web":
         frozen.harness.web.base_url = address
     cancel()
@@ -642,7 +673,7 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
     )
 
 
-def _bind_target(settings, target, target_id):
+def _bind_target(settings, target, target_id, *, launch_args: Sequence[str] = ()):
     if isinstance(target, AndroidWorkspaceTarget):
         settings.harness.android.app_id = target.app_id
         settings.harness.android.serial = target_id
@@ -659,7 +690,7 @@ def _bind_target(settings, target, target_id):
     else:
         settings.harness.windows.app_path = target.app_path
         settings.harness.windows.window_title_re = target.window_title_re
-        settings.harness.windows.launch_args = []
+        settings.harness.windows.launch_args = list(launch_args)
 
 
 def _check_ios_signing(settings: Settings, goal: str) -> None:

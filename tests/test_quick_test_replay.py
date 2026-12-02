@@ -455,3 +455,244 @@ def test_replay_project_config_target_id_web_ambiguity_and_desktop_device_reject
     assert inherited_wsb.exit_code == 0, inherited_wsb.output
     assert inherited_specs
     assert inherited_specs[-1].kind == "quick_test_replay"
+
+
+def test_replay_quick_test_windows_launch_args_and_window_title_re_and_rejections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work_dir = tmp_path / "win-replay"
+    work_dir.mkdir()
+    user_root = tmp_path / "user-fsq"
+    exe = work_dir / "app.exe"
+    exe.write_bytes(b"MZ")
+    win_case = _write_case(work_dir / "win.fsq.yaml", platform="windows")
+    mac_case = _write_case(work_dir / "mac.fsq.yaml", platform="macos", app_id="com.apple.Calculator")
+
+    captured: dict[str, object] = {}
+    _patch_replay_execution(monkeypatch, captured)
+
+    res = replay_quick_test(
+        QuickTestReplayRequest(
+            case_path=win_case,
+            current_directory=work_dir,
+            app="app.exe",
+            launch_args=["--profile-directory=Default", "--lang=en-US"],
+            window_title_re=".*Custom Edge.*",
+            user_config_root=user_root,
+        )
+    )
+    assert res.status == "success"
+    assert captured["harness_settings"].windows.launch_args == ["--profile-directory=Default", "--lang=en-US"]
+    assert captured["harness_settings"].windows.window_title_re == ".*Custom Edge.*"
+    assert res.resolved_target["launch_args"] == ["--profile-directory=Default", "--lang=en-US"]
+    assert res.resolved_target["window_title_re"] == ".*Custom Edge.*"
+
+    # Non-Windows Case rejects launch_args and window_title_re with CASE_INVALID
+    with pytest.raises(ApplicationError) as non_win_exc:
+        replay_quick_test(
+            QuickTestReplayRequest(
+                case_path=mac_case,
+                current_directory=work_dir,
+                launch_args=["--foo"],
+                user_config_root=user_root,
+            )
+        )
+    assert non_win_exc.value.code == ApplicationErrorCode.CASE_INVALID
+    assert non_win_exc.value.category == ApplicationErrorCategory.REQUEST_VALIDATION
+
+    # Invalid regex rejected with CASE_INVALID
+    with pytest.raises(ApplicationError) as bad_re_exc:
+        replay_quick_test(
+            QuickTestReplayRequest(
+                case_path=win_case,
+                current_directory=work_dir,
+                app="app.exe",
+                window_title_re="[unclosed",
+                user_config_root=user_root,
+            )
+        )
+    assert bad_re_exc.value.code == ApplicationErrorCode.CASE_INVALID
+    assert bad_re_exc.value.category == ApplicationErrorCategory.REQUEST_VALIDATION
+
+
+def test_replay_quick_test_event_sink_and_cli_jsonl_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work_dir = tmp_path / "stream-replay"
+    work_dir.mkdir()
+    user_root = tmp_path / "user-fsq"
+    mac_case = _write_case(work_dir / "mac.fsq.yaml", platform="macos", app_id="com.apple.Calculator")
+
+    captured: dict[str, object] = {}
+    _patch_replay_execution(monkeypatch, captured)
+
+    seen_events: list[dict[str, object]] = []
+    res = replay_quick_test(
+        QuickTestReplayRequest(case_path=mac_case, current_directory=work_dir, user_config_root=user_root),
+        event_sink=seen_events.append,
+    )
+    assert res.status == "success"
+    assert seen_events[0]["phase"] == "preparing"
+    assert any(ev.get("phase") == "running" and ev.get("case_id") == mac_case.stem.replace(".fsq", "") for ev in seen_events)
+    assert any(ev.get("event_type") == "step_start" and ev.get("phase") in {"running", "prepare", "invoke", "settle", "finalize"} for ev in seen_events)
+    assert seen_events[-1]["phase"] == "finalizing"
+    assert seen_events[-1]["run_id"] == res.run_id
+
+    # CLI --output jsonl emits event records followed by a single terminal result record (no duplicate events)
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._main.replay_quick_test",
+        lambda req, *, event_sink=None: (
+            (event_sink({"phase": "preparing", "message": "Preparing..."}) if event_sink else None),
+            (event_sink({"phase": "running", "event_type": "step_start", "step_id": "step-1"}) if event_sink else None),
+            (event_sink({"phase": "finalizing", "run_id": res.run_id, "status": "success", "message": "Finalizing..."}) if event_sink else None),
+            res,
+        )[-1],
+    )
+    cli_res = CliRunner().invoke(cli_main, ["--output", "jsonl", "quick-test", "replay", str(mac_case)])
+    assert cli_res.exit_code == 0, cli_res.output
+    records = [json.loads(line) for line in cli_res.output.splitlines() if line.strip()]
+    event_records = [rec for rec in records if rec["type"] == "event"]
+    result_records = [rec for rec in records if rec["type"] == "result"]
+    assert len(event_records) == 3
+    assert [rec["event"]["phase"] for rec in event_records] == ["preparing", "running", "finalizing"]
+    assert len(result_records) == 1
+    assert records[-1]["type"] == "result"
+
+
+def test_cli_quick_test_replay_wsb_forwards_app_source_from_project_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import SandboxExecutionOutcome
+
+    work_dir = tmp_path / "wsb-src-repo"
+    work_dir.mkdir()
+    win_case = _write_case(work_dir / "win.fsq.yaml", platform="windows")
+    (work_dir / "fsq.yaml").write_text("windows:\n  app: edge-canary\n  sandbox: wsb\n", encoding="utf-8")
+
+    seen_specs = []
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._main.execute_in_windows_sandbox",
+        lambda spec, **_kw: (
+            seen_specs.append(spec)
+            or SandboxExecutionOutcome(
+                exit_code=0,
+                terminal_record={"type": "result", "status": "success", "result": {"status": "success", "run_id": "wsb-src-1"}},
+                stderr_text="",
+            )
+        ),
+    )
+    monkeypatch.chdir(work_dir)
+    runner = CliRunner()
+
+    # Inherited from fsq.yaml -> app_source == "project_config"
+    cfg_res = runner.invoke(cli_main, ["--output", "json", "quick-test", "replay", str(win_case)])
+    assert cfg_res.exit_code == 0, cfg_res.output
+    assert seen_specs[-1].app == "edge-canary"
+    assert seen_specs[-1].app_source == "project_config"
+
+    # Explicit CLI --app -> app_source == "cli"
+    cli_res = runner.invoke(cli_main, ["--output", "json", "quick-test", "replay", str(win_case), "--app", "notepad"])
+    assert cli_res.exit_code == 0, cli_res.output
+    assert seen_specs[-1].app == "notepad"
+    assert seen_specs[-1].app_source == "cli"
+
+
+def test_replay_quick_test_event_sink_redacts_api_key_and_percent_encoded_secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work_dir = tmp_path / "secret-stream-replay"
+    work_dir.mkdir()
+    user_root = tmp_path / "user-fsq"
+    ios_case = _write_case(work_dir / "ios-secret.fsq.yaml", platform="ios", app_id="com.apple.Preferences")
+
+    monkeypatch.setattr(
+        core_module.IOSDeviceDiscovery,
+        "discover",
+        lambda _self: IOSDeviceDiscoveryResult(devices=(IOSDevice(udid="SIM-UDID-1", name="iPhone 16", kind="simulator", state="booted"),)),
+    )
+
+    raw_load_platform_settings = replay_module.load_platform_settings
+
+    def fake_load_settings(platform: str, *, user_config_root: Path | None = None):
+        loaded = raw_load_platform_settings(platform, user_config_root=user_config_root).model_copy(deep=True)
+        loaded.agent_runtime.api_key = "sk-live-agent-secret-999"
+        loaded.runtime_secrets.set_values({"OAUTH_STATE": "secret/token=123"})
+        loaded.harness.ios.xcode_org_id = "TEAMSECRET9"
+        loaded.harness.ios.xcode_signing_id = "Apple Dev Secret Identity"
+        loaded.harness.ios.updated_wda_bundle_id = "com.private.wda.secret"
+        return loaded
+
+    monkeypatch.setattr(replay_module, "load_platform_settings", fake_load_settings)
+
+    class _LeakingHarness(_FakeHarness):
+        def before_action(self, _step, _context) -> None:
+            raise RuntimeError("Upstream failed using sk-live-agent-secret-999 and redirect https://auth.example.com/callback?next=secret%2Ftoken%3D123 for TEAMSECRET9 / com.private.wda.secret")
+
+    def fake_create_harness(self, *, platform: str, **_kwargs):
+        return _LeakingHarness(captured={}, platform=platform)
+
+    monkeypatch.setattr(core_module.HarnessFactory, "create_harness", fake_create_harness)
+    monkeypatch.setattr(core_module, "validate_strict_core_settings", lambda *_args, **_kwargs: None)
+
+    seen_events: list[dict[str, object]] = []
+    res = replay_quick_test(
+        QuickTestReplayRequest(case_path=ios_case, current_directory=work_dir, user_config_root=user_root),
+        event_sink=seen_events.append,
+    )
+    assert res.status == "failed"
+    assert any(ev.get("event_type") in {"step_error", "phase_finish"} for ev in seen_events)
+
+    serialized_events = json.dumps(seen_events)
+    assert "sk-live-agent-secret-999" not in serialized_events
+    assert "secret%2Ftoken%3D123" not in serialized_events
+    assert "secret/token=123" not in serialized_events
+    assert "TEAMSECRET9" not in serialized_events
+    assert "com.private.wda.secret" not in serialized_events
+
+
+def test_cli_quick_test_wsb_subdirectory_resolves_project_relative_exe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import SandboxExecutionOutcome
+
+    project_root = tmp_path / "win-project"
+    nested_cwd = project_root / "sub" / "nested"
+    nested_cwd.mkdir(parents=True)
+    exe_file = project_root / "build" / "app.exe"
+    exe_file.parent.mkdir(parents=True)
+    exe_file.write_bytes(b"MZ")
+    (project_root / "fsq.yaml").write_text("windows:\n  app: build/app.exe\n  sandbox: wsb\n", encoding="utf-8")
+    win_case = _write_case(project_root / "cases" / "smoke.fsq.yaml", platform="windows")
+
+    seen_specs = []
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._main.execute_in_windows_sandbox",
+        lambda spec, **_kw: (
+            seen_specs.append(spec)
+            or SandboxExecutionOutcome(
+                exit_code=0,
+                terminal_record={"type": "result", "status": "success", "result": {"status": "success", "run_id": "wsb-sub-1"}},
+                stderr_text="",
+            )
+        ),
+    )
+    monkeypatch.chdir(nested_cwd)
+    runner = CliRunner()
+
+    replay_res = runner.invoke(cli_main, ["--output", "json", "quick-test", "replay", str(win_case), "--sandbox", "wsb"])
+    assert replay_res.exit_code == 0, replay_res.output
+    assert seen_specs[-1].kind == "quick_test_replay"
+    assert seen_specs[-1].app == str(exe_file.resolve())
+    assert seen_specs[-1].app_source == "project_config"
+
+    run_res = runner.invoke(
+        cli_main,
+        ["--output", "json", "quick-test", "run", "--platform", "windows", "--goal", "Verify main window", "--sandbox", "wsb"],
+    )
+    assert run_res.exit_code == 0, run_res.output
+    assert seen_specs[-1].kind == "quick_test_run"
+    assert seen_specs[-1].app == str(exe_file.resolve())
+    assert seen_specs[-1].app_source == "project_config"
+
+    # Invalid fsq.yaml app path (e.g. parent traversal when resolve_app_path rejects it) maps to CONFIGURATION_INVALID (exit 3)
+    from fsq_agent.config import ProjectConfig
+
+    monkeypatch.setattr(
+        ProjectConfig,
+        "resolve_app_path",
+        lambda _self, _raw: (_ for _ in ()).throw(replay_module.ConfigurationError("Project fsq.yaml path escapes the project root.", context={"field": "app", "reason": "path_escape"})),
+    )
+    bad_replay = runner.invoke(cli_main, ["--output", "json", "quick-test", "replay", str(win_case), "--sandbox", "wsb"])
+    assert bad_replay.exit_code == 3, bad_replay.output
+    assert json.loads(bad_replay.output)["error"]["code"] == "configuration.invalid"

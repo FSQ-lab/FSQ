@@ -20,6 +20,7 @@ from fsq_agent.adapters.cli._windows_sandbox import (
     SandboxExecutionOutcome,
     _build_guest_cli_args,
     _parse_wsb_raw_exit_code,
+    _recover_sandbox_recorded_case,
     _run_sandbox_setup_commands,
     render_wsb_config_xml,
     resolve_sandbox_mounts_and_guest_app,
@@ -52,20 +53,20 @@ from fsq_agent.application.contracts import (
 from fsq_agent.application.contracts import (
     QuickTestTargetSpec as ContractsQuickTestTargetSpec,
 )
-from fsq_agent.application.workspace import (
-    QuickTestDiagnosis as WorkspaceQuickTestDiagnosis,
+from fsq_agent.application.quick_test import (
+    QuickTestDiagnosis as ResourceQuickTestDiagnosis,
 )
-from fsq_agent.application.workspace import (
-    QuickTestSandboxMount as WorkspaceQuickTestSandboxMount,
+from fsq_agent.application.quick_test import (
+    QuickTestSandboxMount as ResourceQuickTestSandboxMount,
 )
-from fsq_agent.application.workspace import (
-    QuickTestSandboxSpec as WorkspaceQuickTestSandboxSpec,
+from fsq_agent.application.quick_test import (
+    QuickTestSandboxSpec as ResourceQuickTestSandboxSpec,
 )
-from fsq_agent.application.workspace import (
-    QuickTestSpec as WorkspaceQuickTestSpec,
+from fsq_agent.application.quick_test import (
+    QuickTestSpec as ResourceQuickTestSpec,
 )
-from fsq_agent.application.workspace import (
-    QuickTestTargetSpec as WorkspaceQuickTestTargetSpec,
+from fsq_agent.application.quick_test import (
+    QuickTestTargetSpec as ResourceQuickTestTargetSpec,
 )
 
 # ---------------------------------------------------------------------------
@@ -74,11 +75,11 @@ from fsq_agent.application.workspace import (
 
 
 def test_slice3_contracts_exported_identically_and_forbid_extra_fields(tmp_path: Path) -> None:
-    assert QuickTestTargetSpec is ContractsQuickTestTargetSpec is WorkspaceQuickTestTargetSpec
-    assert QuickTestSandboxMount is ContractsQuickTestSandboxMount is WorkspaceQuickTestSandboxMount
-    assert QuickTestSandboxSpec is ContractsQuickTestSandboxSpec is WorkspaceQuickTestSandboxSpec
-    assert QuickTestSpec is ContractsQuickTestSpec is WorkspaceQuickTestSpec
-    assert QuickTestDiagnosis is ContractsQuickTestDiagnosis is WorkspaceQuickTestDiagnosis
+    assert QuickTestTargetSpec is ContractsQuickTestTargetSpec is ResourceQuickTestTargetSpec
+    assert QuickTestSandboxMount is ContractsQuickTestSandboxMount is ResourceQuickTestSandboxMount
+    assert QuickTestSandboxSpec is ContractsQuickTestSandboxSpec is ResourceQuickTestSandboxSpec
+    assert QuickTestSpec is ContractsQuickTestSpec is ResourceQuickTestSpec
+    assert QuickTestDiagnosis is ContractsQuickTestDiagnosis is ResourceQuickTestDiagnosis
 
     spec = QuickTestSpec(
         platform="windows",
@@ -817,11 +818,9 @@ def test_wsb_quick_test_replay_guest_args_and_strip_sandbox_paths(tmp_path: Path
     )
     external_case, args = _build_guest_cli_args(
         spec,
-        host_mount_root=tmp_path / "qt-root",
-        guest_mount_root=r"C:\Users\WDAGUtilityAccount\.fsq\quick-test",
         guest_app=r"C:\fsq_app\msedge.exe",
     )
-    assert external_case == [(rf"C:\fsq_sandbox\case_src\{case_path.name}", case_path.resolve())]
+    assert external_case == [(rf"C:\fsq_sandbox\case_src\000\{case_path.name}", case_path.resolve())]
     assert "quick-test" in args
     assert "replay" in args
     assert "--app" in args
@@ -834,77 +833,101 @@ def test_wsb_quick_test_replay_guest_args_and_strip_sandbox_paths(tmp_path: Path
     assert "appId" not in header
 
 
-def test_wsb_quick_test_run_with_app_and_save_promotes_on_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    recorded_bytes = b"schemaVersion: fsq.ai-test/v1\nname: Dark Mode\ndescription: Toggle dark mode\nplatform: windows\n---\n- waitMs:\n    duration_ms: 100\n"
+@pytest.mark.parametrize(("command", "operation"), [(("quick-test", "run"), "quick-test.run"), (("case", "create"), "case.create")])
+@pytest.mark.parametrize("output", ["json", "jsonl"])
+def test_wsb_explore_app_and_save_promotes_on_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command, operation, output) -> None:
+    from hashlib import sha256
+
+    from fsq_agent.execution import RunLifecycleService, RunSource, allocate_run
+    from fsq_agent.models import EvidenceBundle, RunnerStepResult, VerificationResult
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    root = tmp_path / ".fsq" / "quick-test"
+    run = allocate_run(workspace=root, workspace_name="quick-test", platform="windows", source_id="fixture", mode="explore", source=RunSource(kind="goal", goal_summary="Verify the fixture"))
+    run_dir = root / ".fsq/runs/windows" / run.run_id
+    candidate = run_dir / "recorded.fsq.yaml"
+    original_candidate = b"schemaVersion: fsq.ai-test/v1\nname: Dark Mode\nplatform: windows\nappId: 'C:\\fsq_app\\fixture.exe'\n---\n- waitMs:\n    duration_ms: 100\n"
+    candidate.write_bytes(original_candidate)
+    mapping = [{"command_index": 0, "source_step_id": "source", "step_execution_id": "execution", "invocation_path": ["root", "0"]}]
+    (run_dir / "recording.json").write_text(
+        json.dumps(
+            {
+                "status": "recorded",
+                "validation_status": "passed",
+                "draft": False,
+                "source_run_id": run.run_id,
+                "source_status": "success",
+                "command_mapping": mapping,
+            }
+        ),
+        encoding="utf-8",
+    )
+    lifecycle = RunLifecycleService()
+    step = RunnerStepResult(step_id="execution", step_execution_id="execution", source_step_id="source", invocation_path=("root", "0"), status="passed")
+    bundle = EvidenceBundle(bundle_id="fixture", run_id=run.run_id, completeness="complete", steps=[step])
+    frozen = lifecycle.freeze(run_dir, run, bundle=bundle, verification=VerificationResult(status="success", summary="Passed"))
+    lifecycle.finalize(run_dir, run, execution_result=frozen)
+    frozen_record = (run_dir / "execution-result.json").read_bytes()
     captured_specs: list[SandboxCommandSpec] = []
 
     def fake_wsb(spec: SandboxCommandSpec, **_kw) -> SandboxExecutionOutcome:
         captured_specs.append(spec)
-        return SandboxExecutionOutcome(
-            exit_code=0,
-            terminal_record={
-                "type": "result",
+        terminal_record = {
+            "type": "result",
+            "status": "success",
+            "result": {
                 "status": "success",
-                "result": {
-                    "status": "success",
-                    "run_id": "wsb-run-save-1",
-                    "summary": "Dark mode enabled",
-                    "recording_draft": False,
-                    "warnings": [],
-                },
+                "run_id": run.run_id,
+                "summary": "Dark mode enabled",
+                "candidate_case_path": str(candidate),
+                "recording_draft": False,
+                "warnings": [],
             },
-            stderr_text="",
-            recovered_candidate_bytes=recorded_bytes,
-        )
+        }
+        recovered = _recover_sandbox_recorded_case(host_mount_root=root, terminal_record=terminal_record, mounts=())
+        return SandboxExecutionOutcome(0, terminal_record, "", recovered_candidate=recovered)
 
     monkeypatch.setattr("fsq_agent.adapters.cli._main.execute_in_windows_sandbox", fake_wsb)
     monkeypatch.chdir(tmp_path)
 
     runner = CliRunner()
-    res = runner.invoke(
-        cli_main,
-        [
-            "--output",
-            "json",
-            "quick-test",
-            "run",
-            "--platform",
-            "windows",
-            "--app",
-            "edge-canary",
-            "--sandbox",
-            "wsb",
-            "--goal",
-            "Enable dark mode",
-            "--save",
-            "settings/dark-mode",
-        ],
-    )
+    args = ["--output", output, *command, "--platform", "windows", "--app", "edge-canary", "--sandbox", "wsb", "--goal", "Enable dark mode", "--save", "settings/dark-mode"]
+    res = runner.invoke(cli_main, args)
     assert res.exit_code == 0, res.output
     assert captured_specs[0].app == "edge-canary"
     assert captured_specs[0].save_case == "settings/dark-mode"
     env = json.loads(res.output)
+    assert env["operation"] == operation
     saved_path = tmp_path / "fsq-tests" / "windows" / "settings" / "dark-mode.fsq.yaml"
     assert saved_path.is_file()
     assert env["result"]["save_case_outcome"] == "created"
     assert Path(env["result"]["saved_case_path"]) == saved_path.resolve()
+    published = saved_path.read_bytes()
+    relation = json.loads((run_dir / "lineage.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert relation["candidate_digest"] == sha256(original_candidate).hexdigest()
+    assert relation["case_digest"] == sha256(published).hexdigest()
+    assert relation["originating_run_id"] == run.run_id
+    assert relation["command_mapping"] == mapping
+    assert (run_dir / relation["saved_snapshot_path"]).read_bytes() == published
+    assert b"fsq_app" not in published
+
+    original = b"A different pre-existing Case.\n"
+    saved_path.write_bytes(original)
+    conflict = runner.invoke(cli_main, args)
+    assert conflict.exit_code == 1, conflict.output
+    failure = json.loads(conflict.output)
+    assert failure["type"] == "result"
+    assert failure["operation"] == operation
+    assert failure["status"] == "failed"
+    assert failure["result"]["status"] == "success"
+    assert failure["result"]["save_case_outcome"] == "conflict"
+    assert failure["error"]["code"] == ("case.publication_conflict" if operation == "case.create" else "quick_test.save_case_conflict")
+    assert failure["result"]["diagnosis"]["stage"] == "save_case"
+    assert saved_path.read_bytes() == original
+    assert candidate.read_bytes() == original_candidate
+    assert (run_dir / "execution-result.json").read_bytes() == frozen_record
 
 
 # ---------------------------------------------------------------------------
 # 5. Bundled SKILL.md reflects Slice 3 unified CLI, --spec, WSB, diagnosis
 # ---------------------------------------------------------------------------
-
-
-def test_bundled_skill_documents_slice3_capabilities() -> None:
-    skill_text = (Path(__file__).resolve().parents[1] / "fsq_agent" / "resources" / "skills" / "fsq" / "SKILL.md").read_text(encoding="utf-8")
-    for token in (
-        "quick-test replay",
-        "--app",
-        "--save",
-        "--spec -",
-        "--sandbox wsb",
-        "diagnosis",
-        "sandbox_setup",
-        r"C:\fsq_app",
-    ):
-        assert token in skill_text, f"Missing {token!r} in SKILL.md"

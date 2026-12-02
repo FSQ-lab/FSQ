@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 import uuid
@@ -16,15 +18,15 @@ from typing import TYPE_CHECKING, Literal, get_args
 from xml.etree import ElementTree as ET
 
 from fsq_agent.ai_services import validate_quick_test_web_url
-from fsq_agent.application._quick_test import _resolve_explicit_native_app, _validate_windows_target_options
+from fsq_agent.application._case_suggestion import suggest_case
+from fsq_agent.application._quick_test import _bind_runtime_paths, _bind_target, _require_ios_signing, _resolve_explicit_native_app, _run_store_root, _validate_windows_target_options
 from fsq_agent.application._quick_test_diagnosis import build_quick_test_error_diagnosis, build_quick_test_run_diagnosis
-from fsq_agent.application._result_summary import _safe_encoded_values
 from fsq_agent.application._strict_replay_core import (
     collect_strict_secret_values,
     execute_strict_replay_core,
     load_strict_case,
     resolve_android_run_serial,
-    resolve_ios_run_udid,
+    resolve_ios_run_device,
 )
 from fsq_agent.application.contracts import (
     ApplicationError,
@@ -35,28 +37,25 @@ from fsq_agent.application.contracts import (
     QuickTestSuiteReplayRequest,
     QuickTestSuiteReplayResult,
 )
+from fsq_agent.application.doctor import diagnose_platform_settings
+from fsq_agent.application.runs import _contained_existing
 from fsq_agent.case_dsl import FsqCaseLoader, is_fsq_case_file
 from fsq_agent.config import ProjectConfig, Settings, load_platform_settings, load_project_config, load_windows_application_catalogue
 from fsq_agent.environments import PlatformRuntimeService
-from fsq_agent.execution import RunLifecycleService
+from fsq_agent.execution import RunLifecycleService, load_run_metadata
 from fsq_agent.models import (
-    AndroidWorkspaceTarget,
+    AndroidTarget,
     ConfigurationError,
-    IOSWorkspaceTarget,
-    MacOSWorkspaceTarget,
-    WebWorkspaceTarget,
-    WindowsWorkspaceTarget,
+    IOSTarget,
+    MacOSTarget,
+    WebTarget,
+    WindowsTarget,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from fsq_agent.models import AndroidVisualAssertionPolicy, HarnessContext
-
-
-def _quick_test_runs_root(user_config_root: Path | None) -> Path:
-    base = user_config_root.expanduser().resolve() if user_config_root is not None else (Path.home() / ".fsq").resolve()
-    return base / "quick-test"
 
 
 def _resolve_replay_case_path(case_path: Path, current_directory: Path) -> Path:
@@ -68,12 +67,20 @@ def _resolve_replay_case_path(case_path: Path, current_directory: Path) -> Path:
             message=f"Case not found: {case_path}",
             action="Provide an existing *.fsq.yaml Case path.",
         )
-    return candidate.resolve()
+    resolved = candidate.resolve()
+    if not is_fsq_case_file(resolved):
+        raise ApplicationError(
+            code=ApplicationErrorCode.CASE_INVALID,
+            category=ApplicationErrorCategory.REQUEST_VALIDATION,
+            message="Unsupported Case filename.",
+            action="Provide an existing *.fsq.yaml Case path.",
+        )
+    return resolved
 
 
 def _resolve_web_channel_and_executable(explicit_channel: str | None) -> tuple[str, Path]:
     runtime = PlatformRuntimeService()
-    supported = get_args(WebWorkspaceTarget.model_fields["browser_channel"].annotation)
+    supported = get_args(WebTarget.model_fields["browser_channel"].annotation)
     if explicit_channel is not None:
         if explicit_channel not in supported:
             raise ApplicationError(
@@ -150,8 +157,7 @@ def _resolve_native_app_source(
 
 def _bind_native_replay_target(
     *,
-    platform: str,
-    target: AndroidWorkspaceTarget | MacOSWorkspaceTarget | IOSWorkspaceTarget | WindowsWorkspaceTarget,
+    target: AndroidTarget | MacOSTarget | IOSTarget | WindowsTarget,
     settings: Settings,
     android_serial: str | None,
     ios_udid: str | None,
@@ -159,23 +165,17 @@ def _bind_native_replay_target(
     source: str,
     launch_args: Sequence[str] = (),
 ) -> dict[str, object]:
-    if isinstance(target, AndroidWorkspaceTarget):
-        settings.harness.android.app_id = target.app_id
-        settings.harness.android.serial = android_serial
+    _bind_target(settings, target, android_serial or ios_udid, launch_args=launch_args)
+    if isinstance(target, AndroidTarget):
         return {"platform": "android", "app_id": target.app_id, "device": android_serial, "source": source}
-    if isinstance(target, IOSWorkspaceTarget):
-        settings.harness.ios.bundle_id = target.bundle_id
-        settings.harness.ios.app_path = target.app_path
-        settings.harness.ios.udid = ios_udid
+    if isinstance(target, IOSTarget):
         resolved: dict[str, object] = {"platform": "ios", "device": ios_udid, "source": source}
         if target.bundle_id:
             resolved["bundle_id"] = target.bundle_id
         if target.app_path is not None:
             resolved["app_path"] = str(target.app_path)
         return resolved
-    if isinstance(target, MacOSWorkspaceTarget):
-        settings.harness.macos.bundle_id = target.bundle_id
-        settings.harness.macos.app_path = target.app_path
+    if isinstance(target, MacOSTarget):
         resolved = {"platform": "macos", "source": source}
         if target.bundle_id:
             resolved["bundle_id"] = target.bundle_id
@@ -183,9 +183,6 @@ def _bind_native_replay_target(
             resolved["app_path"] = str(target.app_path)
         return resolved
     # Windows
-    settings.harness.windows.app_path = target.app_path
-    settings.harness.windows.window_title_re = target.window_title_re
-    settings.harness.windows.launch_args = list(launch_args)
     resolved = {"platform": "windows", "app_path": str(target.app_path), "source": source}
     if target.window_title_re:
         resolved["window_title_re"] = target.window_title_re
@@ -200,24 +197,28 @@ def replay_quick_test(
     request: QuickTestReplayRequest,
     *,
     event_sink: Callable[[dict[str, object]], object] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    expected_source_sha256: str | None = None,
     visual_assertion_policy_resolver: Callable[[HarnessContext, int], AndroidVisualAssertionPolicy | None] | None = None,
 ) -> QuickTestReplayResult:
-    """Deterministically replay one FSQ Case without Workspace registration, fsq init, or LLM target inference."""
-    replay_secrets: tuple[str, ...] = ()
+    """Deterministically replay one FSQ Case without model target inference."""
 
     def _emit_progress(payload: dict[str, object]) -> None:
-        if event_sink is None:
-            return
-        sanitized = RunLifecycleService.safe_value(dict(payload), replay_secrets)
-        sanitized = _safe_encoded_values(sanitized, replay_secrets)
-        if isinstance(sanitized, dict):
-            event_sink(sanitized)
+        if event_sink is not None:
+            event_sink(payload)
 
     _emit_progress({"phase": "preparing", "message": "Preparing Quick Test Case replay..."})
 
     current_directory = request.current_directory.expanduser().resolve()
     case_path = _resolve_replay_case_path(request.case_path, current_directory)
     case, source_before = load_strict_case(case_path)
+    if expected_source_sha256 is not None and hashlib.sha256(source_before).hexdigest() != expected_source_sha256:
+        raise ApplicationError(
+            code=ApplicationErrorCode.RUN_SOURCE_CHANGED,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message="Case source changed after it was selected for replay.",
+            action="Review the current Case and submit a new request.",
+        )
     platform = case.config.platform
 
     _validate_windows_target_options(platform, launch_args=request.launch_args, window_title_re=request.window_title_re)
@@ -257,13 +258,10 @@ def replay_quick_test(
         ) from exc
     platform_cfg = project_config.platform_config(platform) if project_config is not None else None
 
-    quick_test_root = _quick_test_runs_root(request.user_config_root)
-    runs_dir = quick_test_root / ".fsq" / "runs" / platform
-    settings = load_platform_settings(platform, user_config_root=request.user_config_root).model_copy(deep=True)
-    settings.workspace.root_dir = quick_test_root
-    settings.output.runs_dir = runs_dir
-    settings.cases.dir = case_path.parent
-
+    quick_test_root = _run_store_root(request.user_config_root)
+    settings = load_platform_settings(platform, user_config_root=request.user_config_root, load_provider=False)
+    _bind_runtime_paths(settings, quick_test_root, case_path.parent)
+    physical_ios = False
     android_serial: str | None = None
     ios_udid: str | None = None
     resolved_target: dict[str, object]
@@ -305,24 +303,26 @@ def replay_quick_test(
         if platform == "android":
             android_serial = resolve_android_run_serial(settings, effective_device)
         elif platform == "ios":
-            ios_udid = resolve_ios_run_udid(settings, effective_device)
+            device = resolve_ios_run_device(effective_device)
+            ios_udid = device.udid
+            physical_ios = device.kind == "device"
+            if physical_ios:
+                _require_ios_signing(settings, request.user_config_root)
         windows_catalogue = load_windows_application_catalogue() if platform == "windows" else None
         base_dir = project_config.root_dir if (from_project_config and project_config is not None) else current_directory
         target, _display_name, preset_id = _resolve_explicit_native_app(
+            bundle_id_only=platform == "ios" and app_source == "case_header",
             platform=platform,
             raw_app=raw_app,
-            target_id=android_serial or ios_udid,
-            physical_ios=False,
+            physical_ios=physical_ios,
             base_dir=base_dir,
             from_project_config=from_project_config,
             project_config=project_config,
             catalogue=windows_catalogue,
-            runtime=PlatformRuntimeService(),
         )
-        if isinstance(target, WindowsWorkspaceTarget) and request.window_title_re is not None:
+        if isinstance(target, WindowsTarget) and request.window_title_re is not None:
             target = target.model_copy(update={"window_title_re": request.window_title_re})
         resolved_target = _bind_native_replay_target(
-            platform=platform,
             target=target,
             settings=settings,
             android_serial=android_serial,
@@ -332,34 +332,44 @@ def replay_quick_test(
             launch_args=request.launch_args,
         )
 
-    replay_secrets = collect_strict_secret_values(settings)
-    os.makedirs(runs_dir, exist_ok=True)
-    _emit_progress({"phase": "running", "case_id": case.id, "platform": platform, "message": f"Replaying Case '{case.id}'..."})
-
-    def _forward_runner_event(raw_event: dict[str, object]) -> None:
-        if event_sink is None:
-            return
-        forwarded = dict(raw_event)
-        if not forwarded.get("phase"):
-            forwarded["phase"] = "running"
-        _emit_progress(forwarded)
+    diagnosis = diagnose_platform_settings(settings, provider_checks=False)
+    if diagnosis.commands.case_test.status != "ready":
+        blocked = diagnosis.commands.case_test
+        raise ApplicationError(
+            code=ApplicationErrorCode.QUICK_TEST_PREREQUISITES,
+            category=ApplicationErrorCategory.UNAVAILABLE,
+            message=blocked.message or "Strict replay prerequisites are not ready.",
+            action=blocked.action,
+            details={"platform": platform, "reason": blocked.code},
+        )
 
     core_result = execute_strict_replay_core(
         case_path=case_path,
         case=case,
         source_before=source_before,
         settings=settings,
-        workspace_root=quick_test_root,
-        workspace_name="quick-test",
+        run_store_root=quick_test_root,
         platform=platform,
         android_serial=android_serial,
         ios_udid=ios_udid,
         visual_assertion_policy_resolver=visual_assertion_policy_resolver,
-        generate_html_report=True,
-        event_callback=_forward_runner_event if event_sink is not None else None,
-        extra_secrets=replay_secrets,
+        cancel_check=cancel_check,
+        event_callback=_emit_progress if event_sink is not None else None,
     )
     _emit_progress({"phase": "finalizing", "run_id": core_result.run_id, "status": core_result.status, "message": "Finalizing Quick Test replay result..."})
+    warnings = list(core_result.warnings)
+    suggestion_path, candidate_case_path = None, None
+    if request.suggest and core_result.status != "cancelled":
+        suggestion_path, candidate_case_path = suggest_case(
+            case_path=case_path,
+            case=case,
+            run_dir=core_result.run_dir,
+            report_path=core_result.artifact.path,
+            settings=settings,
+            status=core_result.status,
+            summary=core_result.summary,
+            warnings=warnings,
+        )
     replay_diagnosis = build_quick_test_run_diagnosis(
         status=core_result.status,
         summary=core_result.summary,
@@ -368,7 +378,7 @@ def replay_quick_test(
         repro_case_path=case_path,
         report_path=core_result.report_html_path,
         warnings=core_result.warnings,
-        secrets=replay_secrets,
+        secrets=collect_strict_secret_values(settings),
     )
     return QuickTestReplayResult(
         run_id=core_result.run_id,
@@ -381,9 +391,11 @@ def replay_quick_test(
         report_path=core_result.report_html_path,
         execution_result_path=core_result.execution_result_path,
         evidence_manifest_path=core_result.evidence_manifest_path,
+        suggestion_path=suggestion_path,
+        candidate_case_path=candidate_case_path,
         resolved_target=resolved_target,
         diagnosis=replay_diagnosis,
-        warnings=list(core_result.warnings),
+        warnings=warnings,
     )
 
 
@@ -677,6 +689,55 @@ def _aggregate_suite_status(cases: Sequence[QuickTestReplayResult], *, cancelled
     return "success"
 
 
+def _suite_error_result(item: _DiscoveredSuiteCase, error: ApplicationError, run_store: Path) -> QuickTestReplayResult:
+    run_id = None
+    duration_ms = None
+    report_path = execution_result_path = evidence_manifest_path = None
+    allocated_id = error.details.get("run_id")
+    if isinstance(allocated_id, str) and re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,255}", allocated_id, re.IGNORECASE | re.ASCII) and error.details.get("platform") == item.platform:
+        run_dir = run_store / "runs" / item.platform / allocated_id
+        try:
+            if not run_dir.is_symlink() and run_dir.resolve() == run_dir and run_dir.is_dir():
+                # Post-allocation errors retain identity even if persistence failed partway through.
+                run_id = allocated_id
+                if _contained_existing(run_dir, "run.json") is not None:
+                    metadata = load_run_metadata(run_dir)
+                    if (metadata.run_id, metadata.platform, metadata.mode, metadata.source.case_id) == (allocated_id, item.platform, "strict", item.case_id):
+                        index = metadata.artifacts
+                        report_names = (index.html_report, "report.html", index.report_markdown, index.report)
+                        report_path = next(
+                            (path for name in report_names if name and name != metadata.execution_result and (path := _contained_existing(run_dir, name)) is not None),
+                            None,
+                        )
+                        evidence_manifest_path = _contained_existing(run_dir, index.evidence_manifest or "evidence-manifest.json")
+                        duration_ms = metadata.duration_ms
+                        candidate = _contained_existing(run_dir, "execution-result.json")
+                        if candidate is not None:
+                            frozen = RunLifecycleService.load_result(run_dir)
+                            if (frozen.run_id, frozen.platform, frozen.mode) == (allocated_id, item.platform, "strict"):
+                                execution_result_path = candidate
+                                duration_ms = frozen.duration_ms if frozen.duration_ms is not None else duration_ms
+                    else:
+                        run_id = None
+        except (OSError, ValueError, RuntimeError):
+            # Artifact discovery must never replace a Case's original error.
+            pass
+    diagnosis = build_quick_test_error_diagnosis(error).model_copy(update={"repro_case_path": str(item.case_path), "report_path": str(report_path) if report_path is not None else None})
+    return QuickTestReplayResult(
+        run_id=run_id,
+        platform=item.platform,
+        case_id=item.case_id,
+        case_path=item.case_path,
+        status="error",
+        summary=error.message,
+        duration_ms=duration_ms if run_id is not None else 0,
+        report_path=report_path,
+        execution_result_path=execution_result_path,
+        evidence_manifest_path=evidence_manifest_path,
+        diagnosis=diagnosis,
+    )
+
+
 def replay_quick_test_suite(
     request: QuickTestSuiteReplayRequest,
     *,
@@ -687,6 +748,14 @@ def replay_quick_test_suite(
     """Discover, filter, and serially replay one or more FSQ Cases under the unified Suite contract."""
     started = time.monotonic()
     current_directory = request.current_directory.expanduser().resolve()
+    if request.suggest:
+        paths = request.case_paths
+        if len(paths) != 1 or (current_directory / paths[0]).is_dir():
+            raise ApplicationError(
+                code=ApplicationErrorCode.CASE_INVALID,
+                category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                message="--suggest requires exactly one explicit Case file.",
+            )
     effective_platform, matched = discover_quick_test_suite_cases(
         case_paths=request.case_paths,
         current_directory=current_directory,
@@ -715,6 +784,30 @@ def replay_quick_test_suite(
         window_title_re=request.window_title_re,
     )
 
+    run_store = _run_store_root(request.user_config_root) / ".fsq"
+    suites_root = run_store / "suites"
+    source_paths = {item.case_path for item in matched}
+    exports: list[Path | None] = []
+    for path in (request.junit_xml_path, request.markdown_summary_path):
+        if path is None:
+            exports.append(None)
+            continue
+        try:
+            destination = (current_directory / path.expanduser()).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ApplicationError(
+                code=ApplicationErrorCode.CASE_INVALID,
+                category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                message="A suite export destination could not be resolved.",
+            ) from exc
+        if destination in exports or destination in source_paths or is_fsq_case_file(destination) or destination.is_relative_to(run_store):
+            raise ApplicationError(
+                code=ApplicationErrorCode.CASE_INVALID,
+                category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                message="Suite exports must use separate destinations outside Case files and persisted Run data.",
+            )
+        exports.append(destination)
+    junit_target, md_target = exports
     suite_id = f"suite-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     total = len(matched)
 
@@ -797,29 +890,23 @@ def replay_quick_test_suite(
             launch_args=list(request.launch_args),
             window_title_re=request.window_title_re,
             user_config_root=request.user_config_root,
+            suggest=request.suggest,
         )
         try:
             case_result = replay_quick_test(
                 single_request,
                 event_sink=_case_event_sink if event_sink is not None else None,
+                cancel_check=cancel_check,
                 visual_assertion_policy_resolver=visual_assertion_policy_resolver,
             )
         except ApplicationError as exc:
-            if total == 1 and exc.category in {ApplicationErrorCategory.REQUEST_VALIDATION, ApplicationErrorCategory.CONFIGURATION, ApplicationErrorCategory.UNAVAILABLE}:
+            case_result = _suite_error_result(item, exc, run_store)
+            if (
+                total == 1
+                and case_result.run_id is None
+                and exc.category in {ApplicationErrorCategory.REQUEST_VALIDATION, ApplicationErrorCategory.CONFIGURATION, ApplicationErrorCategory.UNAVAILABLE}
+            ):
                 raise
-            error_diag = build_quick_test_error_diagnosis(exc)
-            if error_diag.repro_case_path is None:
-                error_diag = error_diag.model_copy(update={"repro_case_path": str(item.case_path)})
-            case_result = QuickTestReplayResult(
-                run_id=None,
-                platform=item.platform,
-                case_id=item.case_id,
-                case_path=item.case_path,
-                status="error",
-                summary=exc.message,
-                duration_ms=0,
-                diagnosis=error_diag,
-            )
         results.append(case_result)
         warnings.extend(f"{case_result.case_id}: {w}" for w in case_result.warnings)
         _emit_suite_event(
@@ -849,7 +936,7 @@ def replay_quick_test_suite(
     skipped = sum(1 for c in results if c.status == "skipped")
     suite_status = _aggregate_suite_status(results, cancelled=cancelled)
 
-    suites_dir = _quick_test_runs_root(request.user_config_root) / ".fsq" / "suites" / suite_id
+    suites_dir = suites_root / suite_id
     suite_result_path = suites_dir / "suite-result.json"
     junit_written: Path | None = None
     markdown_written: Path | None = None
@@ -872,20 +959,29 @@ def replay_quick_test_suite(
         warnings=warnings,
     )
 
-    if request.junit_xml_path is not None:
-        junit_target = request.junit_xml_path if request.junit_xml_path.is_absolute() else (current_directory / request.junit_xml_path)
-        junit_written = _atomic_write_text(junit_target, render_suite_junit_xml(preliminary))
-    if request.markdown_summary_path is not None:
-        md_target = request.markdown_summary_path if request.markdown_summary_path.is_absolute() else (current_directory / request.markdown_summary_path)
-        markdown_written = _atomic_write_text(md_target, render_suite_markdown_summary(preliminary))
+    if junit_target is not None:
+        try:
+            junit_written = _atomic_write_text(junit_target, render_suite_junit_xml(preliminary))
+        except OSError:
+            warnings.append("quick_test.junit_export_failed: completed Case results are preserved.")
+    if md_target is not None:
+        try:
+            markdown_written = _atomic_write_text(md_target, render_suite_markdown_summary(preliminary))
+        except OSError:
+            warnings.append("quick_test.markdown_export_failed: completed Case results are preserved.")
 
     final_result = preliminary.model_copy(
         update={
+            "warnings": warnings,
             "junit_xml_path": junit_written,
             "markdown_summary_path": markdown_written,
         }
     )
-    _atomic_write_text(suite_result_path, json.dumps(final_result.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n")
+    try:
+        _atomic_write_text(suite_result_path, json.dumps(final_result.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n")
+    except OSError:
+        warnings.append("quick_test.suite_persistence_failed: individual Runs are preserved.")
+        final_result = final_result.model_copy(update={"suite_result_path": None, "warnings": warnings})
 
     _emit_suite_event(
         {

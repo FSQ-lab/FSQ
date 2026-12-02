@@ -151,16 +151,31 @@ def test_artifact_paths_remain_run_relative_and_reject_wrong_run_ids(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_agent_tool_file_writes_are_scoped_to_active_run(tmp_path: Path) -> None:
-    runs_dir = tmp_path / "cases"
+async def test_agent_tool_files_are_scoped_to_active_run(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
     provider = _provider(tmp_path / "shared-artifacts", runs_dir=runs_dir)
     provider.configure_run("run-1")
-
+    private = runs_dir / "run-1" / "run.json"
+    private.parent.mkdir(parents=True)
+    private.write_text("Run metadata", encoding="utf-8")
     result = await provider.invoke(AgentToolCall(tool_name="write_file", arguments={"path": "notes.txt", "content": "run local"}))
 
     assert result.status == "success"
     assert (runs_dir / "run-1" / "artifacts" / "notes.txt").read_text(encoding="utf-8") == "run local"
     assert not (tmp_path / "shared-artifacts" / "notes.txt").exists()
+    output_path = result.output["output"]
+    read = await provider.invoke(AgentToolCall(tool_name="read_file", arguments={"path": output_path}))
+    assert read.output["output"] == "run local"
+    with pytest.raises(ToolExecutionError, match="outside the allowed read roots"):
+        await provider.invoke(AgentToolCall(tool_name="read_file", arguments={"path": str(private)}))
+
+    provider.configure_run("run-2")
+    with pytest.raises(ToolExecutionError, match="outside the allowed read roots"):
+        await provider.invoke(AgentToolCall(tool_name="read_file", arguments={"path": output_path}))
+
+    current = await provider.invoke(AgentToolCall(tool_name="write_file", arguments={"path": "notes.txt", "content": "second Run"}))
+    read_current = await provider.invoke(AgentToolCall(tool_name="read_file", arguments={"path": current.output["output"]}))
+    assert read_current.output["output"] == "second Run"
 
 
 def test_agent_tool_registry_lists_only_dynamic_tools(tmp_path: Path) -> None:

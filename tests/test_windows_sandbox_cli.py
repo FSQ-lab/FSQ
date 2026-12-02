@@ -5,7 +5,11 @@ from __future__ import annotations
 
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING
 
 import pytest
@@ -20,14 +24,7 @@ from fsq_agent.adapters.cli._windows_sandbox import (
     execute_in_windows_sandbox,
 )
 from fsq_agent.application import ApplicationError
-from fsq_agent.config import (
-    WindowsWorkspaceTarget,
-    WorkspacePlatformCreateInput,
-    create_workspace_at_root,
-    list_workspace_registry,
-    load_user_provider_config,
-    save_openai_provider,
-)
+from fsq_agent.config import load_user_provider_config, save_openai_provider
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -83,20 +80,24 @@ def test_sandbox_option_rejects_missing_or_unknown_backend_with_exit_2(monkeypat
     assert record["error"]["category"] == "request_validation"
 
 
-def test_sandbox_flag_rejects_ios_udid_on_windows_case_commands(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("fsq_agent.adapters.cli._main.execute_in_windows_sandbox", lambda *a, **k: pytest.fail("Should reject --udid before sandbox start"))
+def test_sandbox_flag_rejects_target_id_and_device_on_windows_case_commands(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr("fsq_agent.adapters.cli._main.execute_in_windows_sandbox", lambda *a, **k: pytest.fail("Should reject invalid target options before sandbox start"))
+    case = tmp_path / "a.fsq.yaml"
+    case.write_text("schemaVersion: fsq.ai-test/v1\nname: Fixture\nplatform: windows\n---\n- waitMs:\n    duration_ms: 10\n", encoding="utf-8")
     for subcmd in (
-        ["case", "create", "--platform", "windows", "--goal", "Test", "--udid", "sim-1", "--sandbox", "wsb"],
-        ["case", "test", "a.fsq.yaml", "--platform", "windows", "--udid", "sim-1", "--sandbox", "wsb"],
+        ["case", "create", "--platform", "windows", "--goal", "Test", "--target-id", "sim-1", "--sandbox", "wsb"],
+        ["case", "test", str(case), "--platform", "windows", "--device", "sim-1", "--sandbox", "wsb"],
     ):
         result = CliRunner().invoke(main, ["--output", "json", *subcmd])
         assert result.exit_code == 2
         record = json.loads(result.output)
         assert record["type"] == "error"
-        assert "--udid" in record["error"]["message"]
+        assert record["operation"] in {"case.create", "case.test"}
 
 
 def test_cli_delegates_windows_commands_to_sandbox_and_emits_single_terminal_record(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    case = tmp_path / "notepad-smoke.fsq.yaml"
+    case.write_text("schemaVersion: fsq.ai-test/v1\nname: Fixture\nplatform: windows\n---\n- waitMs:\n    duration_ms: 10\n", encoding="utf-8")
     seen_specs: list[SandboxCommandSpec] = []
 
     def fake_execute(spec: SandboxCommandSpec, *, event_callback=None, timeout_seconds: float = 1800.0) -> SandboxExecutionOutcome:
@@ -110,10 +111,10 @@ def test_cli_delegates_windows_commands_to_sandbox_and_emits_single_terminal_rec
                 "status": "success",
                 "result": {
                     "status": "success",
-                    "summary": "Notepad verified.",
-                    "report_path": report_path,
-                    "suggestion_path": None,
-                    "candidate_case_path": None,
+                    "suite_id": "suite-1",
+                    "total": 1,
+                    "passed": 1,
+                    "cases": [{"status": "success", "case_path": str(case), "report_path": report_path}],
                     "warnings": [],
                 },
             }
@@ -145,27 +146,26 @@ def test_cli_delegates_windows_commands_to_sandbox_and_emits_single_terminal_rec
 
     cc_res = CliRunner().invoke(
         main,
-        ["--output", "jsonl", "case", "create", "--platform", "windows", "--goal", "Verify Notepad", "--name", "notepad-smoke", "--sandbox", "wsb"],
+        ["--output", "jsonl", "case", "create", "--platform", "windows", "--goal", "Verify Notepad", "--save", "smoke/notepad", "--sandbox", "wsb"],
     )
     assert cc_res.exit_code == 0, cc_res.output
     cc_records = [json.loads(line) for line in cc_res.output.splitlines()]
     assert [r["type"] for r in cc_records] == ["event", "result"]
     assert {r["operation"] for r in cc_records} == {"case.create"}
     assert seen_specs[-1].kind == "case_create"
-    assert seen_specs[-1].case_name == "notepad-smoke"
+    assert seen_specs[-1].save_case == "smoke/notepad"
 
     ct_res = CliRunner().invoke(
         main,
-        ["--output", "human", "case", "test", "notepad-smoke.fsq.yaml", "--platform", "windows", "--suggest", "--sandbox", "wsb"],
+        ["--output", "human", "case", "test", str(case), "--platform", "windows", "--suggest", "--sandbox", "wsb"],
     )
     assert ct_res.exit_code == 0, ct_res.output
-    assert "Case success: Notepad verified." in ct_res.output
-    assert "Source Case was not modified." in ct_res.output
+    assert "Case suite: success (1/1 passed)" in ct_res.output
     assert seen_specs[-1].kind == "case_test"
     assert seen_specs[-1].suggest is True
 
 
-def test_rebase_guest_paths_rewrites_workspace_and_quick_test_prefixes(tmp_path: Path) -> None:
+def test_rebase_guest_paths_rewrites_windows_paths_to_host_paths(tmp_path: Path) -> None:
     host_ws = tmp_path / "my-workspace"
     payload = {
         "type": "result",
@@ -180,7 +180,7 @@ def test_rebase_guest_paths_rewrites_workspace_and_quick_test_prefixes(tmp_path:
     assert isinstance(rebased, dict)
     res = rebased["result"]
     assert res["root_path"] == str(host_ws)
-    assert res["report_path"] == str(host_ws) + r"\.fsq\runs\windows\20261125\report.html"
+    assert res["report_path"] == str(host_ws / ".fsq/runs/windows/20261125/report.html")
     assert res["slash_path"] == str(host_ws).replace("\\", "/") + "/cases/windows/notepad.fsq.yaml"
     assert res["untouched"] == r"C:\Windows\System32\notepad.exe"
 
@@ -216,244 +216,23 @@ def _create_fake_python_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     return fake_py_base, fake_site
 
 
-def test_execute_in_windows_sandbox_orchestrates_mounts_rewrites_and_restores_workspace_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    user_root = tmp_path / "host_user_fsq"
-    save_openai_provider(api_key="sk-real-secret-test-key", model="gpt-4.1", user_config_root=user_root)
+def test_guest_provider_snapshot_excludes_historical_workspace_registry(tmp_path: Path) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import _prepare_guest_user_config_snapshot
 
-    fake_app = tmp_path / "notepad.exe"
-    fake_app.write_text("stub", encoding="utf-8")
+    user_root = tmp_path / "user"
+    save_openai_provider(api_key="sk-test-key", model="gpt-4.1", user_config_root=user_root)
+    config = user_root / "config.yaml"
+    document = yaml.safe_load(config.read_bytes())
+    document["workspaces"] = [{"name": "old", "root_path": str(tmp_path / "project")}]
+    config.write_text(yaml.safe_dump(document), encoding="utf-8")
+    original = config.read_bytes()
+    snapshot = tmp_path / "snapshot"
 
-    ws_root = tmp_path / "ws"
-    ws_root.mkdir(parents=True, exist_ok=True)
-    create_workspace_at_root(
-        name="demo-win",
-        root_path=ws_root,
-        platforms=[
-            WorkspacePlatformCreateInput(
-                platform="windows",
-                target=WindowsWorkspaceTarget(app_path=str(fake_app), window_title_re=".*Notepad.*"),
-            )
-        ],
-        user_config_root=user_root,
-    )
-    case_file = ws_root / "cases" / "windows" / "smoke.fsq.yaml"
-    case_file.parent.mkdir(parents=True, exist_ok=True)
-    case_file.write_text("name: smoke\nplatform: windows\nsteps: []\n", encoding="utf-8")
+    _prepare_guest_user_config_snapshot(host_user_root=user_root, snapshot_dir=snapshot)
 
-    win_cfg_path = ws_root / ".fsq" / "config" / "config.windows.yaml"
-    original_cfg_bytes = win_cfg_path.read_bytes()
-
-    fake_wsb = tmp_path / "wsb.exe"
-    fake_wsb.write_text("stub", encoding="utf-8")
-    fake_py_base, fake_site = _create_fake_python_env(tmp_path, monkeypatch)
-    wsb_calls: list[list[str]] = []
-    observed_cfg_root_during_share: list[str] = []
-    observed_snapshot_provider: list[object] = []
-
-    def fake_run_wsb(wsb_executable: Path, args: Sequence[str], *, timeout: float = 60.0, check: bool = True) -> subprocess.CompletedProcess[str]:
-        wsb_calls.append(list(args))
-        verb = args[0]
-        if verb == "list":
-            return subprocess.CompletedProcess(args, 0, stdout='{"WindowsSandboxEnvironments": []}', stderr="")
-        if verb == "start":
-            return subprocess.CompletedProcess(args, 0, stdout='{"Id": "sandbox-guid-123"}', stderr="")
-        if verb == "share":
-            if "-s" in args and args[args.index("-s") + 1] == r"C:\Users\WDAGUtilityAccount\fsq-workspace":
-                loaded = yaml.safe_load(win_cfg_path.read_text(encoding="utf-8"))
-                observed_cfg_root_during_share.append(loaded["root_path"])
-            if "-s" in args and args[args.index("-s") + 1] == r"C:\fsq_user_cfg":
-                snap_dir = Path(args[args.index("-f") + 1])
-                snap_doc = yaml.safe_load((snap_dir / "config.yaml").read_text(encoding="utf-8"))
-                observed_snapshot_provider.append(snap_doc)
-            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-
-    class DummyProc:
-        def __init__(self, args: Sequence[str]) -> None:
-            self.args = list(args)
-            self.returncode: int | None = None
-
-        def poll(self) -> int | None:
-            return self.returncode
-
-        def terminate(self) -> None:
-            self.returncode = 0
-
-        def wait(self, timeout: float | None = None) -> int:
-            return self.returncode or 0
-
-    def fake_popen(args: Sequence[str], **kwargs):
-        if "exec" in args and "ExistingLogin" in args:
-            # Locate staging dir from recorded share call
-            share_call = next(c for c in wsb_calls if c[0] == "share" and c[c.index("-s") + 1] == r"C:\fsq_sandbox")
-            staging = Path(share_call[share_call.index("-f") + 1])
-            lines = [
-                json.dumps({"type": "event", "event": {"phase": "running", "path": r"C:\Users\WDAGUtilityAccount\fsq-workspace\cases\windows\smoke.fsq.yaml"}}),
-                json.dumps(
-                    {
-                        "type": "result",
-                        "status": "success",
-                        "result": {
-                            "status": "success",
-                            "summary": "Passed",
-                            "report_path": r"C:\Users\WDAGUtilityAccount\fsq-workspace\.fsq\runs\windows\r1\report.html",
-                        },
-                    }
-                ),
-            ]
-            (staging / "guest_stdout.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
-            (staging / "exit_code.txt").write_text("0", encoding="utf-8")
-            (staging / "done.marker").write_text("done\n", encoding="utf-8")
-        return DummyProc(args)
-
-    stopped_ids: list[str] = []
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.platform", "win32")
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._resolve_wsb_executable", lambda: fake_wsb)
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._discover_python_mounts", lambda: (fake_py_base, fake_site, tmp_path / "pkg"))
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._run_wsb_command", fake_run_wsb)
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._find_sandbox_client_hwnd", lambda: 12345)
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._send_window_to_bottom_restore_foreground", lambda hwnd, fg: None)
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.subprocess.Popen", fake_popen)
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._stop_sandbox_instance", lambda wsb, sid: stopped_ids.append(sid))
-
-    events: list[dict[str, object]] = []
-    outcome = execute_in_windows_sandbox(
-        SandboxCommandSpec(
-            kind="case_test",
-            current_directory=ws_root,
-            output_format="jsonl",
-            non_interactive=True,
-            case_path=Path("smoke.fsq.yaml"),
-            user_config_root=user_root,
-        ),
-        event_callback=events.append,
-    )
-
-    assert outcome.exit_code == 0
-    assert observed_cfg_root_during_share == [r"C:\Users\WDAGUtilityAccount\fsq-workspace"]
-    assert win_cfg_path.read_bytes() == original_cfg_bytes
-    assert stopped_ids == ["sandbox-guid-123"]
-    assert len(events) == 1
-    assert events[0]["path"] == str(ws_root) + r"\cases\windows\smoke.fsq.yaml"
-    assert outcome.terminal_record is not None
-    assert outcome.terminal_record["result"]["report_path"] == str(ws_root) + r"\.fsq\runs\windows\r1\report.html"
-    assert observed_snapshot_provider[0]["workspaces"] == [{"name": "demo-win", "root_path": r"C:\Users\WDAGUtilityAccount\fsq-workspace"}]
-    # Host user config remains untouched
-    assert [e.name for e in list_workspace_registry(user_root)] == ["demo-win"]
-    assert load_user_provider_config(user_root).provider.model == "gpt-4.1"
-
-
-@pytest.mark.parametrize("concurrent_seed", [False, True])
-def test_quick_test_sandbox_registers_quick_test_workspace_on_host_and_rewrites_root_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, concurrent_seed: bool) -> None:
-    from fsq_agent.config import WindowsWorkspaceTarget, load_quick_test_workspace_settings, workspace_revision
-
-    user_root = tmp_path / "host_user_fsq"
-    save_openai_provider(api_key="sk-real-secret-test-key", model="gpt-4.1", user_config_root=user_root)
-    target_path = tmp_path / "notepad.exe"
-    if concurrent_seed:
-        target_path.touch()
-
-    fake_wsb = tmp_path / "wsb.exe"
-    fake_wsb.write_text("stub", encoding="utf-8")
-    fake_py_base, fake_site = _create_fake_python_env(tmp_path, monkeypatch)
-    wsb_calls: list[list[str]] = []
-
-    def fake_run_wsb(wsb_executable: Path, args: Sequence[str], *, timeout: float = 60.0, check: bool = True) -> subprocess.CompletedProcess[str]:
-        wsb_calls.append(list(args))
-        if args[0] == "list":
-            return subprocess.CompletedProcess(args, 0, stdout='{"WindowsSandboxEnvironments": []}', stderr="")
-        if args[0] == "start":
-            return subprocess.CompletedProcess(args, 0, stdout='{"Id": "sandbox-qt-1"}', stderr="")
-        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-
-    class DummyProc:
-        def poll(self) -> int | None:
-            return 0
-
-        def terminate(self) -> None:
-            pass
-
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-    real_popen = subprocess.Popen
-
-    def fake_popen(args: Sequence[str], **kwargs):
-        if args[0] == "attrib":
-            return real_popen(args, **kwargs)
-        if "exec" in args and "ExistingLogin" in args:
-            if concurrent_seed:
-                load_quick_test_workspace_settings("windows", WindowsWorkspaceTarget(app_path=target_path, window_title_re="native writer"), user_root)
-            share_call = next(c for c in wsb_calls if c[0] == "share" and c[c.index("-s") + 1] == r"C:\fsq_sandbox")
-            staging = Path(share_call[share_call.index("-f") + 1])
-            share = next(c for c in wsb_calls if c[0] == "share" and c[c.index("-s") + 1] == r"C:\Users\WDAGUtilityAccount\.fsq\quick-test")
-            qt_host_root = Path(share[share.index("-f") + 1])
-            win_cfg = qt_host_root / ".fsq" / "config" / "config.windows.yaml"
-            win_cfg.parent.mkdir(parents=True, exist_ok=True)
-            win_cfg.write_text(
-                yaml.safe_dump(
-                    {
-                        "version": 2,
-                        "name": "quick-test",
-                        "platform": "windows",
-                        "root_path": r"C:\Users\WDAGUtilityAccount\.fsq\quick-test",
-                        "target": {"app_path": str(target_path), "window_title_re": ".*Notepad.*"},
-                    },
-                    sort_keys=False,
-                ),
-                encoding="utf-8",
-            )
-            (staging / "guest_stdout.jsonl").write_text(
-                json.dumps(
-                    {
-                        "type": "result",
-                        "status": "success",
-                        "result": {
-                            "status": "success",
-                            "root_path": r"C:\Users\WDAGUtilityAccount\.fsq\quick-test",
-                            "platform_revision": "guest-revision",
-                        },
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            (staging / "exit_code.txt").write_text("0", encoding="utf-8")
-            (staging / "done.marker").write_text("done\n", encoding="utf-8")
-        return DummyProc()
-
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.platform", "win32")
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._resolve_wsb_executable", lambda: fake_wsb)
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._discover_python_mounts", lambda: (fake_py_base, fake_site, None))
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._run_wsb_command", fake_run_wsb)
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._find_sandbox_client_hwnd", lambda: 999)
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._send_window_to_bottom_restore_foreground", lambda hwnd, fg: None)
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.subprocess.Popen", fake_popen)
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._stop_sandbox_instance", lambda wsb, sid: None)
-
-    outcome = execute_in_windows_sandbox(
-        SandboxCommandSpec(
-            kind="quick_test_run",
-            current_directory=tmp_path,
-            output_format="json",
-            non_interactive=True,
-            goal="Open Notepad",
-            user_config_root=user_root,
-        )
-    )
-
-    assert outcome.exit_code == 0
-    qt_host_root = (user_root / "quick-test").resolve()
-    assert outcome.terminal_record["result"]["root_path"] == str(qt_host_root)
-    config_path = qt_host_root / ".fsq" / "config" / "config.windows.yaml"
-    saved_win_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    assert saved_win_cfg["root_path"] == str(qt_host_root)
-    assert saved_win_cfg["target"]["window_title_re"] == ("native writer" if concurrent_seed else ".*Notepad.*")
-    assert outcome.terminal_record["result"]["platform_revision"] == ("guest-revision" if concurrent_seed else workspace_revision(config_path))
-    assert (qt_host_root / "cases" / "windows").is_dir()
-    assert (qt_host_root / "knowledge" / "windows").is_dir()
-    entries = list_workspace_registry(user_root)
-    assert [(e.name, e.root_path.resolve()) for e in entries] == [("quick-test", qt_host_root)]
+    assert load_user_provider_config(snapshot).provider.model == "gpt-4.1"
+    assert "workspaces" not in yaml.safe_load((snapshot / "config.yaml").read_bytes())
+    assert config.read_bytes() == original
 
 
 def test_ensure_no_running_sandboxes_rejects_non_json_and_active_instances(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -481,39 +260,6 @@ def test_ensure_no_running_sandboxes_rejects_non_json_and_active_instances(monke
     assert running_exc.value.details.get("running_count") == 1
 
 
-def test_rewrite_workspace_config_raises_application_error_on_malformed_yaml(tmp_path: Path) -> None:
-    from fsq_agent.adapters.cli._windows_sandbox import _rewrite_workspace_config_root_path
-
-    cfg = tmp_path / "config.windows.yaml"
-    cfg.write_text("version: [unclosed\n", encoding="utf-8")
-    with pytest.raises(ApplicationError) as exc_info:
-        _rewrite_workspace_config_root_path(cfg, r"C:\Users\WDAGUtilityAccount\fsq-workspace")
-    assert exc_info.value.code.value == "configuration.invalid"
-    assert exc_info.value.category.value == "workspace_configuration"
-
-    cfg.write_text("- not-a-mapping\n", encoding="utf-8")
-    with pytest.raises(ApplicationError) as non_dict_exc:
-        _rewrite_workspace_config_root_path(cfg, r"C:\Users\WDAGUtilityAccount\fsq-workspace")
-    assert non_dict_exc.value.code.value == "configuration.invalid"
-    assert non_dict_exc.value.category.value == "workspace_configuration"
-
-
-def test_restore_host_workspace_config_raises_application_error_on_os_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from fsq_agent.adapters.cli._windows_sandbox import _restore_host_workspace_config
-
-    cfg = tmp_path / "config.windows.yaml"
-    cfg.write_text("root_path: guest\n", encoding="utf-8")
-
-    def boom(*_args, **_kwargs) -> None:
-        raise PermissionError("locked")
-
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._atomic_write_bytes", boom)
-    with pytest.raises(ApplicationError) as exc_info:
-        _restore_host_workspace_config(win_cfg_path=cfg, original_bytes=b"root_path: host\n", host_mount_root=tmp_path)
-    assert exc_info.value.category.value == "internal"
-    assert exc_info.value.details.get("config_path") == str(cfg)
-
-
 def test_prepare_guest_user_config_snapshot_preserves_malformed_host_config(tmp_path: Path) -> None:
     from fsq_agent.adapters.cli._windows_sandbox import _prepare_guest_user_config_snapshot
 
@@ -527,39 +273,58 @@ def test_prepare_guest_user_config_snapshot_preserves_malformed_host_config(tmp_
         _prepare_guest_user_config_snapshot(
             host_user_root=host_user_root,
             snapshot_dir=snapshot_dir,
-            workspace_name="demo",
-            guest_mount_root=r"C:\Users\WDAGUtilityAccount\fsq-workspace",
-            include_workspace_entry=True,
         )
     assert exc_info.value.code.value == "configuration.invalid"
     assert exc_info.value.category.value == "configuration"
 
 
-def test_external_case_copies_single_file_and_rebases_guest_case_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("provider", ["azure_openai", "github_copilot"])
+def test_guest_provider_snapshot_degrades_when_optional_credentials_are_malformed(tmp_path: Path, provider: str) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import _prepare_guest_user_config_snapshot
+
+    user_root = tmp_path / "user"
+    auth = user_root / "auth"
+    auth.mkdir(parents=True)
+    metadata = {"type": provider, "model": "gpt-5"}
+    if provider == "azure_openai":
+        metadata["base_url"] = "https://example.openai.azure.com/openai/v1/"
+        names = ["azure-openai.json"]
+    else:
+        names = ["github-copilot-token.json", "github-copilot-provider-token.json"]
+    config = user_root / "config.yaml"
+    config.write_text(yaml.safe_dump({"version": 3, "provider": metadata}), encoding="utf-8")
+    original_config = config.read_bytes()
+    for name in names:
+        (auth / name).write_bytes(b"{}")
+    snapshot = tmp_path / "snapshot"
+
+    _prepare_guest_user_config_snapshot(host_user_root=user_root, snapshot_dir=snapshot)
+
+    assert load_user_provider_config(snapshot).provider is None
+    assert config.read_bytes() == original_config
+    assert all((auth / name).read_bytes() == b"{}" for name in names)
+
+
+@pytest.mark.parametrize("source_changed", [False, True])
+def test_external_case_stages_only_the_selected_bytes_before_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source_changed: bool) -> None:
     user_root = tmp_path / "host_user_fsq"
     save_openai_provider(api_key="sk-real-secret-test-key", model="gpt-4.1", user_config_root=user_root)
-
-    fake_app = tmp_path / "notepad.exe"
-    fake_app.write_text("stub", encoding="utf-8")
-
-    ws_root = tmp_path / "ws"
-    ws_root.mkdir()
-    create_workspace_at_root(
-        name="demo-win",
-        root_path=ws_root,
-        platforms=[
-            WorkspacePlatformCreateInput(
-                platform="windows",
-                target=WindowsWorkspaceTarget(app_path=str(fake_app), window_title_re=".*Notepad.*"),
-            )
-        ],
-        user_config_root=user_root,
-    )
 
     external_dir = tmp_path / "external_dir"
     external_dir.mkdir()
     external_case = external_dir / "ext.fsq.yaml"
     external_case.write_text("name: ext\nplatform: windows\nsteps: []\n", encoding="utf-8")
+    selected_bytes = external_case.read_bytes()
+    changed_bytes = selected_bytes.replace(b"name: ext", b"name: another-case")
+    if source_changed:
+        original_read = Path.read_bytes
+
+        def mutate_at_staging_read(path):
+            if path == external_case:
+                path.write_bytes(changed_bytes)
+            return original_read(path)
+
+        monkeypatch.setattr(Path, "read_bytes", mutate_at_staging_read)
     unrelated_secret = external_dir / "secret.txt"
     unrelated_secret.write_text("do-not-mount-parent", encoding="utf-8")
 
@@ -574,6 +339,7 @@ def test_external_case_copies_single_file_and_rebases_guest_case_path(monkeypatc
         if args[0] == "list":
             return subprocess.CompletedProcess(args, 0, stdout='{"WindowsSandboxEnvironments": []}', stderr="")
         if args[0] == "start":
+            assert not source_changed, "The guest must not launch after a selected Case edit"
             return subprocess.CompletedProcess(args, 0, stdout='{"Id": "sandbox-ext-1"}', stderr="")
         if args[0] == "share":
             shared_host_paths.append(args[args.index("-f") + 1])
@@ -597,8 +363,8 @@ def test_external_case_copies_single_file_and_rebases_guest_case_path(monkeypatc
         if "exec" in args and "ExistingLogin" in args:
             share_call = next(c for c in wsb_calls if c[0] == "share" and c[c.index("-s") + 1] == r"C:\fsq_sandbox")
             staging = Path(share_call[share_call.index("-f") + 1])
-            assert (staging / "case_src" / "ext.fsq.yaml").is_file()
-            assert not (staging / "case_src" / "secret.txt").exists()
+            assert (staging / "case_src" / "000" / "ext.fsq.yaml").read_bytes() == selected_bytes
+            assert not list((staging / "case_src").rglob("secret.txt"))
             (staging / "guest_stdout.jsonl").write_text(
                 json.dumps(
                     {
@@ -606,7 +372,7 @@ def test_external_case_copies_single_file_and_rebases_guest_case_path(monkeypatc
                         "status": "success",
                         "result": {
                             "status": "success",
-                            "case_path": r"C:\fsq_sandbox\case_src\ext.fsq.yaml",
+                            "case_path": r"C:\fsq_sandbox\case_src\000\ext.fsq.yaml",
                         },
                     }
                 )
@@ -626,16 +392,104 @@ def test_external_case_copies_single_file_and_rebases_guest_case_path(monkeypatc
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.subprocess.Popen", fake_popen)
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._stop_sandbox_instance", lambda wsb, sid: None)
 
-    outcome = execute_in_windows_sandbox(
-        SandboxCommandSpec(
-            kind="case_test",
-            current_directory=ws_root,
-            output_format="json",
-            non_interactive=True,
-            case_path=external_case,
-            user_config_root=user_root,
-        )
+    spec = SandboxCommandSpec(
+        kind="quick_test_replay",
+        current_directory=tmp_path,
+        output_format="json",
+        non_interactive=True,
+        case_path=external_case,
+        user_config_root=user_root,
+        expected_case_digests={external_case: sha256(selected_bytes).hexdigest()},
     )
+    from fsq_agent.adapters.cli import _windows_sandbox as runner
+    from fsq_agent.adapters.control_plane._evidence import EvidenceProjection, read_screenshot
+    from fsq_agent.adapters.control_plane._state import ControlPlaneState
+    from fsq_agent.models import RunEvent
+
+    state = ControlPlaneState()
+    request_id = state.reserve(platform="windows", target_id=None, mode="explore", source={"sandbox": "wsb"})
+    projection = EvidenceProjection(state, request_id, user_root.resolve() / "quick-test/.fsq/runs/windows")
+    read_opened, release_read, read_closed, closing = Event(), Event(), Event(), Event()
+    source_image: Path | None = None
+    original_open = Path.open
+    original_harvest = runner.harvest_artifacts
+
+    @contextmanager
+    def held_handle(path, *args, **kwargs):
+        try:
+            with original_open(path, *args, **kwargs) as stream:
+                read_opened.set()
+                assert release_read.wait(5), "Timed out holding Windows media handle"
+                yield stream
+        finally:
+            read_closed.set()
+
+    def open_path(path, mode="r", *args, **kwargs):
+        if path == source_image and mode == "rb" and not read_closed.is_set():
+            return held_handle(path, mode, *args, **kwargs)
+        return original_open(path, mode, *args, **kwargs)
+
+    def harvest(*args, **kwargs):
+        if not source_changed:
+            assert read_closed.is_set(), "Windows cannot clear the mirror while its screenshot handle is open"
+            artifact, _ = state.artifact(request_id, "screenshot")
+            with pytest.raises(FileNotFoundError, match="Sandbox evidence is unavailable"):
+                read_screenshot(artifact)  # No new staged opens once draining starts.
+        return original_harvest(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_path)
+    monkeypatch.setattr(runner, "harvest_artifacts", harvest)
+    live_roots: list[Path] = []
+
+    def on_live_runs(live_root: Path):
+        nonlocal source_image
+        live_roots.append(live_root)
+        close = projection.bind_live_runs(live_root)
+        source_image = live_root / "guest-run/artifacts/screenshots/frame.png"
+        source_image.parent.mkdir(parents=True)
+        source_image.write_bytes(b"guest-frame")
+        projection.project_run_event(
+            RunEvent(run_id="guest-run", task_id="fixture", type="step_completed", title="Screenshot", payload={"artifact_refs": [{"kind": "screenshot", "path": "artifacts/screenshots/frame.png"}]})
+        )
+        return close
+
+    if source_changed:
+        with pytest.raises(ApplicationError) as error:
+            execute_in_windows_sandbox(spec, on_live_runs=on_live_runs)
+        assert error.value.code.value == "run.source_changed"
+        assert external_case.read_bytes() == changed_bytes
+        assert not shared_host_paths
+        assert not live_roots
+        return
+    with ThreadPoolExecutor(max_workers=2) as threads:
+
+        def watch_live_root(live_root: Path):
+            close = on_live_runs(live_root)
+            artifact, _ = state.artifact(request_id, "screenshot")
+            reading = threads.submit(read_screenshot, artifact)
+            assert read_opened.wait(5), "Screenshot reader did not open the staged file"
+
+            def close_and_drain():
+                closing.set()
+                close()
+                assert reading.result(timeout=5)[0] == b"guest-frame"
+
+            return close_and_drain
+
+        running = threads.submit(execute_in_windows_sandbox, spec, on_live_runs=watch_live_root)
+        try:
+            assert closing.wait(5), "Runner did not close the live media before harvest"
+            assert not read_closed.is_set()
+        finally:
+            release_read.set()
+        outcome = running.result(timeout=10)
+    artifact, _ = state.artifact(request_id, "screenshot")
+    assert read_screenshot(artifact)[0] == b"guest-frame"
+    assert source_image is not None
+    assert not source_image.exists()
+    [live_root] = live_roots
+    assert live_root.parent.parent.parent.name == "artifacts"
+    assert str(live_root.parent.parent.parent) in shared_host_paths
 
     assert str(external_dir.resolve()) not in shared_host_paths
     assert outcome.terminal_record is not None
@@ -812,13 +666,11 @@ def test_sitecustomize_source_guards_comtypes_and_uses_shared_mount_constants() 
         _GUEST_OUT_DIR,
         _GUEST_QUICK_TEST_ROOT,
         _GUEST_SITE_PACKAGES,
-        _GUEST_WORKSPACE_ROOT,
         _render_guest_bootstrap_source,
         _render_sitecustomize_source,
     )
 
     source = _render_sitecustomize_source()
-    assert repr(_GUEST_WORKSPACE_ROOT) in source
     assert repr(_GUEST_QUICK_TEST_ROOT) in source
     assert repr(_GUEST_SITE_PACKAGES) in source
     assert "site.addsitedir(" in source
@@ -1263,101 +1115,39 @@ def test_cli_quick_test_context_sandbox_gates_can_start_and_preserves_default(mo
     assert blocked_payload["diagnosis"]["checks"]["target_availability"]["code"] == "windows.dependency_unavailable"
 
 
-def test_cli_doctor_sandbox_requires_windows_platform_and_renders_sandbox_labels(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from fsq_agent.models import PlatformPrerequisiteCheck, PlatformRuntimeCheck, WorkspacePlatformStatus, WorkspaceRegistryEntry, WorkspaceStatus
-    from fsq_agent.providers import ProviderReadiness
+def test_cli_doctor_sandbox_requires_windows_platform_and_renders_sandbox_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.application import DoctorChecks, DoctorCommands, DoctorPlatformResult, DoctorPrerequisite, DoctorResult, DoctorStatusDetail
 
-    ws_root = tmp_path / "ws"
-    ws_root.mkdir()
+    runner = CliRunner()
+    rejected = runner.invoke(main, ["--output", "json", "doctor", "--platform", "web", "--sandbox", "wsb"])
+    assert rejected.exit_code == 2, rejected.output
+    assert json.loads(rejected.output)["error"]["category"] == "request_validation"
 
-    def setup_workspace(platforms: list[str]) -> None:
-        monkeypatch.setattr("fsq_agent.application.doctor.list_workspace_registry", lambda: [WorkspaceRegistryEntry(name="ws", root_path=ws_root)])
-        monkeypatch.setattr(
-            "fsq_agent.application.doctor.inspect_registered_workspace",
-            lambda _name, **_kw: WorkspaceStatus(
-                name="ws",
-                root_path=ws_root,
-                status="available",
-                message="ok",
-                platforms=[
-                    WorkspacePlatformStatus(
-                        platform=p,
-                        config_path=ws_root / ".fsq" / "config" / f"config.{p}.yaml",
-                        status="available",
-                        message="available",
-                    )
-                    for p in platforms
+    unavailable = DoctorStatusDetail(status="unavailable", message="The Sandbox slot is busy.")
+    fields = ("configuration", "runtime", "target_configuration", "target_availability", "strict_core", "provider", "suggestion_analyzer", "dynamic_agent")
+    result = DoctorResult(
+        status="unavailable",
+        platforms=[
+            DoctorPlatformResult(
+                platform="windows",
+                status="unavailable",
+                prerequisites=[
+                    DoctorPrerequisite(identifier="windows_sandbox_cli", status="ready", message="wsb.exe ready."),
+                    DoctorPrerequisite(identifier="windows_sandbox_slot", status="unavailable", code="windows.sandbox_busy", message="Another instance is running."),
                 ],
-            ),
-        )
-
-    setup_workspace(["web"])
-    with CliRunner().isolated_filesystem(temp_dir=tmp_path):
-        monkeypatch.setattr("fsq_agent.adapters.cli._main.Path.cwd", lambda: ws_root)
-        no_win = CliRunner().invoke(main, ["--output", "json", "doctor", "--sandbox", "wsb"])
-        assert no_win.exit_code == 3, no_win.output
-        err = json.loads(no_win.output)
-        assert err["type"] == "error"
-        assert err["error"]["category"] == "workspace_configuration"
-        assert err["error"]["code"] == "configuration.invalid"
-
-    from fsq_agent.config import Settings
-
-    app_exe = tmp_path / "notepad.exe"
-    app_exe.write_bytes(b"exe")
-    win_settings = Settings(harness={"platform": "windows", "windows": {"app_path": app_exe}})
-    web_settings = Settings(harness={"platform": "web", "web": {"channel": "chrome"}})
-
-    setup_workspace(["web", "windows"])
-    monkeypatch.setattr("fsq_agent.application.doctor.load_workspace_platform_settings", lambda _r, p: win_settings if p == "windows" else web_settings)
-    monkeypatch.setattr(
-        "fsq_agent.application.doctor.PlatformRuntimeService.check",
-        lambda _self, platform: PlatformRuntimeCheck(platform=platform, status="ready", ready=True, message="ready"),
-    )
-    monkeypatch.setattr("fsq_agent.application.doctor.PlatformRuntimeService.check_target_configuration", lambda *_a, **_kw: (True, "ready", ""))
-    orig_avail = __import__("fsq_agent.environments", fromlist=["PlatformRuntimeService"]).PlatformRuntimeService.check_target_availability
-    monkeypatch.setattr(
-        "fsq_agent.application.doctor.PlatformRuntimeService.check_target_availability",
-        lambda self, s, prereqs=None, **kw: (True, "ready", "") if s.harness.platform == "web" else orig_avail(self, s, prereqs, **kw),
-    )
-    monkeypatch.setattr(
-        "fsq_agent.application.doctor.check_provider_readiness",
-        lambda _s: ProviderReadiness(ready=True, session_status="session_available", code="provider_session_available", message="ready", action=""),
-    )
-    monkeypatch.setattr("fsq_agent.application.doctor.check_case_suggestion_readiness", lambda _s: (True, "ready", ""))
-    monkeypatch.setattr("fsq_agent.application.doctor.check_dynamic_agent_readiness", lambda _s: (True, "ready", ""))
-    monkeypatch.setattr("fsq_agent.application.doctor.validate_strict_core_settings", lambda _s: None)
-    monkeypatch.setattr("fsq_agent.application.doctor.CapabilityDefinitionFactory.platform_definitions", lambda *_a, **_kw: [])
-    monkeypatch.setattr("fsq_agent.application.doctor.CommonPlatformTools.capability_definitions", list)
-
-    monkeypatch.setattr(
-        "fsq_agent.application.doctor.PlatformRuntimeService.check_prerequisites",
-        lambda _self, settings, *, sandbox=None, **_kw: (
-            (
-                PlatformPrerequisiteCheck(identifier="windows_sandbox_cli", status="ready", message="wsb.exe ready."),
-                PlatformPrerequisiteCheck(
-                    identifier="windows_sandbox_slot",
-                    code="windows.sandbox_busy",
-                    status="unavailable",
-                    message="Another Windows Sandbox instance is already running.",
-                    action="Close the active Windows Sandbox session before retrying.",
-                ),
+                checks=DoctorChecks(**dict.fromkeys(fields, unavailable)),
+                commands=DoctorCommands(case_test=unavailable, case_test_suggest=unavailable, case_create=unavailable),
             )
-            if settings.harness.platform == "windows" and sandbox == "wsb"
-            else ()
-        ),
+        ],
+        actions=["Close the running Windows Sandbox instance before retrying."],
     )
-
-    monkeypatch.setattr("fsq_agent.adapters.cli._main.Path.cwd", lambda: ws_root)
-    human_res = CliRunner().invoke(main, ["doctor", "--sandbox", "wsb"])
-    assert human_res.exit_code == 0, human_res.output  # web ready + windows unavailable => partial => exit 0
-    assert "Windows Sandbox CLI" in human_res.output
-    assert "Windows Sandbox slot" in human_res.output
-    assert "windows.sandbox_busy" in human_res.output
-
-    setup_workspace(["windows"])
-    win_only_res = CliRunner().invoke(main, ["doctor", "--sandbox", "WSB"])
-    assert win_only_res.exit_code == 4, win_only_res.output
+    monkeypatch.setattr("fsq_agent.adapters.cli._main.diagnose_host", lambda _: result)
+    monkeypatch.setattr("fsq_agent.adapters.cli._main.reconcile_managed_windows_sandbox", lambda: None)
+    human = runner.invoke(main, ["doctor", "--sandbox", "WSB"])
+    assert human.exit_code == 4, human.output
+    assert "Windows Sandbox CLI" in human.output
+    assert "Windows Sandbox slot" in human.output
+    assert "windows.sandbox_busy" in human.output
 
 
 def test_discover_python_mounts_and_stage_share_split_base_and_user_site_packages(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1699,7 +1489,7 @@ def test_wsb_command_and_guest_exec_termination_record_windows_exit_codes(monkey
 
 
 def test_wsb_stages_guest_spec_target_options_and_preserves_project_config_source(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from fsq_agent.application.contracts.workspace import QuickTestSandboxSpec
+    from fsq_agent.application.contracts.quick_test import QuickTestSandboxSpec
 
     user_root = tmp_path / "host_user_fsq"
     save_openai_provider(api_key="sk-real-secret-test-key", model="gpt-4.1", user_config_root=user_root)
@@ -1765,7 +1555,7 @@ def test_wsb_stages_guest_spec_target_options_and_preserves_project_config_sourc
                         "result": {
                             "status": "success",
                             "run_id": "replay-wsb-1",
-                            "case_path": rf"C:\fsq_sandbox\case_src\{case_file.name}",
+                            "case_path": rf"C:\fsq_sandbox\case_src\000\{case_file.name}",
                             "resolved_target": {
                                 "platform": "windows",
                                 "app_path": r"C:\fsq_app\custom.exe",
@@ -1840,7 +1630,7 @@ def test_wsb_prestages_setup_scripts_before_share_without_recreating_on_exec(
         _run_sandbox_setup_commands,
         _write_sandbox_setup_scripts,
     )
-    from fsq_agent.application.contracts.workspace import QuickTestSandboxSpec
+    from fsq_agent.application.contracts.quick_test import QuickTestSandboxSpec
 
     unit_staging = tmp_path / "unit_staging"
     unit_staging.mkdir()

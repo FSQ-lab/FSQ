@@ -17,7 +17,7 @@ def normalize_application_error(error: Exception) -> ApplicationError:
             code=ApplicationErrorCode.CONFIGURATION_INVALID,
             category=ApplicationErrorCategory.CONFIGURATION,
             message=str(error),
-            action="Review the FSQ Workspace and platform configuration.",
+            action="Review the FSQ runtime and Provider configuration.",
             details=error.context,
         )
     if isinstance(error, FsqAgentError):

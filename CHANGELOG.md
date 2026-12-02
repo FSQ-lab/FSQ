@@ -5,6 +5,8 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 ## [Unreleased]
 
 - Add Workspace-independent `fsq sandbox start`, `mount`, `status`, and `stop` for an interactive, FSQ-owned Windows Sandbox with reusable mappings, one-time guest setup, and an expiring idle lease. Windows `quick-test run`, `case create`, and `case test` selecting WSB can reuse a healthy owned instance; `quick-test replay` and Control Plane do not attach.
+- Use `fsq case create` to record and save a passing Case without project initialization, and `fsq case test` to replay files or directories with optional JUnit and Markdown reports. Use `fsq.yaml` for target defaults and `fsq init --agent skill` to install the updated Skill.
+- Remove `fsq init --platform` and Workspace registration. `fsq ui` opens directly to Create / Run, with Cases, Runs, and Settings in the same shell. Existing Provider configuration, credentials, and Quick Test Run reports remain readable without migration.
 
 ## [0.4.6] - 2026-11-28
 

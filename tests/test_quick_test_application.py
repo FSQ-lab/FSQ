@@ -2,7 +2,6 @@
 # Licensed under the MIT License.
 
 import json
-import multiprocessing
 import plistlib
 from types import SimpleNamespace
 
@@ -11,22 +10,18 @@ import pytest
 from fsq_agent.agent_engine import ModelResult
 from fsq_agent.ai_services import QuickTestIntent, QuickTestIntentAnalyzer
 from fsq_agent.application import ApplicationError, QuickTestContextRequest, QuickTestPrepareRequest, get_quick_test_context, prepare_quick_test
-from fsq_agent.config import create_workspace, create_workspace_at_root, list_workspace_registry, load_registered_workspace, save_openai_provider, update_workspace_platform, workspace_revision
+from fsq_agent.config import save_openai_provider
 from fsq_agent.environments import AndroidDeviceDiscovery, PlatformRuntimeService
 from fsq_agent.models import (
     AndroidDevice,
     AndroidDeviceDiscoveryResult,
-    AndroidWorkspaceTarget,
     ApplicationCandidate,
     ApplicationInventoryResult,
     ApplicationLookupResult,
     IOSDevice,
     IOSDeviceDiscoveryResult,
-    IOSWorkspaceTarget,
     PlatformPrerequisiteCheck,
     PlatformRuntimeCheck,
-    WebWorkspaceTarget,
-    WorkspacePlatformCreateInput,
 )
 
 _DEFAULT_ANDROID_CANDIDATE = ApplicationCandidate(
@@ -103,7 +98,7 @@ def ios_ready(ready, monkeypatch):
     return ready
 
 
-def test_ios_simulator_first_prepare_seeds_application_but_not_udid(ios_ready, monkeypatch):
+def test_ios_simulator_first_prepare_does_not_create_target_files(ios_ready, monkeypatch):
     app = ApplicationCandidate(identity="com.apple.Preferences", candidate_id="settings", label="Settings", bundle_id="com.apple.Preferences")
     monkeypatch.setattr(PlatformRuntimeService, "list_applications", lambda *a, **k: ApplicationInventoryResult(status="complete", candidates=(app,)))
     intent = QuickTestIntent(True, "sufficient", candidate_id="settings")
@@ -111,12 +106,8 @@ def test_ios_simulator_first_prepare_seeds_application_but_not_udid(ios_ready, m
     result = prepare_quick_test(request(ios_ready, platform="ios", target_id="sim-1", goal="Open Settings and read the header"))
     assert result.target_id == result.settings.harness.ios.udid == "sim-1"
     assert result.target.bundle_id == result.settings.harness.ios.bundle_id == "com.apple.Preferences"
-    raw = result.settings.workspace.config_path.read_text(encoding="utf-8")
-    assert "com.apple.Preferences" in raw
-    assert "sim-1" not in raw
-    assert "udid" not in raw
-    stored = load_registered_workspace("quick-test", "ios", ios_ready).target
-    assert stored.xcode_org_id is stored.xcode_signing_id is stored.updated_wda_bundle_id is None
+    assert not (ios_ready / "quick-test").exists()
+    assert result.settings.harness.ios.xcode_org_id is None
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -142,12 +133,10 @@ def test_ios_simulator_refreshes_cached_miss_once_and_preserves_saved_target(ios
             return QuickTestIntent(False, "application_not_found")
         return QuickTestIntent(True, "sufficient", candidate_id=new.candidate_id)
 
-    workspace = ios_ready / "quick-test"
-    create_workspace_at_root(
-        root_path=workspace, name="quick-test", platforms=[WorkspacePlatformCreateInput(platform="ios", target=IOSWorkspaceTarget(bundle_id=old.bundle_id), env={})], user_config_root=ios_ready
-    )
-    config = workspace / ".fsq/config/config.ios.yaml"
-    before = config.read_bytes()
+    config = ios_ready / "quick-test/.fsq/config/config.ios.yaml"
+    config.parent.mkdir(parents=True)
+    before = b"legacy malformed target: ["
+    config.write_bytes(before)
     monkeypatch.setattr(PlatformRuntimeService, "list_applications", list_apps)
     monkeypatch.setattr("fsq_agent.application._quick_test.build_quick_test_intent_analyzer", lambda settings: SimpleNamespace(analyze=analyze))
     query = request(ios_ready, platform="ios", target_id="sim-1", goal="Open the new app and read the header")
@@ -177,20 +166,18 @@ def test_ios_choice_and_signing_gate_are_read_only(ios_ready, monkeypatch):
     assert get_quick_test_context(QuickTestContextRequest(platform="ios", target_id="sim-1", user_config_root=ios_ready)).can_start
     physical = get_quick_test_context(QuickTestContextRequest(platform="ios", target_id="phone-1", user_config_root=ios_ready))
     assert not physical.can_start
-    assert any(item.id == "wda_signing" and "config.ios.yaml" in item.action for item in physical.checks)
+    assert any(item.id == "wda_signing" and "ios-signing.yaml" in item.action for item in physical.checks)
     with pytest.raises(ApplicationError) as error:
         prepare_quick_test(request(ios_ready, platform="ios", target_id="phone-1"))
     assert error.value.code.value == "quick_test.prerequisites"
-    assert "config.ios.yaml" in error.value.action
+    assert "ios-signing.yaml" in error.value.action
     assert not (ios_ready / "quick-test").exists()
 
 
 def test_ios_physical_unsupported_inventory_binds_only_explicit_app_with_local_signing(ios_ready, monkeypatch):
-    root = ios_ready / "quick-test"
-    configured = IOSWorkspaceTarget(bundle_id="com.example.saved", xcode_org_id="TEAM123456", xcode_signing_id="Unit Signing", updated_wda_bundle_id="com.example.wda")
-    create_workspace_at_root(root_path=root, name="quick-test", platforms=[WorkspacePlatformCreateInput(platform="ios", target=configured, env={})], user_config_root=ios_ready)
-    config = root / ".fsq/config/config.ios.yaml"
-    before = config.read_bytes()
+    config = ios_ready / "ios-signing.yaml"
+    before = b"xcode_org_id: TEAM123456\nxcode_signing_id: Unit Signing\nupdated_wda_bundle_id: com.example.wda\n"
+    config.write_bytes(before)
     monkeypatch.setattr(PlatformRuntimeService, "list_applications", lambda *a, **k: ApplicationInventoryResult(status="unsupported", code="unsupported"))
     candidate = ApplicationCandidate(identity="com.example.actual", label="com.example.actual", bundle_id="com.example.actual")
     monkeypatch.setattr(PlatformRuntimeService, "lookup_application", lambda *a, **k: ApplicationLookupResult(status="complete", candidates=(candidate,)))
@@ -245,9 +232,7 @@ def windows_catalogue(ready, monkeypatch):
     return entries, executable
 
 
-def test_windows_catalogue_candidate_hides_window_title_re_from_model_and_persists_it(ready, monkeypatch, windows_catalogue):
-    from fsq_agent.config import load_workspace_platform_settings
-
+def test_windows_catalogue_candidate_hides_window_title_re_from_model_and_binds_it_to_runtime(ready, monkeypatch, windows_catalogue):
     entries, executable = windows_catalogue
     candidate = ApplicationCandidate(
         candidate_id="c001",
@@ -295,12 +280,9 @@ def test_windows_catalogue_candidate_hides_window_title_re_from_model_and_persis
     assert result.target.app_path == executable
     assert result.target.window_title_re == entries[0].window_title_re
     assert result.application == "Microsoft Edge"
-    persisted = load_registered_workspace("quick-test", "windows", ready)
-    case_settings = load_workspace_platform_settings(result.root_path, "windows", ready)
-    assert persisted.target == result.target
-    assert case_settings.harness.windows.app_path == executable
-    assert case_settings.harness.windows.window_title_re == entries[0].window_title_re
-    assert "candidate_id" not in result.settings.workspace.config_path.read_text(encoding="utf-8")
+    assert result.settings.harness.windows.app_path == executable
+    assert result.settings.harness.windows.window_title_re == entries[0].window_title_re
+    assert not (ready / "quick-test").exists()
 
 
 def test_windows_unknown_model_candidate_id_is_inference_failure(ready, monkeypatch, windows_catalogue):
@@ -471,206 +453,29 @@ def test_context_requires_explicit_device_selection(ready):
     assert [item.id for item in result.choices] == ["serial-1"]
 
 
-def test_prepare_existing_platform_preserves_saved_target_env_and_unrelated_files(ready, monkeypatch):
-    first = prepare_quick_test(request(ready))
-    assert first.workspace_name == "quick-test"
-    assert first.root_path == ready / "quick-test"
-    assert first.settings.harness.android.serial == "serial-1"
-    config_path = first.settings.workspace.config_path
-    update_workspace_platform(
-        name="quick-test",
-        platform="android",
-        target=AndroidWorkspaceTarget(app_id="com.calc"),
-        env={"PRIVATE": "secret-value"},
-        expected_revision=workspace_revision(config_path),
-        user_config_root=ready,
-    )
-    before = config_path.read_bytes()
-    keep = first.root_path / "cases/android/keep.txt"
-    keep.write_text("unchanged")
-    other = ApplicationCandidate(candidate_id="c001", identity="com.other", label="Other", app_id="com.other", source="android_package")
-    monkeypatch.setattr(
-        PlatformRuntimeService,
-        "list_applications",
-        lambda self, **kwargs: ApplicationInventoryResult(status="complete", candidates=(other,), from_cache=False, fingerprint="fp-other"),
-    )
-    second = prepare_quick_test(request(ready))
-    current = load_registered_workspace("quick-test", "android", ready)
-    assert current.target.app_id == "com.calc"
-    assert config_path.read_bytes() == before
-    assert current.env == {"PRIVATE": "secret-value"}
-    assert keep.read_text() == "unchanged"
-    assert first.settings.harness.android.app_id == "com.calc"
-    assert second.settings.harness.android.app_id == "com.other"
-    assert second.platform_revision == workspace_revision(config_path)
-
-
-def _prepare_web_worker(root, channel, executable, url, gate, publication, results):
-    from fsq_agent.config import _user_provider, _workspace, load_quick_test_workspace_settings
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(PlatformRuntimeService, "check", lambda self, platform: PlatformRuntimeCheck(platform=platform, status="ready", ready=True, message="Ready."))
-        patch.setattr(PlatformRuntimeService, "check_prerequisites", lambda *args, **kwargs: ())
-        patch.setattr(PlatformRuntimeService, "discover_web_executables", lambda self, selected: [executable] if selected == channel else [])
-        patch.setattr("fsq_agent.application.doctor.check_provider_readiness", lambda settings: SimpleNamespace(ready=True, message="Ready.", action=""))
-        patch.setattr(
-            "fsq_agent.application._quick_test.build_quick_test_intent_analyzer",
-            lambda settings: SimpleNamespace(analyze=lambda **kwargs: QuickTestIntent(True, "sufficient", target_name="Fixture", base_url=url)),
-        )
-        if publication is not None:
-            published, contender = publication
-            if channel == "chrome":
-                original_write = _workspace._atomic_write
-
-                def hold_first_publication(path, data):
-                    original_write(path, data)
-                    if path.name == "config.web.yaml":
-                        published.set()
-                        assert contender.wait(timeout=15), "The other process did not attempt the initialization lock."
-
-                patch.setattr(_workspace, "_atomic_write", hold_first_publication)
-            else:
-                acquire = _user_provider._acquire_process_lock
-
-                def contend(lock_file):
-                    if published.is_set():
-                        contender.set()
-                    acquire(lock_file)
-
-                patch.setattr(_user_provider, "_acquire_process_lock", contend)
-
-        def reach_configuration(*args, **kwargs):
-            gate.wait(timeout=15)
-            if publication is not None and channel != "chrome":
-                assert published.wait(timeout=15), "The first process did not publish the initial config."
-            return load_quick_test_workspace_settings(*args, **kwargs)
-
-        patch.setattr(PlatformRuntimeService, "check_target_availability", lambda *args: (True, "Ready.", ""))
-        patch.setattr("fsq_agent.application._quick_test.load_quick_test_workspace_settings", reach_configuration)
-        try:
-            result = prepare_quick_test(QuickTestPrepareRequest(platform="web", target_id=channel, goal="Open the fixture and read its heading.", url=url, user_config_root=root))
-        except ApplicationError as error:
-            results.put((channel, error.to_record()))
-        else:
-            web = result.settings.harness.web
-            results.put((channel, result.workspace_name, result.root_path, result.platform_revision, result.target_id, result.target, web.channel, web.base_url, web.browser_executable_path))
-
-
-@pytest.mark.parametrize("state", ["new_workspace", "new_platform", "existing_platform"])
-def test_independent_processes_prepare_distinct_web_targets(ready, state):
-    def executable(product, name):
-        path = ready / product / name
-        path.parent.mkdir()
-        path.write_bytes(b"not launched")
-        path.chmod(0o755)
-        return path
-
-    targets = {
-        "chrome": (executable("Google Chrome", "chrome"), "https://first.example.test/path"),
-        "msedge": (executable("Microsoft Edge", "msedge"), "https://second.example.test/?section=two"),
-    }
-    root = ready / "quick-test"
-    config_path = root / ".fsq/config/config.web.yaml"
-    if state == "existing_platform":
-        default = WebWorkspaceTarget(browser_channel="chrome", browser_executable_path=targets["chrome"][0])
-        create_workspace_at_root(root_path=root, name="quick-test", platforms=[WorkspacePlatformCreateInput(platform="web", target=default, env={"KEEP": "unchanged"})], user_config_root=ready)
-        before = config_path.read_bytes()
-    elif state == "new_platform":
-        prepare_quick_test(request(ready))
-
-    ctx = multiprocessing.get_context("spawn")
-    gate = ctx.Barrier(2)
-    results = ctx.Queue()
-    publication = None if state == "existing_platform" else (ctx.Event(), ctx.Event())
-    workers = [ctx.Process(target=_prepare_web_worker, args=(ready, channel, path, url, gate, publication, results)) for channel, (path, url) in targets.items()]
-    try:
-        for worker in workers:
-            worker.start()
-        observed = {row[0]: row[1:] for row in (results.get(timeout=20) for _ in workers)}
-        for worker in workers:
-            worker.join(timeout=5)
-            assert worker.exitcode == 0
-    finally:
-        for worker in workers:
-            if worker.is_alive():
-                worker.terminate()
-                worker.join(timeout=5)
-            worker.close()
-        results.close()
-        results.join_thread()
-
-    assert all(isinstance(outcome[0], str) for outcome in observed.values()), observed
-    assert [(entry.name, entry.root_path) for entry in list_workspace_registry(ready)] == [("quick-test", root)]
-    revision = workspace_revision(config_path)
-    assert observed == {
-        channel: ("quick-test", root, revision, channel, WebWorkspaceTarget(browser_channel=channel, browser_executable_path=path), channel, url, path) for channel, (path, url) in targets.items()
-    }
-    stored = load_registered_workspace("quick-test", "web", ready)
-    assert stored.target == WebWorkspaceTarget(browser_channel="chrome", browser_executable_path=targets["chrome"][0])
-    if state == "existing_platform":
-        assert config_path.read_bytes() == before
-    else:
-        assert "example.test" not in config_path.read_text(encoding="utf-8")
+def test_two_preparations_keep_distinct_targets_without_creating_shared_files(ready, monkeypatch):
+    legacy = ready / "quick-test/.fsq/config/config.android.yaml"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"not a readable platform document")
+    first = prepare_quick_test(request(ready, app="com.fixture.first"))
+    second = prepare_quick_test(request(ready, app="com.fixture.second"))
+    assert first.settings.harness.android.app_id == "com.fixture.first"
+    assert second.settings.harness.android.app_id == "com.fixture.second"
+    assert legacy.read_bytes() == b"not a readable platform document"
+    assert not (ready / "quick-test/.fsq/runs").exists()
+    assert set(first.model_dump()).isdisjoint({"workspace_name", "root_path", "platform_revision", "settings"})
 
 
 @pytest.mark.parametrize("reason", ["insufficient", "missing_application", "application_not_found", "ambiguous_application"])
 def test_insufficient_never_uses_old_target(ready, monkeypatch, reason):
     prepare_quick_test(request(ready))
-    before = (ready / "quick-test/.fsq/config/config.android.yaml").read_bytes()
     monkeypatch.setattr(
         "fsq_agent.application._quick_test.build_quick_test_intent_analyzer",
         lambda settings: SimpleNamespace(analyze=lambda **kwargs: QuickTestIntent(False, reason)),
     )
     with pytest.raises(ApplicationError):
         prepare_quick_test(request(ready))
-    assert (ready / "quick-test/.fsq/config/config.android.yaml").read_bytes() == before
-
-
-def test_unrelated_nonempty_root_is_not_adopted_or_nested(ready):
-    fixed = ready / "quick-test"
-    fixed.mkdir()
-    (fixed / "unrelated").write_text("keep")
-    with pytest.raises(ApplicationError) as error:
-        prepare_quick_test(request(ready))
-    assert error.value.code.value == "quick_test.workspace_conflict"
-    assert list(fixed.iterdir()) == [fixed / "unrelated"]
-
-
-def test_registered_name_collision_does_not_fallback(ready, tmp_path):
-    other = tmp_path / "other"
-    other.mkdir()
-    create_workspace(
-        selected_path=other, name="QUICK-TEST", platforms=[WorkspacePlatformCreateInput(platform="android", target=AndroidWorkspaceTarget(app_id="com.other"), env={})], user_config_root=ready
-    )
-    with pytest.raises(ApplicationError) as error:
-        prepare_quick_test(request(ready))
-    assert error.value.code.value == "quick_test.workspace_conflict"
-    assert error.value.details["reason"] == "identity_conflict"
     assert not (ready / "quick-test").exists()
-
-
-@pytest.mark.parametrize("problem", ["unsafe_root", "identity_unavailable"])
-def test_preparation_does_not_replace_an_unavailable_or_unsafe_root(ready, tmp_path, problem):
-    root = ready / "quick-test"
-    if problem == "unsafe_root":
-        other = tmp_path / "other"
-        other.mkdir()
-        try:
-            root.symlink_to(other, target_is_directory=True)
-        except OSError:
-            pytest.skip("Host does not support creating directory symlinks.")
-    else:
-        prepare_quick_test(request(ready))
-        root.rename(ready / "moved")
-    with pytest.raises(ApplicationError) as error:
-        prepare_quick_test(request(ready))
-    assert error.value.code.value == "quick_test.workspace_conflict"
-    assert error.value.details["reason"] == problem
-    if problem == "unsafe_root":
-        assert root.is_symlink()
-        assert not list(other.iterdir())
-    else:
-        assert not root.exists()
 
 
 def test_cancel_after_inference_prevents_persistence(ready, monkeypatch):
@@ -689,126 +494,6 @@ def test_cancel_after_inference_prevents_persistence(ready, monkeypatch):
     with pytest.raises(InterruptedError):
         prepare_quick_test(request(ready), check_cancelled=check)
     assert not (ready / "quick-test").exists()
-
-
-def test_config_exact_root_never_uses_nested_fallback(tmp_path):
-    from fsq_agent.config import create_workspace_at_root
-    from fsq_agent.models import ConfigurationError
-
-    root = tmp_path / "exact"
-    platform = WorkspacePlatformCreateInput(platform="android", target=AndroidWorkspaceTarget(app_id="com.calc"), env={})
-    first = create_workspace_at_root(root_path=root, name="first", platforms=[platform], user_config_root=tmp_path / "user")
-    assert first.root_path == root
-    with pytest.raises(ConfigurationError):
-        create_workspace_at_root(root_path=root, name="second", platforms=[platform], user_config_root=tmp_path / "user")
-    assert not (root / "second").exists()
-
-
-def test_concurrent_platform_edit_cannot_retarget_a_prepared_run(ready, monkeypatch):
-    from fsq_agent.config import _loader
-
-    first = prepare_quick_test(request(ready))
-    config_path = first.settings.workspace.config_path
-    update_workspace_platform(name="quick-test", platform="android", target=first.target, env={"PRIVATE": "before"}, expected_revision=first.platform_revision, user_config_root=ready)
-    before = workspace_revision(config_path)
-    compose = _loader._compose_workspace_platform_settings
-
-    def edit_after_snapshot(*args, **kwargs):
-        update_workspace_platform(name="quick-test", platform="android", target=AndroidWorkspaceTarget(app_id="com.other"), env={"PRIVATE": "after"}, expected_revision=before, user_config_root=ready)
-        return compose(*args, **kwargs)
-
-    monkeypatch.setattr(_loader, "_compose_workspace_platform_settings", edit_after_snapshot)
-    prepared = prepare_quick_test(request(ready))
-    assert prepared.settings.harness.android.app_id == "com.calc"
-    current = load_registered_workspace("quick-test", "android", ready)
-    assert current.target.app_id == "com.other"
-    assert current.env == {"PRIVATE": "after"}
-    assert prepared.settings.runtime_secrets.private_values() == {"PRIVATE": "before"}
-    assert prepared.platform_revision == before
-    assert prepared.platform_revision != workspace_revision(config_path)
-
-
-@pytest.mark.parametrize("unsafe_runs", [False, True])
-def test_stale_saved_browser_does_not_authorize_unsafe_workspace_paths(ready, unsafe_runs):
-    from fsq_agent.config import load_quick_test_workspace_settings
-    from fsq_agent.models import ConfigurationError
-
-    chrome = ready / "Google Chrome" / "chrome"
-    chrome.parent.mkdir()
-    chrome.write_bytes(b"not launched")
-    chrome.chmod(0o755)
-    root = ready / "quick-test"
-    default = WebWorkspaceTarget(browser_channel="chrome", browser_executable_path=chrome)
-    create_workspace_at_root(root_path=root, name="quick-test", platforms=[WorkspacePlatformCreateInput(platform="web", target=default, env={})], user_config_root=ready)
-    chrome.unlink()
-    edge = ready / "Microsoft Edge" / "msedge"
-    edge.parent.mkdir()
-    edge.write_bytes(b"not launched")
-    edge.chmod(0o755)
-    target = WebWorkspaceTarget(browser_channel="msedge", browser_executable_path=edge)
-    if not unsafe_runs:
-        _, _, settings = load_quick_test_workspace_settings("web", target, ready)
-        assert settings.output.runs_dir == root / ".fsq/runs/web"
-        return
-
-    outside = ready / "outside"
-    outside.mkdir()
-    runs_dir = root / ".fsq/runs/web"
-    runs_dir.rmdir()
-    try:
-        runs_dir.symlink_to(outside, target_is_directory=True)
-    except OSError:
-        pytest.skip("Host does not support creating directory symlinks.")
-    with pytest.raises(ConfigurationError) as error:
-        load_quick_test_workspace_settings("web", target, ready)
-    assert error.value.context["workspace_failure"] == "configuration_conflict"
-    assert not list(outside.iterdir())
-
-
-def test_quick_test_shared_config_checks_saved_windows_launch_syntax(ready):
-    from fsq_agent.config import load_quick_test_workspace_settings
-    from fsq_agent.models import ConfigurationError, WindowsWorkspaceTarget
-
-    default_app = ready / "default.exe"
-    default_app.touch()
-    default = WindowsWorkspaceTarget(app_path=default_app, launch_args='--title "unmatched')
-    root = ready / "quick-test"
-    create_workspace_at_root(root_path=root, name="quick-test", platforms=[WorkspacePlatformCreateInput(platform="windows", target=default, env={})], user_config_root=ready)
-    new_app = ready / "new.exe"
-    new_app.touch()
-    with pytest.raises(ConfigurationError) as error:
-        load_quick_test_workspace_settings("windows", WindowsWorkspaceTarget(app_path=new_app), ready)
-    assert error.value.context["workspace_failure"] == "configuration_conflict"
-
-
-@pytest.mark.parametrize("existing_workspace", [False, True])
-def test_invalid_windows_seed_cannot_publish_platform_or_registry(ready, existing_workspace):
-    from fsq_agent.config import load_quick_test_workspace_settings
-    from fsq_agent.models import ConfigurationError, WindowsWorkspaceTarget
-
-    root = ready / "quick-test"
-    if existing_workspace:
-        prepare_quick_test(request(ready))
-    before = (ready / "config.yaml").read_bytes()
-    exe = ready / "fixture.exe"
-    exe.touch()
-    target = WindowsWorkspaceTarget(app_path=exe, launch_args='--title "unmatched')
-    with pytest.raises(ConfigurationError) as error:
-        load_quick_test_workspace_settings("windows", target, ready)
-    assert error.value.context["workspace_failure"] == "configuration_conflict"
-    assert (ready / "config.yaml").read_bytes() == before
-    assert not (root / ".fsq/config/config.windows.yaml").exists()
-    assert root.exists() == existing_workspace
-
-
-def test_read_only_quick_test_config_does_not_initialize_ios(tmp_path):
-    from fsq_agent.config import load_quick_test_workspace_settings
-    from fsq_agent.models import ConfigurationError
-
-    user_root = tmp_path / "absent"
-    with pytest.raises(ConfigurationError, match="not registered"):
-        load_quick_test_workspace_settings("ios", None, user_root)
-    assert not user_root.exists()
 
 
 def test_web_multiple_navigation_addresses_with_explicit_start_are_valid(ready, monkeypatch):
@@ -854,7 +539,7 @@ def test_dotted_search_subjects_are_not_supplied_navigation_addresses(ready, mon
 
 @pytest.mark.parametrize("goal", ["搜索 FSQ github\uff0c并且帮我找到FSQ 的官网地址", "Goal: search FSQ on GitHub and find its official site"])
 def test_web_search_clears_initial_and_frozen_url_and_keeps_subject(ready, monkeypatch, goal):
-    from fsq_agent.config import load_platform_settings, load_quick_test_workspace_settings
+    from fsq_agent.config import load_platform_settings
 
     browser = ready / "Google Chrome" / "chrome"
     browser.parent.mkdir()
@@ -863,7 +548,6 @@ def test_web_search_clears_initial_and_frozen_url_and_keeps_subject(ready, monke
     monkeypatch.setattr(PlatformRuntimeService, "discover_web_executables", lambda self, channel: [browser] if channel == "chrome" else [])
     analyzed = []
     initial = []
-    frozen = []
 
     def load(*args, **kwargs):
         settings = load_platform_settings(*args, **kwargs)
@@ -871,18 +555,11 @@ def test_web_search_clears_initial_and_frozen_url_and_keeps_subject(ready, monke
         initial.append(settings)
         return settings
 
-    def load_frozen(*args, **kwargs):
-        name, revision, settings = load_quick_test_workspace_settings(*args, **kwargs)
-        settings.harness.web.base_url = "https://prior-workspace.test"
-        frozen.append(settings)
-        return name, revision, settings
-
     def analyze(**kwargs):
         analyzed.append(kwargs["goal"])
         return QuickTestIntent(True, "web_search", target_name="FSQ", base_url=None)
 
     monkeypatch.setattr("fsq_agent.application._quick_test.load_platform_settings", load)
-    monkeypatch.setattr("fsq_agent.application._quick_test.load_quick_test_workspace_settings", load_frozen)
     monkeypatch.setattr("fsq_agent.application._quick_test.build_quick_test_intent_analyzer", lambda settings: SimpleNamespace(analyze=analyze))
     result = prepare_quick_test(QuickTestPrepareRequest(platform="web", target_id="chrome", goal=goal, user_config_root=ready))
     assert analyzed == [goal]
@@ -890,9 +567,8 @@ def test_web_search_clears_initial_and_frozen_url_and_keeps_subject(ready, monke
     assert result.application == "FSQ"
     assert result.settings.harness.web.base_url is None
     assert initial[0].harness.web.base_url is None
-    assert frozen[0].harness.web.base_url is None
     assert result.settings.harness.web.browser_executable_path == browser
-    assert result.workspace_name == "quick-test"
+    assert not (ready / "quick-test").exists()
 
 
 @pytest.mark.parametrize(
@@ -1000,29 +676,6 @@ def test_context_probe_errors_preserve_independent_provider_facts(ready, monkeyp
     assert "private host details" not in context.model_dump_json()
 
 
-def test_add_android_preserves_existing_web_platform_and_environment(ready):
-    from fsq_agent.config import create_workspace_at_root
-    from fsq_agent.models import WebWorkspaceTarget
-
-    browser = ready / "Google Chrome" / "chrome"
-    browser.parent.mkdir()
-    browser.write_text("fixture")
-    browser.chmod(0o755)
-    root = ready / "quick-test"
-    create_workspace_at_root(
-        root_path=root,
-        name="quick-test",
-        platforms=[WorkspacePlatformCreateInput(platform="web", target=WebWorkspaceTarget(browser_channel="chrome", browser_executable_path=browser), env={"WEB_PRIVATE": "preserved"})],
-        user_config_root=ready,
-    )
-    web_path = root / ".fsq/config/config.web.yaml"
-    before = web_path.read_bytes()
-    prepared = prepare_quick_test(request(ready))
-    assert prepared.settings.harness.platform == "android"
-    assert web_path.read_bytes() == before
-    assert load_registered_workspace("quick-test", "web", ready).env == {"WEB_PRIVATE": "preserved"}
-
-
 @pytest.mark.parametrize(("stage", "code"), [("inference", "inference_failed"), ("discovery", "discovery_failed"), ("availability", "prerequisites"), ("persistence", "persistence_failed")])
 def test_preparation_stage_failures_are_safe_and_do_not_allocate_workspace(ready, monkeypatch, stage, code):
     def fail(*args, **kwargs):
@@ -1035,7 +688,7 @@ def test_preparation_stage_failures_are_safe_and_do_not_allocate_workspace(ready
     elif stage == "availability":
         monkeypatch.setattr(PlatformRuntimeService, "check_target_availability", lambda *args: (False, "PRIVATE", "PRIVATE"))
     else:
-        monkeypatch.setattr("fsq_agent.application._quick_test.load_quick_test_workspace_settings", fail)
+        monkeypatch.setattr("fsq_agent.application._quick_test.resolve_run_store_root", fail)
     with pytest.raises(ApplicationError) as error:
         prepare_quick_test(request(ready))
     assert error.value.code.value == f"quick_test.{code}"
@@ -1049,81 +702,13 @@ def test_symlinked_dedicated_root_is_rejected_without_touching_destination(ready
     (ready / "quick-test").symlink_to(outside, target_is_directory=True)
     with pytest.raises(ApplicationError) as error:
         prepare_quick_test(request(ready))
-    assert error.value.code.value == "quick_test.workspace_conflict"
+    assert error.value.code.value == "quick_test.persistence_failed"
     assert not list(outside.iterdir())
-
-
-def test_unavailable_registered_identity_is_not_reinitialized(ready):
-    result = prepare_quick_test(request(ready))
-    result.settings.workspace.config_path.unlink()
-    with pytest.raises(ApplicationError) as error:
-        prepare_quick_test(request(ready))
-    assert error.value.code.value == "quick_test.workspace_conflict"
-    assert not result.settings.workspace.config_path.exists()
-
-
-def test_workspace_resource_exports_canonical_quick_test_contracts():
-    from fsq_agent.application import contracts, workspace
-
-    for name in ("QuickTestCheck", "QuickTestChoice", "QuickTestContextRequest", "QuickTestContextResult", "QuickTestPrepareRequest", "QuickTestPrepareResult"):
-        assert getattr(workspace, name) is getattr(contracts, name)
-
-
-@pytest.mark.parametrize("operation", ["create", "add", "registry"])
-@pytest.mark.parametrize("failure", [PermissionError("PRIVATE permissions"), OSError(28, "PRIVATE disk full")])
-def test_real_config_write_failures_are_persistence_errors_not_conflicts(ready, monkeypatch, operation, failure):
-    from fsq_agent.config import _user_provider, _workspace
-
-    root = ready / "quick-test"
-    if operation == "add":
-        browser = ready / "Google Chrome" / "chrome"
-        browser.parent.mkdir()
-        browser.write_bytes(b"fixture")
-        browser.chmod(0o755)
-        create_workspace_at_root(
-            root_path=root,
-            name="quick-test",
-            platforms=[WorkspacePlatformCreateInput(platform="web", target=WebWorkspaceTarget(browser_channel="chrome", browser_executable_path=browser), env={"KEEP": "private-value"})],
-            user_config_root=ready,
-        )
-    before = {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()} if root.exists() else {}
-    owner = _user_provider if operation == "registry" else _workspace
-    original = owner._atomic_write
-
-    def fail_write(path, payload):
-        if path == ready / "config.yaml" if operation == "registry" else path.name == "config.android.yaml":
-            raise failure
-        return original(path, payload)
-
-    monkeypatch.setattr(owner, "_atomic_write", fail_write)
-    with pytest.raises(ApplicationError) as error:
-        prepare_quick_test(request(ready))
-    assert error.value.code.value == "quick_test.persistence_failed"
-    assert error.value.details == {"stage": "workspace_persistence", "reason": "io_error"}
-    assert "PRIVATE" not in str(error.value.to_record())
-    assert str(ready) not in str(error.value.to_record())
-    after = {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()} if root.exists() else {}
-    assert after == before
-
-
-def test_configuration_exception_type_alone_is_not_workspace_conflict_evidence(ready, monkeypatch):
-    from fsq_agent.config import _workspace
-    from fsq_agent.models import ConfigurationError
-
-    def opaque_write_failure(*args):
-        raise ConfigurationError("PRIVATE storage adapter failure")
-
-    monkeypatch.setattr(_workspace, "_atomic_write", opaque_write_failure)
-    with pytest.raises(ApplicationError) as error:
-        prepare_quick_test(request(ready))
-    assert error.value.code.value == "quick_test.persistence_failed"
-    assert error.value.details == {"stage": "workspace_persistence", "reason": "storage_error"}
-    assert "PRIVATE" not in str(error.value.to_record())
 
 
 @pytest.mark.parametrize("platform", ["windows", "macos"])
 def test_desktop_prepare_freezes_new_targets_without_updating_saved_defaults(ready, monkeypatch, platform):
-    from fsq_agent.models import MacOSWorkspaceTarget, WindowsWorkspaceTarget
+    from fsq_agent.models import MacOSTarget, WindowsTarget
 
     monkeypatch.setattr("fsq_agent.execution.allocate_run", lambda *args, **kwargs: pytest.fail("Preparation must not allocate a Run"))
     monkeypatch.setattr("fsq_agent.core.HarnessFactory.create_harness", lambda *args, **kwargs: pytest.fail("Preparation must not create a Driver"))
@@ -1161,41 +746,22 @@ def test_desktop_prepare_freezes_new_targets_without_updating_saved_defaults(rea
 
     req = QuickTestPrepareRequest(platform=platform, goal="Calculator: verify 1+1=2", user_config_root=ready)
     first = prepare_quick_test(req)
-    assert isinstance(first.target, WindowsWorkspaceTarget if platform == "windows" else MacOSWorkspaceTarget)
-    config_path = first.settings.workspace.config_path
-    assert first.root_path == ready / "quick-test"
-    assert first.platform_revision == workspace_revision(config_path)
-    update_workspace_platform(name="quick-test", platform=platform, target=first.target, env={"KEEP": "private-value"}, expected_revision=first.platform_revision, user_config_root=ready)
-    keep = first.root_path / "cases" / platform / "preserved.txt"
-    keep.write_bytes(b"case fixture")
-    before = config_path.read_bytes()
+    assert isinstance(first.target, WindowsTarget if platform == "windows" else MacOSTarget)
     selected[0] = 1
     second = prepare_quick_test(req)
-    persisted = load_registered_workspace("quick-test", platform, ready)
-    assert persisted.env == {"KEEP": "private-value"}
-    assert persisted.target.app_path == paths[0]
-    assert config_path.read_bytes() == before
-    assert keep.read_bytes() == b"case fixture"
-    assert second.platform_revision == workspace_revision(config_path)
-    assert first.platform_revision != second.platform_revision  # The explicit env edit changed the snapshot.
     assert getattr(first.settings.harness, platform).app_path == paths[0]
     assert getattr(second.settings.harness, platform).app_path == paths[1]
     assert first.settings.runtime_secrets.private_values() == {}
-    assert second.settings.runtime_secrets.private_values() == {"KEEP": "private-value"}
+    assert second.settings.runtime_secrets.private_values() == {}
     if platform == "macos":
         assert first.settings.harness.macos.bundle_id == "com.fixture.app0"
         assert second.settings.harness.macos.bundle_id == "com.fixture.app1"
-    update_workspace_platform(name="quick-test", platform=platform, target=second.target, env={"KEEP": "later-value"}, expected_revision=second.platform_revision, user_config_root=ready)
-    assert second.settings.runtime_secrets.private_values() == {"KEEP": "private-value"}
-    assert second.platform_revision != workspace_revision(config_path)
-    before_failure = config_path.read_bytes()
     selected[0] = 0
     monkeypatch.setattr(PlatformRuntimeService, "check_target_availability", lambda *args: (False, "Unavailable fixture target.", "Repair target."))
     with pytest.raises(ApplicationError) as error:
         prepare_quick_test(req)
     assert error.value.code.value == "quick_test.prerequisites"
-    assert config_path.read_bytes() == before_failure
-    assert not list((first.root_path / ".fsq/runs" / platform).iterdir())
+    assert not (ready / "quick-test").exists()
 
 
 def test_control_plane_failure_propagates_structured_diagnostic_details(ready, monkeypatch):
@@ -1425,7 +991,7 @@ def test_ios_auto_selects_sole_booted_simulator_and_enforces_physical_signing_an
         prepare_quick_test(request(ios_ready, platform="ios", target_id=None, goal="Open Settings and check version"))
     assert signing_err.value.code.value == "quick_test.prerequisites"
     assert signing_err.value.details["reason"] == "ios_wda_signing_required"
-    assert "config.ios.yaml" in signing_err.value.action
+    assert "ios-signing.yaml" in signing_err.value.action
 
     # Explicit missing iOS UDID is NEVER substituted even when sole simulator exists
     monkeypatch.setattr(IOSDeviceDiscovery, "discover", lambda self: sim_only)

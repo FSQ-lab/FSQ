@@ -37,30 +37,26 @@ from fsq_agent.application.contracts import (
     ShowRunRequest,
     ShowRunResult,
 )
-from fsq_agent.config import inspect_registered_workspace, list_workspace_registry
+from fsq_agent.config import resolve_run_store_root
 from fsq_agent.execution import RunArtifactIndex, RunLifecycleService, RunResultSummary, RunSource, load_run_metadata
-from fsq_agent.models import ReportGenerationError, RunReportExportOptions, RunShareProfile, RunStepCounts
+from fsq_agent.models import ConfigurationError, ReportGenerationError, RunReportExportOptions, RunShareProfile, RunStepCounts
 from fsq_agent.report import RunReportService, generate_static_run_report
 
 PLATFORMS = ("android", "web", "windows", "macos", "ios")
 
 
 def list_runs(request: ListRunsRequest) -> ListRunsResult:
-    name, root, platforms = _workspace_scope(
-        request.current_directory,
-        request.platform,
-        request.workspace_name,
-        request.user_config_root,
-        allowed_platforms=request.allowed_platforms,
-    )
-    summaries = [_summary(path, platform, name) for platform in platforms for path in _run_directories(root, platform)]
+    root = _run_store(request.user_config_root)
+    platforms = _selected_platforms(request.platform)
+    if request.platform is None:
+        platforms = tuple(platform for platform in platforms if _trusted_platform_root(root, platform).is_dir())
+    summaries = [_summary(path, platform) for platform in platforms for path in _run_directories(root, platform)]
     warnings = _mark_conflicts(summaries)
     threshold = _since_threshold(request.since)
     selected = [item for item in summaries if _matches(item, request, threshold)]
     selected.sort(key=lambda item: (item.started_at is None, -(item.started_at.timestamp()) if item.started_at else 0, item.run_id, item.platform))
     returned = tuple(selected[: request.limit])
     return ListRunsResult(
-        workspace=name,
         platforms=platforms,
         filters={"platform": request.platform, "statuses": request.statuses, "mode": request.mode, "since": request.since, "case_id": request.case_id, "limit": request.limit},
         matched_count=len(selected),
@@ -72,22 +68,37 @@ def list_runs(request: ListRunsRequest) -> ListRunsResult:
 
 
 def show_run(request: ShowRunRequest) -> ShowRunResult:
-    name, root, platforms = _workspace_scope(request.current_directory, request.platform, request.workspace_name, request.user_config_root)
-    platform, run_dir = _find_run(root, platforms, request.run_id)
-    metadata, warnings = _metadata(run_dir, platform, name)
-    html = str((run_dir / "report.html").relative_to(root)) if (run_dir / "report.html").is_file() else None
+    root = _run_store(request.user_config_root)
+    _, _, shown = _read_run(root, request)
+    return shown
+
+
+def _read_run(root: Path, request: ShowRunRequest):
+    platform, run_dir = _find_run(root, _selected_platforms(request.platform), request.run_id)
+    metadata, warnings = _metadata(run_dir, platform)
+    report_html = _contained_existing(run_dir, "report.html")
+    if report_html is None and metadata.artifacts.html_report:
+        candidate = _contained_existing(run_dir, metadata.artifacts.html_report)
+        if candidate is not None and candidate.suffix.lower() == ".html":
+            report_html = candidate
+    html = str(report_html.relative_to(root)) if report_html is not None else None
     owner = RunLifecycleService.inspect_owner(run_dir)
     persisted_status = metadata.status
     observed = "interrupted" if metadata.status in {"preparing", "running", "finalizing"} and owner["status"] == "dead" else metadata.status
     detail = RunDetail.model_validate({**metadata.model_dump(), "status": observed, "persisted_status": persisted_status, "liveness": owner["status"]})
     detail = _safe_metadata_view(detail)
-    return ShowRunResult(workspace=name, run=detail, html_path=html, warnings=warnings)
+    return run_dir, metadata, ShowRunResult(run=detail, html_path=html, warnings=warnings)
 
 
 def read_run_logs(request: ReadRunLogsRequest) -> ReadRunLogsResult:
-    _, root, platforms = _workspace_scope(request.current_directory, request.platform, request.workspace_name, request.user_config_root)
-    platform, run_dir = _find_run(root, platforms, request.run_id)
-    path = _contained_existing(run_dir, "events.jsonl")
+    root = _run_store(request.user_config_root)
+    platform, run_dir = _find_run(root, _selected_platforms(request.platform), request.run_id)
+    if (run_dir / "run.json").exists() or (run_dir / "run.json").is_symlink():
+        metadata, _ = _metadata(run_dir, platform)
+        relative = metadata.artifacts.events or "events.jsonl"
+    else:
+        relative = "events.jsonl"
+    path = _contained_existing(run_dir, relative)
     if path is None:
         raise _error(ApplicationErrorCode.RUN_LOGS_UNAVAILABLE, "Run logs are unavailable.", "Inspect the Run artifacts or execute the Case again.")
     events, warnings = _read_events(path)
@@ -108,11 +119,14 @@ def read_run_logs(request: ReadRunLogsRequest) -> ReadRunLogsResult:
 
 
 def generate_run_html(request: GenerateRunHtmlRequest) -> GenerateRunHtmlResult:
-    shown = show_run(request)
-    _, root, _ = _workspace_scope(request.current_directory, request.platform, request.workspace_name, request.user_config_root)
-    run_dir = root / ".fsq" / "runs" / shown.run.platform / shown.run.run_id
+    root = _run_store(request.user_config_root)
+    run_dir, raw_metadata, shown = _read_run(root, request)
+    if shown.html_path is not None:
+        return GenerateRunHtmlResult(run_id=shown.run.run_id, platform=shown.run.platform, html_path=shown.html_path, root_path=root)
+    offline_path = run_dir / "report.html"
+    if offline_path.is_symlink() or offline_path.exists():
+        raise _error(ApplicationErrorCode.RUN_REPORT_GENERATION_FAILED, "Run report path is not a contained regular file.", "Inspect the Run artifacts and retry.")
     try:
-        raw_metadata, _ = _metadata(run_dir, shown.run.platform, shown.workspace)
         facts = {**raw_metadata.model_dump(mode="json"), "status": shown.run.status, "liveness": shown.run.liveness, "persisted_status": shown.run.persisted_status}
         facts["normalized_evidence"] = _recovered_evidence(run_dir)
         path = generate_static_run_report(run_dir, facts)
@@ -121,83 +135,30 @@ def generate_run_html(request: GenerateRunHtmlRequest) -> GenerateRunHtmlResult:
     return GenerateRunHtmlResult(run_id=shown.run.run_id, platform=shown.run.platform, html_path=str(path.relative_to(root)), root_path=root)
 
 
-def _quick_test_fallback_root(user_config_root: Path | None) -> Path:
-    base = user_config_root.expanduser().resolve() if user_config_root is not None else (Path.home() / ".fsq").resolve()
-    return base / "quick-test"
+def _run_store(user_config_root: Path | None) -> Path:
+    try:
+        return resolve_run_store_root(user_config_root)
+    except ConfigurationError as exc:
+        raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Run store is unavailable or unsafe.", "Inspect the user Run store.") from exc
 
 
-def _workspace_scope(
-    current: Path | None,
-    platform: str | None,
-    workspace_name: str | None = None,
-    user_config_root: Path | None = None,
-    *,
-    allowed_platforms: tuple[str, ...] | None = None,
-) -> tuple[str, Path, tuple]:
-    entries = list_workspace_registry(user_config_root) if user_config_root else list_workspace_registry()
-    scope_platforms = tuple(item for item in PLATFORMS if item in allowed_platforms) if allowed_platforms is not None else PLATFORMS
-    if workspace_name is not None:
-        entry = next((item for item in entries if item.name.casefold() == workspace_name.casefold()), None)
-        if entry is None or not entry.root_path.is_dir():
-            raise _error(ApplicationErrorCode.WORKSPACE_NOT_INITIALIZED, "Registered Workspace is unavailable.", "Select a readable registered Workspace.")
-        root = entry.root_path.resolve()
-        known = set()
-        try:
-            known.update(item.platform for item in inspect_registered_workspace(entry.name, user_config_root, validate_target_paths=False).platforms if item.platform in scope_platforms)
-        except Exception as exc:
-            raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "Workspace platform inventory is unavailable.", "Repair the registered Workspace configuration.") from exc
-        known.update(item for item in scope_platforms if (root / ".fsq" / "runs" / item).is_dir() and not (root / ".fsq" / "runs" / item).is_symlink())
-        platforms = tuple(item for item in scope_platforms if item in known)
-        if platform is not None and platform not in platforms:
-            raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "The requested Workspace platform cannot be identified.", "Select a recorded platform.")
-        return entry.name, root, (platform,) if platform else platforms
+def _selected_platforms(platform: str | None) -> tuple[str, ...]:
+    return (platform,) if platform else PLATFORMS
 
-    current_resolved = current.expanduser().resolve() if current else None
-    entry = next((item for item in entries if item.root_path.resolve() == current_resolved), None)
-    if entry is not None and entry.root_path.is_dir():
-        root = entry.root_path.resolve()
-        known = set()
-        try:
-            known.update(item.platform for item in inspect_registered_workspace(entry.name, user_config_root, validate_target_paths=False).platforms if item.platform in scope_platforms)
-        except Exception as exc:
-            raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "Workspace platform inventory is unavailable.", "Repair the registered Workspace configuration.") from exc
-        known.update(item for item in scope_platforms if (root / ".fsq" / "runs" / item).is_dir() and not (root / ".fsq" / "runs" / item).is_symlink())
-        platforms = tuple(item for item in scope_platforms if item in known)
-        if platform is not None and platform not in platforms:
-            raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "The requested Workspace platform cannot be identified.", "Select a recorded platform.")
-        return entry.name, root, (platform,) if platform else platforms
 
-    # Zero-Workspace fallback: read-only Quick Test Run storage under <user-config-root>/quick-test
-    qt_root = _quick_test_fallback_root(user_config_root)
-    if qt_root.is_symlink():
-        raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Run scope contains a symbolic link.", "Use contained regular Run directories.")
-    fsq_dir = qt_root / ".fsq"
-    runs_parent = fsq_dir / "runs"
-    if fsq_dir.is_symlink() or runs_parent.is_symlink():
-        raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Run scope contains a symbolic link.", "Use contained regular Run directories.")
-    known = set()
-    if qt_root.is_dir() and runs_parent.is_dir():
-        known.update(item for item in scope_platforms if (runs_parent / item).is_dir() and not (runs_parent / item).is_symlink())
-    platforms = tuple(item for item in scope_platforms if item in known)
-    if platform is not None and platform not in platforms:
-        raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "The requested Quick Test platform cannot be identified.", "Select a recorded platform or omit --platform.")
-    return "quick-test", qt_root, (platform,) if platform else platforms
 def _run_directories(root: Path, platform: str):
     path = _trusted_platform_root(root, platform)
-    return sorted((item for item in path.iterdir() if item.is_dir() and not item.is_symlink()), key=lambda item: item.name) if path.is_dir() else []
+    return sorted((item for item in path.iterdir() if item.is_dir() and not item.is_symlink() and item.resolve() == item), key=lambda item: item.name) if path.is_dir() else []
 
 
 def _trusted_platform_root(root: Path, platform: str) -> Path:
     candidate = root / ".fsq" / "runs" / platform
-    for path in (root / ".fsq", root / ".fsq/runs", candidate):
-        if path.is_symlink():
-            raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Run scope contains a symbolic link.", "Use contained regular Run directories.")
-    if not candidate.resolve().is_relative_to(root.resolve()):
-        raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Run scope is not contained.", "Inspect the Workspace mapping.")
+    if candidate.is_symlink() or candidate.resolve() != candidate:
+        raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Run scope is not contained.", "Inspect the user Run store.")
     return candidate
 
 
-def _metadata(run_dir: Path, platform: str, workspace: str):
+def _metadata(run_dir: Path, platform: str):
     path = run_dir / "run.json"
     if path.is_symlink():
         raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Run metadata path is not contained.", "Inspect the Run directory.")
@@ -206,7 +167,7 @@ def _metadata(run_dir: Path, platform: str, workspace: str):
             value = load_run_metadata(run_dir)
         except Exception as exc:
             raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Run metadata is invalid.", "Repair or remove the damaged Run directory.") from exc
-        if value.run_id != run_dir.name or value.platform != platform or value.workspace.get("name") != workspace:
+        if value.run_id != run_dir.name or value.platform != platform:
             raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Run metadata identity is invalid.", "Repair or remove the damaged Run directory.")
         warnings = []
         if _contained_existing(run_dir, "execution-result.json") is not None:
@@ -219,12 +180,12 @@ def _metadata(run_dir: Path, platform: str, workspace: str):
             except (ValueError, OSError):
                 warnings.append("Frozen execution facts are invalid or unavailable.")
         return value, tuple(warnings)
-    inferred = _infer_metadata(run_dir, platform, workspace)
+    inferred = _infer_metadata(run_dir, platform)
     conflicts = tuple(f"Historical {key} conflicts between persisted sources; displayed as unknown." for key, value in inferred.availability.items() if value == "conflicting_sources")
     return inferred, ("Historical Run metadata was inferred from persisted artifacts.", *conflicts)
 
 
-def _infer_metadata(run_dir: Path, platform: str, workspace: str) -> RunDetail:
+def _infer_metadata(run_dir: Path, platform: str) -> RunDetail:
     reports = []
     for name in ("execution-result.json", "report.json", "core-report.json", "report-fallback.json", "evidence-manifest.json"):
         candidate = _contained_existing(run_dir, name)
@@ -233,15 +194,16 @@ def _infer_metadata(run_dir: Path, platform: str, workspace: str) -> RunDetail:
         try:
             value = json.loads(RunReportService.read_fact_bytes(candidate))
             if isinstance(value, dict):
-                if value.get("run_id") not in {None, run_dir.name}:
+                if value.get("run_id") is not None and value["run_id"] != run_dir.name:
                     raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Historical Run identity conflicts.", "Inspect the Run facts.")
-                _validate_historical_scope(value, platform, workspace)
+                _validate_historical_scope(value, platform)
                 reports.append((name, value))
         except ReportGenerationError as exc:
             raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Historical Run facts exceed the resource limit.", "Inspect the oversized Run artifacts.") from exc
         except (OSError, ValueError):
             continue
-    if not reports and _contained_existing(run_dir, "events.jsonl") is None and _contained_existing(run_dir, "evidence-events.jsonl") is None:
+    has_html = _contained_existing(run_dir, "report.html") is not None
+    if not reports and not has_html and _contained_existing(run_dir, "events.jsonl") is None and _contained_existing(run_dir, "evidence-events.jsonl") is None:
         raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Historical Run metadata cannot be inferred.", "Inspect the damaged Run directory.")
     status = mode = source = started = completed = duration = None
     duration_reason = "unmeasured"
@@ -344,11 +306,12 @@ def _infer_metadata(run_dir: Path, platform: str, workspace: str) -> RunDetail:
         events="events.jsonl" if _contained_existing(run_dir, "events.jsonl") else None,
         evidence_manifest="evidence-manifest.json" if _contained_existing(run_dir, "evidence-manifest.json") else None,
         execution_result="execution-result.json" if _contained_existing(run_dir, "execution-result.json") else None,
+        html_report="report.html" if has_html else None,
     )
     return RunDetail(
         schema_version="fsq.run/v1",
         run_id=run_dir.name,
-        workspace={"name": workspace},
+        workspace={"name": "quick-test"},
         platform=platform,
         mode=mode,
         status=status,
@@ -411,15 +374,18 @@ def _parse_moment(value):
 
 
 def _contained_existing(root: Path, relative: str) -> Path | None:
-    candidate = root / relative
-    if any(path.is_symlink() for path in (candidate, *candidate.parents) if path != root.parent):
+    path = Path(relative)
+    if path.anchor or not path.parts or ".." in path.parts:
         return None
-    return candidate if candidate.is_file() and candidate.resolve().is_relative_to(root.resolve()) else None
+    candidate = root / path
+    if any(root.joinpath(*path.parts[:depth]).is_symlink() for depth in range(1, len(path.parts) + 1)):
+        return None
+    return candidate if candidate.is_file() and candidate.resolve() == candidate else None
 
 
-def _summary(path: Path, platform: str, workspace: str) -> RunSummary:
+def _summary(path: Path, platform: str) -> RunSummary:
     try:
-        metadata, warnings = _metadata(path, platform, workspace)
+        metadata, warnings = _metadata(path, platform)
         metadata = _safe_metadata_view(metadata)
         owner = RunLifecycleService.inspect_owner(path)
         status = "interrupted" if metadata.status in {"preparing", "running", "finalizing"} and owner["status"] == "dead" else metadata.status
@@ -459,12 +425,12 @@ def _find_run(root: Path, platforms: tuple, run_id: str):
         raise _error(ApplicationErrorCode.RUN_NOT_FOUND, "Run was not found.", "Provide a valid Run ID.", request=True)
     matches = []
     for platform in platforms:
-        platform_root = _trusted_platform_root(root, platform).resolve()
+        platform_root = _trusted_platform_root(root, platform)
         candidate = platform_root / run_id
         if candidate.is_symlink() or not candidate.is_dir():
             continue
         resolved = candidate.resolve()
-        if not resolved.is_relative_to(platform_root):
+        if resolved != candidate:
             continue
         matches.append((platform, resolved))
     if not matches:
@@ -599,39 +565,37 @@ def _recovered_evidence(run_dir: Path):
 
 
 def get_run_report(request: GetRunReportRequest) -> GetRunReportResult:
+    return _get_run_report(_run_store(request.user_config_root), request)
+
+
+def _get_run_report(root: Path, request: GetRunReportRequest) -> GetRunReportResult:
     try:
-        return _project_run_report(request)
+        return _project_run_report(root, request)
     except (ReportGenerationError, ValueError, OSError) as exc:
         raise _report_error(exc) from exc
 
 
-def _project_run_report(request: GetRunReportRequest) -> GetRunReportResult:
-    shown = show_run(request)
-    _, root, _ = _workspace_scope(request.current_directory, request.platform, request.workspace_name, request.user_config_root)
-    run_dir = root / ".fsq" / "runs" / shown.run.platform / shown.run.run_id
+def _project_run_report(root: Path, request: GetRunReportRequest) -> GetRunReportResult:
+    run_dir, raw_metadata, shown = _read_run(root, request)
     service = RunReportService()
-    raw_metadata, _ = _metadata(run_dir, shown.run.platform, shown.workspace)
     projection_facts = {**raw_metadata.model_dump(mode="json"), "status": shown.run.status, "liveness": shown.run.liveness, "persisted_status": shown.run.persisted_status}
-    report = service.project(run_dir, projection_facts, _recovered_evidence(run_dir))
     baseline = None
     related = []
     for identifier in (*((request.baseline_run_id,) if request.baseline_run_id else ()), *request.related_run_ids):
-        related_request = GetRunReportRequest(
-            current_directory=request.current_directory, workspace_name=request.workspace_name, user_config_root=request.user_config_root, platform=shown.run.platform, run_id=identifier
-        )
-        other = get_run_report(related_request).report
+        related_request = GetRunReportRequest(platform=shown.run.platform, run_id=identifier)
+        other = _project_run_report(root, related_request).report
         if identifier == request.baseline_run_id:
             baseline = other
         else:
             related.append(other)
-    if baseline or related:
-        report = service.project(run_dir, projection_facts, _recovered_evidence(run_dir), baseline=baseline, related_runs=related)
-    return GetRunReportResult(workspace=shown.workspace, platform=shown.run.platform, run_id=shown.run.run_id, report=report, warnings=shown.warnings)
+    report = service.project(run_dir, projection_facts, _recovered_evidence(run_dir), baseline=baseline, related_runs=related)
+    return GetRunReportResult(platform=shown.run.platform, run_id=shown.run.run_id, report=report, warnings=shown.warnings)
 
 
 def export_run_report(request: ExportRunReportRequest) -> ExportRunReportResult:
-    report = get_run_report(request)
-    _, root, _ = _workspace_scope(request.current_directory, request.platform, request.workspace_name, request.user_config_root)
+    root = _run_store(request.user_config_root)
+    report = _get_run_report(root, request)
+    current = request.current_directory or Path.cwd()
     run_dir = root / ".fsq" / "runs" / report.platform / report.run_id
     export_id = secrets.token_hex(12)
     names = {"json": "report.json", "junit": "junit.xml", "html": "report.html", "bundle": "evidence-bundle.zip"}
@@ -641,22 +605,22 @@ def export_run_report(request: ExportRunReportRequest) -> ExportRunReportResult:
         destination = directory / names[request.format]
     else:
         requested = request.output_path.expanduser()
-        lexical = root / requested if not requested.is_absolute() else requested
-        if any(path.is_symlink() for path in (lexical, *lexical.parents)):
-            raise _error(ApplicationErrorCode.RUN_EXPORT_INVALID, "Export destination contains a symbolic link.", "Choose a regular output directory.")
+        lexical = current / requested if not requested.is_absolute() else requested
         destination = lexical.resolve()
+        if any(path.is_symlink() for path in (lexical, *lexical.parents)) or destination != Path(os.path.abspath(lexical)):
+            raise _error(ApplicationErrorCode.RUN_EXPORT_INVALID, "Export destination is redirected.", "Choose a regular output directory.")
         if destination.exists():
             raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "Export destination exists.", "Choose an absent destination file.")
-        if destination.is_relative_to(root / ".fsq") or destination.is_relative_to(root / "cases") or destination.is_relative_to(root / "knowledge"):
-            raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "Export destination overlaps project facts.", "Choose a separate output file.")
+        if destination.is_relative_to(root / ".fsq"):
+            raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "Export destination overlaps the Run store.", "Choose a separate output file.")
         if not destination.parent.is_dir():
             raise _error(ApplicationErrorCode.CONFIGURATION_INVALID, "Export destination parent is unavailable.", "Choose an existing output directory.")
     profile = None
     if request.share_profile:
         path = request.share_profile.expanduser()
-        path = root / path if not path.is_absolute() else path
+        path = current / path if not path.is_absolute() else path
         try:
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > 256 * 1024:
+            if any(parent.is_symlink() for parent in (path, *path.parents)) or path.resolve() != Path(os.path.abspath(path)) or not path.is_file() or path.stat().st_size > 256 * 1024:
                 _invalid_export_identity()
             profile_bytes = path.read_bytes()
             profile = RunShareProfile.model_validate_json(profile_bytes)
@@ -740,22 +704,18 @@ def _export_base(run_dir, export_id):
     if not re.fullmatch(r"[a-f0-9]{24}", export_id):
         raise _error(ApplicationErrorCode.RUN_NOT_FOUND, "Export is unavailable.", "Generate a new export.")
     base = run_dir / "exports" / export_id
-    if (run_dir / "exports").is_symlink() or base.is_symlink() or not base.resolve().is_relative_to(run_dir.resolve()):
+    if (run_dir / "exports").is_symlink() or base.is_symlink() or base.resolve() != base:
         raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Export scope is not contained.", "Use a contained export directory.")
     return base
 
 
 def resolve_run_artifact(request: ResolveRunArtifactRequest) -> ResolvedRunArtifact:
     shown = show_run(request)
-    _, root, _ = _workspace_scope(request.current_directory, request.platform, request.workspace_name, request.user_config_root)
+    root = _run_store(request.user_config_root)
     _, run_dir = _find_run(root, (shown.run.platform,), shown.run.run_id)
     ref = request.reference
     if ref.kind == "source":
-        report = get_run_report(
-            GetRunReportRequest(
-                current_directory=request.current_directory, workspace_name=request.workspace_name, user_config_root=request.user_config_root, platform=shown.run.platform, run_id=shown.run.run_id
-            )
-        ).report
+        report = get_run_report(GetRunReportRequest(user_config_root=request.user_config_root, platform=shown.run.platform, run_id=shown.run.run_id)).report
         item = next((value for value in report.artifacts if value.get("artifact_id") == ref.artifact_id and value.get("run_id", shown.run.run_id) == shown.run.run_id), None)
         base = run_dir
     else:
@@ -911,14 +871,9 @@ def _safe_display_value(value, key=""):
     return value
 
 
-def _validate_historical_scope(document, platform, workspace):
+def _validate_historical_scope(document, platform):
     for facts in (document, document.get("metadata")):
         if not isinstance(facts, dict):
             continue
         if facts.get("platform") is not None and facts["platform"] != platform:
             raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Historical platform identity conflicts with its scope.", "Inspect the original Run facts.")
-        supplied = facts.get("workspace_name", facts.get("workspaceName", facts.get("workspace")))
-        if isinstance(supplied, dict):
-            supplied = supplied.get("name")
-        if supplied is not None and supplied != workspace:
-            raise _error(ApplicationErrorCode.RUN_METADATA_INVALID, "Historical Workspace identity conflicts with its scope.", "Inspect the original Run facts.")

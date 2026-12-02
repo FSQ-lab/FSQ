@@ -55,12 +55,12 @@ FSQ 使用 **113 项原版任务 + 3 项披露的任务契约修正、mode B**�
 ## 快速开始
 
 **Coding Agent 与 FSQ UI 是平等的两个入口。**需要 Python 3.11+、已配置的受支持 Provider、明确选择的模型和 [Web / Android / Windows / macOS 平台前置条件](docs/platform-prerequisites.md)。
-凭据请在本地 FSQ 设置中私下输入，不要发到 Coding Agent 聊天。Quick Test 自动准备 `~/.fsq/quick-test/`，无需手动初始化项目 Workspace，不保存正式 Case，也不自动执行 Strict Replay。
+凭据请在本地 FSQ 设置中私下输入，不要发到 Coding Agent 聊天。无需注册项目或初始化平台，也不会自动执行 Strict Replay。
 
 ### Coding Agent
 
 按[安装与 Skill 配置指南](docs/getting-started.zh-CN.md#coding-agent)安装 FSQ 和项目 Skill，重新加载 Coding Agent；升级后也需更新 Skill 并重载。
-然后请它“使用 FSQ Quick Test 测试下方目标”，选择 Web 和已确认的可用浏览器，并遵循已安装的 Skill。
+请它“用 `fsq case create` 在 Web 和我确认的浏览器中验证下方目标，本次不发布 Case”，并遵循已安装的 Skill。
 
 ### FSQ UI
 
@@ -71,7 +71,7 @@ fsq ui
 
 推荐使用 `uv tool install fsq-agent`（升级使用 `uv tool upgrade fsq-agent`，与 Dragon **Set up FSQ** 保持同一隔离位置）；备选：`python -m pip install --upgrade fsq-agent`。
 
-在 **Settings** 配置 Provider 并明确选择模型，返回 **Quick Test**，选择 Web 和可用浏览器，粘贴下方目标并点击 **Start Quick Test**。
+在 **Settings** 配置 Provider 并明确选择模型，返回 **Create / Run**，选择 Web 和可用浏览器，粘贴下方目标并开始测试。
 通过 **Open report** 检查结果与证据；详见 [FSQ UI 指南](docs/getting-started.zh-CN.md#fsq-ui)。
 
 ### 试一次完整的用户旅程
@@ -101,8 +101,8 @@ fsq ui
 ## 需要时再进阶
 
 - **审查证据：**检查截图、界面状态、事件和报告，定位实际行为与预期的差异。
-- **管理 Case：**在 **FSQ Case Manager** 管理注册的 Workspace，显式创建或保存可用候选 Case、查看历史。Run 可能产生候选 Case，不保证生成成功。
-- **另行重放：**审查返回的 Case 后，单独请求 Strict Replay；它会再次操作目标，需检查前置条件和副作用，Quick Test 不会自动重放。
+- **管理 Case：**通过 `fsq case create` 发布通过且有效的录制，或在浏览器结果页点击 **Save Case**。**Cases** 显示项目的 `fsq-tests/`；**Runs** 打开历史报告。
+- **另行重放：**审查原样 Case 后，用 `fsq case test` 重放文件或目录。重放会再次操作目标，需先检查前置条件和副作用。Windows 重复测试可用[托管沙盒](docs/cli-reference.md#managed-windows-sandbox)。
 
 ## 一起完善 FSQ
 

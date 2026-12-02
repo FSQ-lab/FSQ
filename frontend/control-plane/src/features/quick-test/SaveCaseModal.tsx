@@ -150,7 +150,7 @@ export function SaveCaseModal({
         <header className="quick-test-modal-header">
           <div>
             <h2 id={titleId}>Save Case</h2>
-            <p className="quick-test-modal-subtitle">Write this passing recording into the local project without initializing a Workspace.</p>
+            <p className="quick-test-modal-subtitle">Write this passing recording into the current project.</p>
           </div>
           <button className="button button--compact" type="button" onClick={onClose} disabled={saving} aria-label="Close Save Case dialog">
             Close

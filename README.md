@@ -57,14 +57,14 @@ or stock-strict grading. The image rounds 95.69% to **95.7%**; `111/116*` refers
 
 ## Quick start
 
-Choose **Coding Agent** or **FSQ UI**—equal paths to one Quick Test and evidence review. You need **Python 3.11+**,
+Choose **Coding Agent** or **FSQ UI**—equal paths to one test and evidence review. You need **Python 3.11+**,
 a supported configured Provider, an **explicitly selected model**, and [platform prerequisites](docs/platform-prerequisites.md) for Web, Android, Windows, or macOS.
 Enter credentials privately in local FSQ **Settings**, never in Coding Agent chat.
 
 - **Coding Agent:** follow the [Skill setup guide](docs/getting-started.md#coding-agent), then reload your agent.
-  Ask it to use FSQ Quick Test with Web, your selected available browser, and the complete goal below.
-- **FSQ UI:** install and launch below, configure Provider/model in **Settings**, then choose **Quick Test**,
-  select Web and an available browser, paste the goal, and select **Start Quick Test**. [UI guide](docs/getting-started.md#fsq-ui).
+  Ask it to verify the goal below with `fsq case create` using Web and your selected browser, without publishing a Case for the trial.
+- **FSQ UI:** install and launch below, configure Provider/model in **Settings**, then return to **Create / Run**,
+  select Web and a browser, paste the goal, and start. [UI guide](docs/getting-started.md#fsq-ui).
 
 ```bash
 uv tool install fsq-agent
@@ -77,9 +77,8 @@ Recommended: `uv tool install fsq-agent` (upgrade with `uv tool upgrade fsq-agen
 Use the selected browser to search for the FSQ-lab/FSQ GitHub repository. Open that repository, follow the website link in its About section, and verify that the destination page displays both “Describe a goal.” and “Test the real app.” Report the outcome with the captured page evidence. Only browse public pages. Do not sign in, change repository content, or submit forms. Stop and report a blocker if the repository or About website link cannot be identified.
 ```
 
-Quick Test prepares `~/.fsq/quick-test/` without manual project Workspace setup; it neither saves a formal Case
-nor runs Strict Replay. Open the report and inspect captured evidence: failed, inconclusive, or preparation-error
-outcomes do not mean the checks passed.
+No project registration or platform initialization is needed. Open the report and inspect captured evidence:
+failed, inconclusive, or preparation-error outcomes do not mean the checks passed.
 
 ## From goal to evidence
 
@@ -98,10 +97,8 @@ outcomes do not mean the checks passed.
 ## Go further when you need to
 
 - **Inspect:** compare screenshots, interface state, events, and reports with your expectations.
-- **Manage Cases:** FSQ Case Manager supports registered Workspaces, explicit Case creation or saving an available
-  candidate, and run history. Case generation is conditional; not every run produces one.
-- **Replay separately:** review any returned Case unchanged, then explicitly request Strict Replay. It operates the
-  target again and requires prerequisite and side-effect checks; Quick Test never runs it automatically.
+- **Manage Cases:** publish with `fsq case create` or choose **Save Case** after a passing browser run with a valid recording. **Cases** opens the current project's `fsq-tests/`; **Runs** opens persisted reports.
+- **Replay separately:** review the unchanged Case before running `fsq case test` on a file or directory. It operates the target again; check prerequisites and repeated effects first. On Windows, use [managed Sandbox](docs/cli-reference.md#managed-windows-sandbox) for repeated tests.
 
 ## Help shape FSQ
 

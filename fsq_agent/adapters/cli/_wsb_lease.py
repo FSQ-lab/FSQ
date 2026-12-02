@@ -306,8 +306,7 @@ class WsbSlot:
         try:
             _ordinary_path(self._state_path.parent, directory=True)
             _ordinary_path(self._state_path, directory=False, missing_ok=True)
-            # The quick-test directory can be exposed by disposable Sandbox.
-            # Stage authority outside it, on the same volume under the validated root.
+            # Keep authority outside the Run store while replacing the lease atomically.
             fd, name = tempfile.mkstemp(prefix=f".{_STATE_FILENAME}.", suffix=".tmp", dir=self._root)
             tmp = Path(name)
             try:
@@ -332,7 +331,7 @@ class WsbSlot:
             try:
                 self._recover(lease)
             except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise _operation_error("Failed to recover the managed Windows Sandbox Workspace.", _STOP_ACTION, stage="cleanup") from exc
+                raise _operation_error("Failed to recover the managed Windows Sandbox artifacts.", _STOP_ACTION, stage="cleanup") from exc
             self._write(replace(lease, phase="recovered"))
         try:
             # Windows Sandbox can briefly retain share handles after the VM exits.

@@ -18,7 +18,7 @@ GETTING_STARTED_DATA_URL = (
     "Strict%20Replay%3C%2Ftitle%3E%3C%2Fhead%3E%3Cbody%3E%3Ch1%3EFSQ%20Web"
     "%20Strict%20Replay%3C%2Fh1%3E%3C%2Fbody%3E%3C%2Fhtml%3E"
 )
-SKILL_DESCRIPTION = "Guide FSQ Quick Test UI verification from a natural-language goal, with readiness discovery, evidence, and explicit Case creation or replay when requested."
+SKILL_DESCRIPTION = "Guide FSQ UI testing from a natural-language goal using Case creation, strict replay, readiness checks, and persisted evidence."
 
 
 def _web_registry():
@@ -29,12 +29,11 @@ def _web_registry():
     return CapabilityRegistry.from_definitions(definitions)
 
 
-def _install_skill(project: Path, *, workspace: Path | None = None, no_overwrite: bool = False):
+def _install_skill(project: Path, *, no_overwrite: bool = False):
     return install_coding_agent(
         CodingAgentInstallRequest(
             project_directory=project,
             agent="skill",
-            workspace_root=workspace or project / "workspace",
             no_overwrite=no_overwrite,
         )
     )
@@ -291,5 +290,4 @@ def test_install_coding_agent_rejects_removed_codex_kind(tmp_path: Path) -> None
         CodingAgentInstallRequest(
             project_directory=tmp_path,
             agent="codex",  # type: ignore[arg-type]
-            workspace_root=tmp_path / "workspace",
         )

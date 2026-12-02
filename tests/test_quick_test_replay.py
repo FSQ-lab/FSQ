@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
@@ -15,7 +16,9 @@ from fsq_agent.application import (
     ApplicationErrorCategory,
     ApplicationErrorCode,
     QuickTestReplayRequest,
+    QuickTestSuiteReplayRequest,
     replay_quick_test,
+    replay_quick_test_suite,
 )
 from fsq_agent.application import _quick_test_replay as replay_module
 from fsq_agent.application import _strict_replay_core as core_module
@@ -103,6 +106,7 @@ def _patch_replay_execution(monkeypatch: pytest.MonkeyPatch, captured: dict[str,
 
     monkeypatch.setattr(core_module.HarnessFactory, "create_harness", fake_create_harness)
     monkeypatch.setattr(core_module, "validate_strict_core_settings", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(replay_module, "diagnose_platform_settings", lambda *_args, **_kw: SimpleNamespace(commands=SimpleNamespace(case_test=SimpleNamespace(status="ready"))))
     # Fail loudly if any LLM provider session is constructed during strict replay.
     monkeypatch.setattr(
         "fsq_agent.ai_services._factory.build_model_provider_session",
@@ -112,12 +116,73 @@ def _patch_replay_execution(monkeypatch: pytest.MonkeyPatch, captured: dict[str,
 
 def test_replay_quick_test_exports_from_canonical_boundaries() -> None:
     from fsq_agent import application
-    from fsq_agent.application import contracts, workspace
-    from fsq_agent.application.contracts import workspace as workspace_contracts
+    from fsq_agent.application import contracts, quick_test
+    from fsq_agent.application.contracts import quick_test as quick_test_contracts
 
-    assert application.replay_quick_test is workspace.replay_quick_test
-    assert application.QuickTestReplayRequest is contracts.QuickTestReplayRequest is workspace_contracts.QuickTestReplayRequest
-    assert application.QuickTestReplayResult is contracts.QuickTestReplayResult is workspace_contracts.QuickTestReplayResult
+    assert application.replay_quick_test is quick_test.replay_quick_test
+    assert application.QuickTestReplayRequest is contracts.QuickTestReplayRequest is quick_test_contracts.QuickTestReplayRequest
+    assert application.QuickTestReplayResult is contracts.QuickTestReplayResult is quick_test_contracts.QuickTestReplayResult
+
+
+@pytest.mark.parametrize("include_preflight_failure", [False, True])
+def test_suite_retains_run_artifacts_after_strict_cleanup_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_preflight_failure: bool) -> None:
+    user_root = tmp_path / "user"
+    case = _write_case(tmp_path / "completion.fsq.yaml", platform="macos", app_id="com.apple.Calculator")
+    source = case.read_bytes()
+    _patch_replay_execution(monkeypatch, {})
+
+    def fail_cleanup(self):
+        raise RuntimeError("Private cleanup detail")
+
+    monkeypatch.setattr(_FakeHarness, "close", fail_cleanup)
+    paths = [case]
+    if include_preflight_failure:
+        paths.append(_write_case(tmp_path / "preflight.fsq.yaml", platform="macos"))
+
+    suite = replay_quick_test_suite(QuickTestSuiteReplayRequest(current_directory=tmp_path, case_paths=paths, user_config_root=user_root))
+    assert suite.status == "error"
+    [directory] = list((user_root / "quick-test/.fsq/runs/macos").iterdir())
+    errored = suite.cases[0]
+    assert errored.run_id == directory.name
+    assert errored.status == "error"
+    assert errored.execution_result_path == directory / "execution-result.json"
+    assert errored.evidence_manifest_path == directory / "evidence-manifest.json"
+    assert errored.report_path == directory / "core-report.md"
+    assert errored.report_path.is_file()
+    assert json.loads(errored.execution_result_path.read_text(encoding="utf-8"))["outcome"] == "success"
+    assert case.read_bytes() == source
+    assert "Private cleanup detail" not in suite.model_dump_json()
+    persisted = json.loads(suite.suite_result_path.read_text(encoding="utf-8"))
+    assert persisted["cases"][0]["run_id"] == directory.name
+    if include_preflight_failure:
+        preflight = suite.cases[1]
+        assert preflight.run_id is preflight.report_path is preflight.execution_result_path is preflight.evidence_manifest_path is None
+
+
+@pytest.mark.parametrize("provider", ["azure_openai", "github_copilot"])
+def test_suggest_preserves_deterministic_verdict_with_malformed_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
+    user_root = tmp_path / "user"
+    auth = user_root / "auth"
+    auth.mkdir(parents=True)
+    config = f"version: 3\nprovider:\n  type: {provider}\n  model: gpt-5\n"
+    if provider == "azure_openai":
+        config += "  base_url: https://example.openai.azure.com/openai/v1/\n"
+        (auth / "azure-openai.json").write_text('{"private":"not-for-output"}', encoding="utf-8")
+    else:
+        (auth / "github-copilot-token.json").write_text('{"private":"not-for-output"}', encoding="utf-8")
+        (auth / "github-copilot-provider-token.json").write_text("{}", encoding="utf-8")
+    (user_root / "config.yaml").write_text(config, encoding="utf-8")
+    source = _write_case(tmp_path / "fallback.fsq.yaml", platform="macos", app_id="com.apple.Calculator")
+    source_bytes = source.read_bytes()
+    _patch_replay_execution(monkeypatch, {})
+    suite = replay_quick_test_suite(QuickTestSuiteReplayRequest(current_directory=tmp_path, case_paths=[source], user_config_root=user_root, suggest=True))
+    [case] = suite.cases
+    assert suite.status == case.status == "success"
+    assert case.suggestion_path is case.candidate_case_path is None
+    assert any("case.suggestion_failed" in warning for warning in case.warnings)
+    assert "not-for-output" not in suite.model_dump_json()
+    assert json.loads(case.execution_result_path.read_text(encoding="utf-8"))["outcome"] == "success"
+    assert source.read_bytes() == source_bytes
 
 
 def test_replay_android_three_tier_precedence_and_runtime_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -149,9 +214,8 @@ def test_replay_android_three_tier_precedence_and_runtime_override(tmp_path: Pat
     assert result.evidence_manifest_path.is_file()
     # Zero Workspace registration / zero .fsq in project directory
     assert not (work_dir / ".fsq").exists()
-    from fsq_agent.config import list_workspace_registry
-
-    assert list_workspace_registry(user_config_root=user_root) == []
+    assert not (user_root / "config.yaml").exists()
+    assert not (user_root / "quick-test/.fsq/config").exists()
     # Tier 2: project fsq.yaml overrides Case header appId
     (work_dir / "fsq.yaml").write_text("android:\n  app: com.project.config\n", encoding="utf-8")
     captured.clear()
@@ -202,6 +266,48 @@ def test_replay_ios_and_macos_runtime_app_override(tmp_path: Path, monkeypatch: 
     assert mac_result.status == "success"
     assert captured["bundle_id"] == "com.apple.Calculator"
     assert mac_result.resolved_target == {"platform": "macos", "bundle_id": "com.apple.Calculator", "source": "cli"}
+
+
+def test_strict_physical_ios_signing_uses_only_local_operator_configuration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    user_root = tmp_path / "user"
+    source = _write_case(tmp_path / "ios.fsq.yaml", platform="ios", app_id="com.example.app")
+    captured: dict[str, object] = {}
+    _patch_replay_execution(monkeypatch, captured)
+    monkeypatch.setattr(
+        core_module.IOSDeviceDiscovery,
+        "discover",
+        lambda _self: IOSDeviceDiscoveryResult(devices=(IOSDevice(udid="physical-1", name="Device", kind="device", state="connected"),)),
+    )
+    request = QuickTestReplayRequest(case_path=source, current_directory=tmp_path, device="physical-1", user_config_root=user_root)
+    with pytest.raises(ApplicationError) as error:
+        replay_quick_test(request)
+    assert error.value.details["reason"] == "ios_wda_signing_required"
+    assert not (user_root / "quick-test").exists()
+    assert not captured
+
+    user_root.mkdir(exist_ok=True)
+    signing = user_root / "ios-signing.yaml"
+    signing.write_text("xcode_org_id: PRIVATE_TEAM\nxcode_signing_id: PRIVATE_IDENTITY\n", encoding="utf-8")
+    result = replay_quick_test(request)
+    assert result.status == "success"
+    assert captured["udid"] == "physical-1"
+    assert captured["bundle_id"] == "com.example.app"
+    assert captured["harness_settings"].ios.xcode_org_id == "PRIVATE_TEAM"
+    assert "PRIVATE_TEAM" not in result.model_dump_json()
+    assert "PRIVATE_TEAM" not in result.execution_result_path.read_text(encoding="utf-8")
+
+
+def test_replay_does_not_run_a_case_changed_after_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+
+    source = _write_case(tmp_path / "selected.fsq.yaml", platform="macos", app_id="com.apple.Calculator")
+    expected = hashlib.sha256(source.read_bytes()).hexdigest()
+    _write_case(source, platform="macos", app_id="com.apple.TextEdit")
+    monkeypatch.setattr(core_module.HarnessFactory, "create_harness", lambda *a, **k: pytest.fail("changed source must not start a Harness"))
+    with pytest.raises(ApplicationError) as error:
+        replay_quick_test(QuickTestReplayRequest(case_path=source, current_directory=tmp_path, user_config_root=tmp_path), expected_source_sha256=expected)
+    assert error.value.code == ApplicationErrorCode.RUN_SOURCE_CHANGED
+    assert not (tmp_path / "quick-test").exists()
 
 
 def test_replay_windows_preset_lookup_env_expansion_and_local_exe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -315,7 +421,7 @@ def test_cli_quick_test_replay_zero_workspace_smoke_and_sandbox_rejection(tmp_pa
     win_case = _write_case(isolated_dir / "fsq-tests" / "windows" / "notepad" / "smoke.fsq.yaml", platform="windows", app_id="notepad")
 
     monkeypatch.chdir(isolated_dir)
-    monkeypatch.setattr(replay_module, "_quick_test_runs_root", lambda _root: user_root / "quick-test")
+    monkeypatch.setattr(replay_module, "_run_store_root", lambda _root: user_root / "quick-test")
     captured: dict[str, object] = {}
     _patch_replay_execution(monkeypatch, captured)
 
@@ -531,8 +637,11 @@ def test_replay_quick_test_event_sink_and_cli_jsonl_progress(tmp_path: Path, mon
     )
     assert res.status == "success"
     assert seen_events[0]["phase"] == "preparing"
-    assert any(ev.get("phase") == "running" and ev.get("case_id") == mac_case.stem.replace(".fsq", "") for ev in seen_events)
-    assert any(ev.get("event_type") == "step_start" and ev.get("phase") in {"running", "prepare", "invoke", "settle", "finalize"} for ev in seen_events)
+    [allocation] = [ev for ev in seen_events if ev.get("phase") == "running"]
+    assert allocation["run_id"] == res.run_id
+    assert allocation["source_steps"][0]["metadata"]["authored_action_name"] == "waitMs"
+    assert any(ev.get("event_type") == "step_start" for ev in seen_events)
+    assert any(ev.get("event_type") == "step_result" and ev["result"]["status"] == "passed" for ev in seen_events)
     assert seen_events[-1]["phase"] == "finalizing"
     assert seen_events[-1]["run_id"] == res.run_id
 
@@ -540,7 +649,7 @@ def test_replay_quick_test_event_sink_and_cli_jsonl_progress(tmp_path: Path, mon
     monkeypatch.chdir(work_dir)
     monkeypatch.setattr(
         "fsq_agent.application._quick_test_replay.replay_quick_test",
-        lambda req, *, event_sink=None, visual_assertion_policy_resolver=None: (
+        lambda req, *, event_sink=None, visual_assertion_policy_resolver=None, cancel_check=None: (
             (event_sink({"phase": "preparing", "message": "Preparing..."}) if event_sink else None),
             (event_sink({"phase": "running", "event_type": "step_start", "step_id": "step-1"}) if event_sink else None),
             (event_sink({"phase": "finalizing", "run_id": res.run_id, "status": "success", "message": "Finalizing..."}) if event_sink else None),
@@ -562,6 +671,7 @@ def test_replay_quick_test_event_sink_and_cli_jsonl_progress(tmp_path: Path, mon
     assert phases[-1] == "suite_finalizing"
     assert len(result_records) == 1
     assert records[-1]["type"] == "result"
+
 
 def test_cli_quick_test_replay_wsb_forwards_app_source_from_project_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from fsq_agent.adapters.cli._windows_sandbox import SandboxExecutionOutcome
@@ -613,8 +723,8 @@ def test_replay_quick_test_event_sink_redacts_api_key_and_percent_encoded_secret
 
     raw_load_platform_settings = replay_module.load_platform_settings
 
-    def fake_load_settings(platform: str, *, user_config_root: Path | None = None):
-        loaded = raw_load_platform_settings(platform, user_config_root=user_config_root).model_copy(deep=True)
+    def fake_load_settings(platform: str, *, user_config_root: Path | None = None, load_provider=True):
+        loaded = raw_load_platform_settings(platform, user_config_root=user_config_root, load_provider=load_provider)
         loaded.agent_runtime.api_key = "sk-live-agent-secret-999"
         loaded.runtime_secrets.set_values({"OAUTH_STATE": "secret/token=123"})
         loaded.harness.ios.xcode_org_id = "TEAMSECRET9"
@@ -633,6 +743,7 @@ def test_replay_quick_test_event_sink_redacts_api_key_and_percent_encoded_secret
 
     monkeypatch.setattr(core_module.HarnessFactory, "create_harness", fake_create_harness)
     monkeypatch.setattr(core_module, "validate_strict_core_settings", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(replay_module, "diagnose_platform_settings", lambda *_args, **_kw: SimpleNamespace(commands=SimpleNamespace(case_test=SimpleNamespace(status="ready"))))
 
     seen_events: list[dict[str, object]] = []
     res = replay_quick_test(

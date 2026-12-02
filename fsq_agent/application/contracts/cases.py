@@ -1,59 +1,10 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
+
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-
-from fsq_agent.models import RunEventSink
-
-
-class CaseCreateRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    current_directory: Path
-    platform: Literal["android", "web", "windows", "macos", "ios"]
-    goal: str
-    case_name: str | None = None
-    udid: str | None = None
-
-
-class CaseCreateResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    run_id: str
-    task_id: str
-    status: str
-    summary: str
-    report_path: Path
-    candidate_case_path: Path | None = None
-    case_name: str | None = None
-    published_case_path: Path | None = None
-    publication_outcome: str = "not_requested"
-    warnings: list[str] = Field(default_factory=list)
-
-
-CaseCreateEventSink = RunEventSink
-
-
-class CaseTestRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    current_directory: Path
-    platform: Literal["android", "web", "windows", "macos", "ios"]
-    case_path: Path
-    suggest: bool = False
-    udid: str | None = None
-
-
-class CaseTestResult(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    run_id: str
-    status: Literal["success", "failed", "inconclusive", "cancelled", "error"]
-    summary: str
-    report_path: Path
-    evidence_manifest_path: Path | None = None
-    suggestion_path: Path | None = None
-    candidate_case_path: Path | None = None
-    warnings: list[str] = Field(default_factory=list)
-    processing: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
 class CaseFormatRequest(BaseModel):

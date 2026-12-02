@@ -1,15 +1,11 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-import stat
-from types import SimpleNamespace
 
 import pytest
 
-from fsq_agent.config import create_workspace, create_workspace_at_root, find_quick_test_workspace
-from fsq_agent.config._workspace import _quick_test_workspace_snapshot
+from fsq_agent.config import resolve_run_store_root
 from fsq_agent.execution import RunLifecycleService, RunSource, allocate_run, load_run_metadata, sandbox_run_provenance, transition_run
-from fsq_agent.models import ConfigurationError, WindowsWorkspaceTarget, WorkspacePlatformCreateInput
 
 
 @pytest.mark.parametrize("reused", [True, False, None])
@@ -42,74 +38,13 @@ def test_sandbox_run_fact_persists_when_execution_creates_metadata(tmp_path):
     assert load_run_metadata(tmp_path).provenance["sandbox_reused"] is False
 
 
-@pytest.fixture
-def windows_target(tmp_path):
-    executable = tmp_path / "app.exe"
-    executable.touch()
-    return WindowsWorkspaceTarget(app_path=executable)
-
-
-def test_first_quick_test_init_preserves_reserved_file(tmp_path, windows_target):
+def test_resolving_run_store_does_not_change_the_managed_lease(tmp_path):
     root = tmp_path / "quick-test"
     root.mkdir()
     lease = root / "wsb-sandbox.json"
-    contents = b"not interpreted as lease JSON\x00"
-    lease.write_bytes(contents)
-    before = lease.stat()
+    original = b"existing lease state"
+    lease.write_bytes(original)
 
-    _, initialized_root, _, _ = _quick_test_workspace_snapshot("windows", windows_target, tmp_path)
-
-    assert initialized_root == root.resolve()
-    after = lease.stat()
-    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
-    assert lease.read_bytes() == contents
-
-
-@pytest.mark.parametrize("obstruction", ["unrelated", "wrong_case", "directory", "symlink", "reparse", "additional"])
-def test_first_quick_test_init_rejects_non_reserved_contents(tmp_path, monkeypatch, obstruction, windows_target):
-    root = tmp_path / "quick-test"
-    root.mkdir()
-    lease = root / "wsb-sandbox.json"
-    if obstruction in {"unrelated", "additional"}:
-        (root / "other.json").touch()
-    if obstruction == "wrong_case":
-        (root / "WSB-Sandbox.json").touch()
-    elif obstruction == "directory":
-        lease.mkdir()
-    elif obstruction == "symlink":
-        target = tmp_path / "external.json"
-        target.touch()
-        try:
-            lease.symlink_to(target)
-        except OSError as exc:
-            pytest.skip(f"Symlink creation unavailable: {exc}")
-    elif obstruction in {"additional", "reparse"}:
-        lease.touch()
-    if obstruction == "reparse":
-        lstat = type(lease).lstat
-
-        def fake_lstat(path):
-            info = lstat(path)
-            if path == lease:
-                return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
-            return info
-
-        monkeypatch.setattr(type(lease), "lstat", fake_lstat)
-
-    with pytest.raises(ConfigurationError) as error:
-        _quick_test_workspace_snapshot("windows", windows_target, tmp_path)
-
-    assert error.value.context["workspace_failure"] == "identity_conflict"
-    assert find_quick_test_workspace(tmp_path) is None
+    assert resolve_run_store_root(tmp_path) == root
+    assert lease.read_bytes() == original
     assert not (root / ".fsq").exists()
-
-
-def test_ordinary_create_keeps_nonempty_directory_semantics(tmp_path, windows_target):
-    root = tmp_path / "quick-test"
-    root.mkdir()
-    (root / "wsb-sandbox.json").touch()
-    platforms = [WorkspacePlatformCreateInput(platform="windows", target=windows_target, env={})]
-    with pytest.raises(ConfigurationError, match="must be empty"):
-        create_workspace_at_root(root_path=root, name="quick-test", platforms=platforms, user_config_root=tmp_path)
-    status = create_workspace(selected_path=root, name="regular", platforms=platforms, user_config_root=tmp_path)
-    assert status.root_path.samefile(root / "regular")

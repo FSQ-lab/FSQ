@@ -59,7 +59,9 @@ def allocate_run(
     moment = (now or datetime.now(UTC)).astimezone(UTC)
     slug = re.sub(r"[^a-z0-9]+", "-", source_id.casefold()).strip("-")[:60] or "run"
     runs_root = workspace / ".fsq" / "runs"
-    target_root = (platform_runs_dir or runs_root / platform).resolve()
+    target_root = (platform_runs_dir or runs_root / platform).absolute()
+    if target_root.resolve() != target_root or any(path.is_symlink() for path in (target_root, *target_root.parents)):
+        raise ValueError("Run allocation requires a non-redirected output directory.")
     target_root.mkdir(parents=True, exist_ok=True)
     for _ in range(5):
         run_id = f"{slug}-{moment.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"

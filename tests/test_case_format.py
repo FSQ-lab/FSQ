@@ -158,13 +158,13 @@ def test_cli_format_directory_invalid_case_returns_exit_2_without_writing(tmp_pa
     assert payload["invalid_count"] == 1
     assert bad.read_bytes() == before
 
-def test_static_format_does_not_use_workspace_or_provider(tmp_path, monkeypatch):
+
+def test_static_format_does_not_use_provider(tmp_path, monkeypatch):
     from fsq_agent.application import CaseFormatRequest, format_case
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Runtime operation during static formatting")
 
-    monkeypatch.setattr("fsq_agent.application.workspace.require_initialized_workspace", forbidden)
     monkeypatch.setattr("fsq_agent.ai_services.build_ai_assertion_evaluator", forbidden)
     path = tmp_path / "case.fsq.yaml"
     path.write_text(HEADER + "onCaseStart: {runCase: missing.fsq.yaml}\n---\n- assertWithAI: {assertion: verify, surface: appearance, full_screen_reason: Whole page}\n")

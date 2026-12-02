@@ -39,7 +39,7 @@ from fsq_agent.models import (
     Task,
     TaskResult,
     VerificationResult,
-    WindowsWorkspaceTarget,
+    WindowsTarget,
 )
 
 
@@ -282,7 +282,6 @@ def test_prepare_quick_test_precedence_cli_overrides_fsq_yaml_and_skips_llm(tmp_
 
     fake_settings = Settings()
     fake_settings.harness.platform = "windows"
-    fake_settings.workspace.root_dir = tmp_path / "qt-ws"
 
     monkeypatch.setattr("fsq_agent.application._quick_test.load_platform_settings", lambda *_a, **_kw: fake_settings.model_copy(deep=True))
     monkeypatch.setattr(
@@ -292,25 +291,20 @@ def test_prepare_quick_test_precedence_cli_overrides_fsq_yaml_and_skips_llm(tmp_
     monkeypatch.setattr("fsq_agent.application._quick_test.build_quick_test_intent_analyzer", lambda *_a, **_kw: pytest.fail("LLM intent must be skipped when --app or fsq.yaml resolves target"))
     monkeypatch.setattr("fsq_agent.application._quick_test.validate_runtime_settings", lambda *_a, **_kw: None)
     monkeypatch.setattr("fsq_agent.application._quick_test.PlatformRuntimeService.check_target_availability", lambda *_a, **_kw: (True, "ok", ""))
-    monkeypatch.setattr(
-        "fsq_agent.application._quick_test._load_workspace_settings",
-        lambda *_a, **_kw: ("quick-test", "rev-1", fake_settings.model_copy(deep=True)),
-    )
-
     # Tier 2: fsq.yaml used when --app omitted.
-    from_yaml = prepare_quick_test(QuickTestPrepareRequest(platform="windows", goal="Toggle dark mode", project_directory=repo))
-    assert isinstance(from_yaml.target, WindowsWorkspaceTarget)
+    from_yaml = prepare_quick_test(QuickTestPrepareRequest(platform="windows", goal="Toggle dark mode", project_directory=repo, user_config_root=tmp_path / "user"))
+    assert isinstance(from_yaml.target, WindowsTarget)
     assert from_yaml.target.app_path == yaml_exe.resolve()
     assert from_yaml.windows_preset_id is None
 
     # Tier 1: CLI --app overrides fsq.yaml.
-    from_cli = prepare_quick_test(QuickTestPrepareRequest(platform="windows", goal="Toggle dark mode", app="out/cli_app.exe", project_directory=repo))
-    assert isinstance(from_cli.target, WindowsWorkspaceTarget)
+    from_cli = prepare_quick_test(QuickTestPrepareRequest(platform="windows", goal="Toggle dark mode", app="out/cli_app.exe", project_directory=repo, user_config_root=tmp_path / "user"))
+    assert isinstance(from_cli.target, WindowsTarget)
     assert from_cli.target.app_path == cli_exe.resolve()
 
     # Missing explicit --app fails fast with quick_test.target_not_found without calling LLM.
     with pytest.raises(ApplicationError) as failure:
-        prepare_quick_test(QuickTestPrepareRequest(platform="windows", goal="Toggle dark mode", app="out/missing.exe", project_directory=repo))
+        prepare_quick_test(QuickTestPrepareRequest(platform="windows", goal="Toggle dark mode", app="out/missing.exe", project_directory=repo, user_config_root=tmp_path / "user"))
     assert failure.value.code == ApplicationErrorCode.QUICK_TEST_TARGET_NOT_FOUND
 
 
@@ -327,17 +321,15 @@ def test_prepare_quick_test_windows_preset_expands_env_and_records_preset_id(tmp
     )
     fake_settings = Settings()
     fake_settings.harness.platform = "windows"
-    fake_settings.workspace.root_dir = tmp_path / "qt-ws"
 
     monkeypatch.setattr("fsq_agent.application._quick_test.load_platform_settings", lambda *_a, **_kw: fake_settings.model_copy(deep=True))
     monkeypatch.setattr("fsq_agent.application._quick_test._context", lambda *_a, **_kw: SimpleNamespace(can_start=True, choices=(), checks=()))
     monkeypatch.setattr("fsq_agent.application._quick_test.validate_runtime_settings", lambda *_a, **_kw: None)
     monkeypatch.setattr("fsq_agent.application._quick_test.PlatformRuntimeService.check_target_availability", lambda *_a, **_kw: (True, "ok", ""))
-    monkeypatch.setattr("fsq_agent.application._quick_test._load_workspace_settings", lambda *_a, **_kw: ("quick-test", "rev-1", fake_settings.model_copy(deep=True)))
 
-    prepared = prepare_quick_test(QuickTestPrepareRequest(platform="windows", goal="Open Edge Dev settings", app="edge-dev"))
+    prepared = prepare_quick_test(QuickTestPrepareRequest(platform="windows", goal="Open Edge Dev settings", app="edge-dev", project_directory=tmp_path, user_config_root=tmp_path / "user"))
     assert prepared.windows_preset_id == "edge-dev"
-    assert isinstance(prepared.target, WindowsWorkspaceTarget)
+    assert isinstance(prepared.target, WindowsTarget)
     assert prepared.target.app_path == edge_dev_exe.resolve()
     assert prepared.target.window_title_re == ".*Microsoft.*Edge Dev"
 
@@ -381,11 +373,9 @@ def _run_save_scenario(
     settings.output.runs_dir = runs_dir
 
     prepared = QuickTestPrepareResult(
-        workspace_name="quick-test",
-        root_path=tmp_path / "qt-ws",
-        platform_revision="rev-1",
+        platform="windows",
         target_id="windows-app",
-        target=WindowsWorkspaceTarget(app_path=exe),
+        target=WindowsTarget(app_path=exe),
         application="Microsoft Edge Canary",
         settings=settings,
         windows_preset_id="edge-canary",
@@ -526,15 +516,12 @@ def test_cli_quick_test_run_passes_app_and_save_flags(tmp_path: Path, monkeypatc
 
     async def _fake_run(request: QuickTestPrepareRequest, **_kw):
         captured.append(request)
-        from fsq_agent.application.contracts.workspace import QuickTestRunResult
+        from fsq_agent.application.contracts.quick_test import QuickTestRunResult
 
         return QuickTestRunResult(
-            workspace_name="quick-test",
-            root_path=tmp_path,
             platform="windows",
-            platform_revision="rev-1",
             target_id="windows-app",
-            target=WindowsWorkspaceTarget(app_path=tmp_path / "app.exe"),
+            target=WindowsTarget(app_path=tmp_path / "app.exe"),
             application="Microsoft Edge Dev",
             run_id="run-1",
             status="success",
@@ -595,47 +582,6 @@ def test_cli_quick_test_run_exits_case_failed_on_save_failure(monkeypatch: pytes
             assert "error" not in terminal
 
 
-def test_cli_quick_test_run_wsb_preserves_existing_case_on_save_conflict(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from fsq_agent.adapters.cli._windows_sandbox import SandboxExecutionOutcome
-
-    monkeypatch.chdir(tmp_path)
-
-    existing_dest = tmp_path / "fsq-tests" / "windows" / "settings" / "dark-mode.fsq.yaml"
-    existing_dest.parent.mkdir(parents=True, exist_ok=True)
-    existing_dest.write_text(
-        "schemaVersion: fsq.ai-test/v1\nname: dark-mode\nplatform: windows\n---\n- waitMs:\n    duration_ms: 999\n",
-        encoding="utf-8",
-    )
-    original = existing_dest.read_bytes()
-    monkeypatch.setattr(
-        "fsq_agent.adapters.cli._main.execute_in_windows_sandbox",
-        lambda *_a, **_kw: SandboxExecutionOutcome(
-            exit_code=0,
-            terminal_record={
-                "type": "result",
-                "status": "success",
-                "result": {"status": "success", "run_id": "wsb-r-1", "summary": "Passed", "recording_draft": False, "warnings": []},
-            },
-            stderr_text="",
-            recovered_candidate_bytes=b"schemaVersion: fsq.ai-test/v1\nname: dark-mode\nplatform: windows\n---\n- waitMs:\n    duration_ms: 100\n",
-        ),
-    )
-    for out_mode in ("json", "jsonl"):
-        wsb_conflict = CliRunner().invoke(
-            main,
-            ["--output", out_mode, "--non-interactive", "quick-test", "run", "--platform", "windows", "--sandbox", "wsb", "--goal", "Check", "--save", "settings/dark-mode"],
-        )
-        assert wsb_conflict.exit_code == 1, wsb_conflict.output
-        wsb_env = json.loads(wsb_conflict.output)
-        assert wsb_env["type"] == "result"
-        assert wsb_env["status"] == "failed"
-        assert wsb_env["error"]["code"] == "quick_test.save_case_conflict"
-        assert wsb_env["result"]["status"] == "success"
-        assert wsb_env["result"]["save_case_outcome"] == "conflict"
-        assert wsb_env["result"]["diagnosis"]["stage"] == "save_case"
-        assert existing_dest.read_bytes() == original
-
-
 def test_cli_quick_test_run_delegates_app_and_save_with_wsb_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from fsq_agent.adapters.cli._windows_sandbox import SandboxExecutionOutcome
 
@@ -666,7 +612,8 @@ def test_cli_quick_test_run_delegates_app_and_save_with_wsb_sandbox(monkeypatch:
         ["--output", "json", "--non-interactive", "quick-test", "run", "--platform", "windows", "--save", "settings/check", "--goal", "Check"],
     )
     assert seen_specs[-1].save_case == "settings/check"
-    assert res_save.exit_code in {0, 1}
+    assert res_save.exit_code == 0, res_save.output
+    assert json.loads(res_save.output)["result"]["save_case_outcome"] == "skipped"
 
 
 @pytest.mark.parametrize("bad_save", ["/abs/case.fsq.yaml", "../escape.fsq.yaml", "BadModule/slug", "con/slug"])
@@ -764,7 +711,6 @@ def test_prepare_quick_test_windows_launch_args_and_window_title_re_and_rejectio
 
     fake_settings = Settings()
     fake_settings.harness.platform = "windows"
-    fake_settings.workspace.root_dir = tmp_path / "qt-ws"
 
     validated_snapshots: list[tuple[list[str], str | None]] = []
 
@@ -775,22 +721,18 @@ def test_prepare_quick_test_windows_launch_args_and_window_title_re_and_rejectio
         lambda s: validated_snapshots.append((list(s.harness.windows.launch_args), s.harness.windows.window_title_re)),
     )
     monkeypatch.setattr("fsq_agent.application._quick_test.PlatformRuntimeService.check_target_availability", lambda *_a, **_kw: (True, "ok", ""))
-    monkeypatch.setattr(
-        "fsq_agent.application._quick_test._load_workspace_settings",
-        lambda *_a, **_kw: ("quick-test", "rev-1", fake_settings.model_copy(deep=True)),
-    )
-
     prepared = prepare_quick_test(
         QuickTestPrepareRequest(
             platform="windows",
             goal="Open custom profile",
             app="app.exe",
             project_directory=repo,
+            user_config_root=tmp_path / "user",
             launch_args=["--user-data-dir=C:\\temp\\p 1", "--no-first-run"],
             window_title_re="^Custom Window.*",
         )
     )
-    assert isinstance(prepared.target, WindowsWorkspaceTarget)
+    assert isinstance(prepared.target, WindowsTarget)
     assert prepared.target.window_title_re == "^Custom Window.*"
     assert prepared.target.launch_args == subprocess.list2cmdline(["--user-data-dir=C:\\temp\\p 1", "--no-first-run"])
     assert validated_snapshots[-1] == (["--user-data-dir=C:\\temp\\p 1", "--no-first-run"], "^Custom Window.*")

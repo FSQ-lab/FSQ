@@ -28,11 +28,11 @@ _AGENT_TOOL_ORDER = (
 
 
 class _ReadFileArgs(BaseModel):
-    path: str = Field(description="Workspace-relative path to read.")
+    path: str = Field(description="Authorized input path or absolute path returned by write_file.")
 
 
 class _WriteFileArgs(BaseModel):
-    path: str = Field(description="Workspace-relative path to write.")
+    path: str = Field(description="Path relative to this Run's artifact directory.")
     content: str = Field(description="Text content to write.")
 
 
@@ -55,8 +55,8 @@ class _ReadArtifactSliceArgs(BaseModel):
 
 
 _AGENT_TOOL_MODELS: dict[str, tuple[str, type[BaseModel]]] = {
-    "read_file": ("Read a scoped workspace file.", _ReadFileArgs),
-    "write_file": ("Write a scoped output file.", _WriteFileArgs),
+    "read_file": ("Read an authorized project input or a file in the current Run's artifact directory.", _ReadFileArgs),
+    "write_file": ("Write a file in the current Run's artifact directory.", _WriteFileArgs),
     "search_artifact": (
         (
             "Search literal saved artifact text, not current UI state. Offsets and exclusive context_end are Unicode-character positions. "
@@ -151,13 +151,16 @@ class DefaultAgentToolProvider:
         self.runtime_secret_settings = runtime_secret_settings or RuntimeSecretSettings()
         self.local_tool_output_settings = local_tool_output_settings or LocalToolOutputSettings()
         self.runs_dir = runs_dir
-        self.run_id = run_id
-        self.artifact_store = self._build_artifact_store()
+        self.configure_run(run_id)
 
     def configure_run(self, run_id: str) -> None:
+        if self.runs_dir is not None and run_id:
+            if run_id in {".", ".."} or Path(run_id).name != run_id or "/" in run_id or "\\" in run_id or ":" in run_id:
+                raise ToolExecutionError("Run identity must name a direct child of the Run store.")
+            self.file_ops.bind_run_artifacts(self.runs_dir / run_id / "artifacts")
+        else:
+            self.file_ops.bind_run_artifacts(None)
         self.run_id = run_id
-        if self.runs_dir is not None:
-            self.file_ops.configure_write_root(self.runs_dir / run_id / "artifacts")
         self.artifact_store = self._build_artifact_store()
 
     def list_capabilities(self) -> list[AgentToolDefinition]:

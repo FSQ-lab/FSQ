@@ -39,11 +39,9 @@ function windowsContext(ready = true) {
     choices: [],
     checks: [],
     diagnostics: {
-      workspaceName: null,
       platformId: 'windows',
       status: st,
       checkedAt: '2026-12-01T00:00:00Z',
-      workspace: detail('not_applicable', 'No workspace needed'),
       platform: detail(st, 'Windows ready'),
       provider: detail('ready', 'Provider ready'),
       target: detail(st, 'Desktop ready'),
@@ -74,11 +72,9 @@ function passingExploreSnapshot(requestId: string) {
   return {
     requestId,
     runId: 'run-explore-1',
-    workspaceName: 'quick-test-ws',
     platform: 'windows',
     targetId: null,
     application: 'msedge.exe',
-    platformRevision: null,
     mode: 'explore',
     workflow: 'quick-test',
     status: 'success',
@@ -113,11 +109,9 @@ function passingReplaySnapshot(requestId: string) {
   return {
     requestId,
     runId: 'run-replay-1',
-    workspaceName: 'quick-test-ws',
     platform: 'windows',
     targetId: null,
     application: 'msedge.exe',
-    platformRevision: null,
     mode: 'strict',
     workflow: 'quick-test',
     status: 'success',
@@ -159,7 +153,7 @@ afterEach(() => {
 });
 
 describe('Quick Test Slice 4 UI', () => {
-  it('supports 3-item navigation, Windows presets + WSB, Advanced preview, Case YAML tab, Save Case modal, and Replay comparison bar', async () => {
+  it('supports unified navigation, Windows presets + WSB, Advanced preview, Case YAML tab, Save Case modal, and Replay comparison bar', async () => {
     window.location.hash = '#quick-test';
     const fetchCalls: { url: string; method: string; body?: unknown }[] = [];
     let saveAttempt = 0;
@@ -279,9 +273,9 @@ describe('Quick Test Slice 4 UI', () => {
 
     render(<EntryApp />);
 
-    // 3 sidebar nav items: Quick Test, Cases, Settings
-    const navButtons = await screen.findAllByRole('button', { name: /^(Quick Test|Cases|Settings)$/ });
-    expect(navButtons.map(btn => btn.textContent?.trim())).toEqual(['Quick Test', 'Cases', 'Settings']);
+    // Four destinations in the shared shell
+    const navButtons = await screen.findAllByRole('button', { name: /^(Create \/ Run|Cases|Runs|Settings)$/ });
+    expect(navButtons.map(btn => btn.textContent?.trim())).toEqual(['Create / Run', 'Cases', 'Runs', 'Settings']);
     expect(navButtons[0].getAttribute('aria-current')).toBe('page');
 
     // Select Windows platform -> Windows target preset & WSB checkbox appear
@@ -302,7 +296,7 @@ describe('Quick Test Slice 4 UI', () => {
     fireEvent.click(screen.getByRole('button', { name: /Advanced: Spec & CLI Preview/i }));
     expect(
       await screen.findByText(
-        'fsq quick-test run --platform windows --app edge-canary --sandbox wsb --goal "Open Edge Canary and check settings"',
+        'fsq case create --save=false --platform windows --app edge-canary --sandbox wsb --goal "Open Edge Canary and check settings"',
       ),
     ).toBeTruthy();
 
@@ -366,13 +360,13 @@ describe('Quick Test Slice 4 UI', () => {
     expect(comparisonBar.textContent).toContain('24.3s');
     expect(comparisonBar.textContent).toContain('6.8s');
 
-    // Navigate to Cases view and verify zero-Workspace Case list & YAML preview
+    // Browse the project Case list and YAML preview
     fireEvent.click(screen.getByRole('button', { name: 'Cases' }));
     expect(await screen.findByText('Project Cases')).toBeTruthy();
     expect(await screen.findByLabelText('Saved Case YAML')).toBeTruthy();
   });
 
-  it('F-07: emits valid fsq quick-test run CLI flags and strict QuickTestSpec JSON across presets, custom exe, and web/mobile targets', async () => {
+  it('F-07: emits non-publishing case create CLI flags and strict QuickTestSpec JSON across presets, custom exe, and web/mobile targets', async () => {
     window.location.hash = '#quick-test';
     vi.stubGlobal('EventSource', FakeEventSource);
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -437,10 +431,11 @@ describe('Quick Test Slice 4 UI', () => {
     };
 
     // Initial unselected platform defaults preview to windows with --goal and strict QuickTestSpec
-    expect(getPreviewBlocks().cli).toBe('fsq quick-test run --platform windows --goal "Describe your test goal"');
+    expect(getPreviewBlocks().cli).toBe('fsq case create --save=false --platform windows --goal "Describe your test goal"');
     expect(getPreviewBlocks().spec).toEqual({
       platform: 'windows',
       goal: '<goal>',
+      save_case: false,
     });
 
     // Windows preset + WSB
@@ -456,11 +451,12 @@ describe('Quick Test Slice 4 UI', () => {
     await waitFor(() => {
       const preview = getPreviewBlocks();
       expect(preview.cli).toBe(
-        'fsq quick-test run --platform windows --app edge-canary --sandbox wsb --goal "Open Edge Canary and check version"',
+        'fsq case create --save=false --platform windows --app edge-canary --sandbox wsb --goal "Open Edge Canary and check version"',
       );
       expect(preview.spec).toEqual({
         platform: 'windows',
         goal: 'Open Edge Canary and check version',
+        save_case: false,
         target: { app_id: 'edge-canary' },
         sandbox: { backend: 'wsb' },
       });
@@ -474,11 +470,12 @@ describe('Quick Test Slice 4 UI', () => {
       target: { value: './build/MyApp.exe' },
     });
     expect(getPreviewBlocks().cli).toBe(
-      'fsq quick-test run --platform windows --app ./build/MyApp.exe --sandbox wsb --goal "Open Edge Canary and check version"',
+      'fsq case create --save=false --platform windows --app ./build/MyApp.exe --sandbox wsb --goal "Open Edge Canary and check version"',
     );
     expect(getPreviewBlocks().spec).toEqual({
       platform: 'windows',
       goal: 'Open Edge Canary and check version',
+      save_case: false,
       target: { app_path: './build/MyApp.exe' },
       sandbox: { backend: 'wsb' },
     });
@@ -488,13 +485,14 @@ describe('Quick Test Slice 4 UI', () => {
     await waitFor(() => {
       const preview = getPreviewBlocks();
       expect(preview.cli).toBe(
-        'fsq quick-test run --platform web --target-id msedge --goal "Open Edge Canary and check version"',
+        'fsq case create --save=false --platform web --target-id msedge --goal "Open Edge Canary and check version"',
       );
       expect(preview.cli).not.toContain('--browser');
       expect(preview.cli).not.toContain('--sandbox');
       expect(preview.spec).toEqual({
         platform: 'web',
         goal: 'Open Edge Canary and check version',
+        save_case: false,
         target: { device_id: 'msedge' },
       });
       expect(preview.specText).not.toContain('targetId');
@@ -505,12 +503,13 @@ describe('Quick Test Slice 4 UI', () => {
     await waitFor(() => {
       const preview = getPreviewBlocks();
       expect(preview.cli).toBe(
-        'fsq quick-test run --platform android --target-id emulator-5554 --goal "Open Edge Canary and check version"',
+        'fsq case create --save=false --platform android --target-id emulator-5554 --goal "Open Edge Canary and check version"',
       );
       expect(preview.cli).not.toContain('--device');
       expect(preview.spec).toEqual({
         platform: 'android',
         goal: 'Open Edge Canary and check version',
+        save_case: false,
         target: { device_id: 'emulator-5554' },
       });
     });
@@ -805,8 +804,8 @@ describe('Quick Test Slice 4 UI', () => {
     expect(screen.getByText('Logout button missing')).toBeInTheDocument();
     const reportLinks = screen.getAllByRole('link', { name: 'Open report' });
     expect(reportLinks).toHaveLength(2);
-    expect(reportLinks[0]).toHaveAttribute('href', '#runs?workspace=quick-test&platform=windows&run=r1');
-    expect(reportLinks[1]).toHaveAttribute('href', '#runs?workspace=quick-test&platform=windows&run=r2');
+    expect(reportLinks[0]).toHaveAttribute('href', '#runs?platform=windows&run=r1');
+    expect(reportLinks[1]).toHaveAttribute('href', '#runs?platform=windows&run=r2');
     expect(batchPayloads[0].casePaths).toEqual([
       'fsq-tests/windows/auth/login.fsq.yaml',
       'fsq-tests/windows/auth/logout.fsq.yaml',

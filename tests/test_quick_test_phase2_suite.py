@@ -4,11 +4,8 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from pathlib import Path
 from xml.etree import ElementTree as ET
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 import pytest
 
@@ -46,7 +43,7 @@ def test_suite_replay_single_and_multi_file_unified_contract(tmp_path: Path, mon
 
     executed: list[str] = []
 
-    def _fake_replay(request: QuickTestReplayRequest, *, event_sink=None, visual_assertion_policy_resolver=None) -> QuickTestReplayResult:
+    def _fake_replay(request: QuickTestReplayRequest, *, event_sink=None, visual_assertion_policy_resolver=None, cancel_check=None) -> QuickTestReplayResult:
         executed.append(request.case_path.name)
         return QuickTestReplayResult(
             run_id=f"run-{len(executed)}",
@@ -106,6 +103,26 @@ def test_suite_replay_single_and_multi_file_unified_contract(tmp_path: Path, mon
     assert "| `01-login` | `success` |" in md_text
 
 
+@pytest.mark.parametrize("junit_name", ["smoke.fsq.yaml", "summary.md", "user/quick-test/.fsq/runs/web/run-1/run.json"])
+def test_suite_export_paths_cannot_replace_sources_each_other_or_run_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, junit_name: str) -> None:
+    source = _write_case(tmp_path / "smoke.fsq.yaml", name="smoke")
+    original = source.read_bytes()
+    monkeypatch.setattr("fsq_agent.application._quick_test_replay.replay_quick_test", lambda *a, **k: pytest.fail("output aliases must fail before replay"))
+    request = QuickTestSuiteReplayRequest(
+        case_paths=[source],
+        current_directory=tmp_path,
+        junit_xml_path=Path(junit_name),
+        markdown_summary_path=Path("summary.md"),
+        user_config_root=tmp_path / "user",
+    )
+    with pytest.raises(ApplicationError) as error:
+        replay_quick_test_suite(request)
+    assert error.value.code == ApplicationErrorCode.CASE_INVALID
+    assert source.read_bytes() == original
+    assert not (tmp_path / "summary.md").exists()
+    assert not (request.user_config_root / "quick-test").exists()
+
+
 def test_suite_replay_preflight_multi_platform_and_zero_matches(tmp_path: Path) -> None:
     _write_case(tmp_path / "fsq-tests" / "windows" / "a.fsq.yaml", name="win-a", platform="windows", tags=["smoke"])
     _write_case(tmp_path / "fsq-tests" / "web" / "b.fsq.yaml", name="web-b", platform="web", tags=["web"], app_id=None)
@@ -140,7 +157,7 @@ def test_suite_replay_tag_or_filter_and_fail_fast(tmp_path: Path, monkeypatch: p
 
     calls: list[str] = []
 
-    def _fake_replay(request: QuickTestReplayRequest, *, event_sink=None, visual_assertion_policy_resolver=None) -> QuickTestReplayResult:
+    def _fake_replay(request: QuickTestReplayRequest, *, event_sink=None, visual_assertion_policy_resolver=None, cancel_check=None) -> QuickTestReplayResult:
         calls.append(request.case_path.name)
         failed = request.case_path.name == "a.fsq.yaml"
         return QuickTestReplayResult(
@@ -187,7 +204,7 @@ def test_suite_replay_cancel_check_marks_remaining_skipped(tmp_path: Path, monke
 
     cancelled_flag = {"stop": False}
 
-    def _fake_replay(request: QuickTestReplayRequest, *, event_sink=None, visual_assertion_policy_resolver=None) -> QuickTestReplayResult:
+    def _fake_replay(request: QuickTestReplayRequest, *, event_sink=None, visual_assertion_policy_resolver=None, cancel_check=None) -> QuickTestReplayResult:
         cancelled_flag["stop"] = True
         return QuickTestReplayResult(
             run_id="run-1",
@@ -284,43 +301,12 @@ def test_cli_quick_test_replay_multi_path_wsb_single_instance_and_exports(tmp_pa
 
     external_files, guest_args = _build_guest_cli_args(
         spec,
-        host_mount_root=tmp_path / "qt-root",
-        guest_mount_root=r"C:\Users\WDAGUtilityAccount\.fsq\quick-test",
+        guest_app=None,
     )
     assert len(external_files) == 2
     assert "--fail-fast" in guest_args
     assert "--junit-xml" in guest_args
     assert "--markdown-summary" in guest_args
-
-
-def test_legacy_workspace_commands_emit_human_deprecation_notice_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from types import SimpleNamespace
-
-    from click.testing import CliRunner
-
-    from fsq_agent.adapters.cli import main as cli_main
-
-    monkeypatch.setattr(
-        "fsq_agent.adapters.cli._main.test_case",
-        lambda _req: SimpleNamespace(
-            status="success",
-            summary="Passed",
-            report_path=tmp_path / "report.html",
-            suggestion_path=None,
-            candidate_case_path=None,
-            model_dump=lambda **_kw: {"status": "success", "summary": "Passed", "report_path": str(tmp_path / "report.html"), "warnings": []},
-        ),
-    )
-    runner = CliRunner()
-    human_res = runner.invoke(cli_main, ["case", "test", "sample.fsq.yaml", "--platform", "web"])
-    assert human_res.exit_code == 0, human_res.output
-    assert "Deprecated: `fsq case test` is deprecated" in human_res.output
-
-    json_res = runner.invoke(cli_main, ["--output", "json", "case", "test", "sample.fsq.yaml", "--platform", "web"])
-    assert json_res.exit_code == 0, json_res.output
-    parsed = json.loads(json_res.output)
-    assert parsed["type"] == "result"
-    assert "Deprecated:" not in json_res.output
 
 
 def test_format_cases_directory_write_validates_all_before_modifying_any(tmp_path: Path) -> None:
@@ -329,14 +315,7 @@ def test_format_cases_directory_write_validates_all_before_modifying_any(tmp_pat
     cases_dir = tmp_path / "fsq-tests" / "windows" / "smoke"
     cases_dir.mkdir(parents=True)
     noncanonical = cases_dir / "01-valid.fsq.yaml"
-    original_bytes = (
-        "schemaVersion: fsq.ai-test/v1\n"
-        "platform: windows\n"
-        "name: noncanonical-case\n"
-        "---\n"
-        "- waitMs:\n"
-        "    duration_ms: 10\n"
-    )
+    original_bytes = "schemaVersion: fsq.ai-test/v1\nplatform: windows\nname: noncanonical-case\n---\n- waitMs:\n    duration_ms: 10\n"
     noncanonical.write_text(original_bytes, encoding="utf-8")
     broken = cases_dir / "02-invalid.fsq.yaml"
     broken.write_text("schemaVersion: fsq.ai-test/v1\nplatform: windows\n---\n- unknownAction: {}\n", encoding="utf-8")
@@ -352,7 +331,7 @@ def test_suite_cancel_during_final_case_marks_suite_cancelled(tmp_path: Path, mo
     case_a = _write_case(tmp_path / "fsq-tests" / "windows" / "smoke" / "01-only.fsq.yaml", name="only")
     cancelled_flag = {"value": False}
 
-    def _fake_replay(request, *, event_sink=None, visual_assertion_policy_resolver=None):
+    def _fake_replay(request, *, event_sink=None, visual_assertion_policy_resolver=None, cancel_check=None):
         cancelled_flag["value"] = True
         return QuickTestReplayResult(
             run_id="run-1",
@@ -568,11 +547,10 @@ def test_slice5_doctor_zero_workspace_cli_json_and_sandbox_validation(tmp_path: 
     from fsq_agent.application.contracts import DoctorChecks, DoctorCommands, DoctorPlatformResult, DoctorStatusDetail
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("fsq_agent.application.doctor.list_workspace_registry", list)
 
     def _fake_diag(settings, *, context=None, provider_checks=True, sandbox=None):
         ready = DoctorStatusDetail(status="ready", message="Ready")
-        pending = DoctorStatusDetail(status="pending", code="doctor.workspace_pending", message="Pending")
+        pending = DoctorStatusDetail(status="pending", code="doctor.application_pending", message="Pending")
         checks = DoctorChecks(
             configuration=pending,
             runtime=ready,
@@ -593,7 +571,7 @@ def test_slice5_doctor_zero_workspace_cli_json_and_sandbox_validation(tmp_path: 
     res = runner.invoke(cli_main, ["--output", "json", "doctor", "--platform", "windows", "--sandbox", "wsb"])
     assert res.exit_code == 0, res.output
     env = json.loads(res.output)
-    assert env["result"]["workspace"]["name"] == "host"
+    assert "workspace" not in env["result"]
     assert [p["platform"] for p in env["result"]["platforms"]] == ["windows"]
     assert not (tmp_path / ".fsq").exists()
 
@@ -605,13 +583,10 @@ def test_slice5_runs_zero_workspace_defaults_to_quick_test_history(tmp_path: Pat
     from fsq_agent.application.contracts import GenerateRunHtmlRequest, ListRunsRequest, ShowRunRequest
     from fsq_agent.application.runs import generate_run_html, list_runs, show_run
 
-    work_dir = tmp_path / "plain-project"
-    work_dir.mkdir()
     user_root = tmp_path / "user-fsq"
 
     # Empty Quick Test root: returns empty list without creating directories.
-    empty_res = list_runs(ListRunsRequest(current_directory=work_dir, user_config_root=user_root))
-    assert empty_res.workspace == "quick-test"
+    empty_res = list_runs(ListRunsRequest(user_config_root=user_root))
     assert empty_res.runs == ()
     assert empty_res.matched_count == 0
     assert not (user_root / "quick-test").exists()
@@ -638,41 +613,35 @@ def test_slice5_runs_zero_workspace_defaults_to_quick_test_history(tmp_path: Pat
         encoding="utf-8",
     )
 
-    listed = list_runs(ListRunsRequest(current_directory=work_dir, user_config_root=user_root))
-    assert listed.workspace == "quick-test"
+    listed = list_runs(ListRunsRequest(user_config_root=user_root))
     assert listed.matched_count == 1
     assert listed.runs[0].run_id == "run-qt-001"
 
-    shown = show_run(ShowRunRequest(current_directory=work_dir, user_config_root=user_root, run_id="run-qt-001"))
-    assert shown.workspace == "quick-test"
+    shown = show_run(ShowRunRequest(user_config_root=user_root, run_id="run-qt-001"))
     assert shown.run.run_id == "run-qt-001"
 
-    generated = generate_run_html(GenerateRunHtmlRequest(current_directory=work_dir, user_config_root=user_root, run_id="run-qt-001"))
+    generated = generate_run_html(GenerateRunHtmlRequest(user_config_root=user_root, run_id="run-qt-001"))
     assert generated.root_path == (user_root / "quick-test").resolve()
     assert (generated.root_path / generated.html_path).is_file()
 
-    # Unidentified Quick Test platform raises CONFIGURATION_INVALID (Finding 2 regression).
-    with pytest.raises(ApplicationError) as missing_platform_err:
-        list_runs(ListRunsRequest(current_directory=work_dir, user_config_root=user_root, platform="android"))
-    assert missing_platform_err.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+    assert list_runs(ListRunsRequest(user_config_root=user_root, platform="android")).runs == ()
 
 
 def test_slice5_doctor_passes_user_config_root_by_keyword(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from fsq_agent.application import DoctorRequest, diagnose_workspace
+    from fsq_agent.application import DoctorRequest, diagnose_host
 
     captured: dict[str, object] = {}
-    monkeypatch.setattr("fsq_agent.application.doctor.list_workspace_registry", lambda *_args, **_kwargs: [])
 
-    def _capture_load(platform: str, workspace=None, user_config_root=None):
+    def _capture_load(platform: str, *, user_config_root=None, initialize_missing=True):
         captured["platform"] = platform
-        captured["workspace"] = workspace
         captured["user_config_root"] = user_config_root
+        captured["initialize_missing"] = initialize_missing
         raise RuntimeError("stop-early")
 
     monkeypatch.setattr("fsq_agent.application.doctor.load_platform_settings", _capture_load)
     custom_root = tmp_path / "custom-user-config"
-    diagnose_workspace(DoctorRequest(current_directory=tmp_path, platform="web", user_config_root=custom_root))
-    assert captured == {"platform": "web", "workspace": None, "user_config_root": custom_root}
+    diagnose_host(DoctorRequest(platform="web", user_config_root=custom_root))
+    assert captured == {"platform": "web", "user_config_root": custom_root, "initialize_missing": False}
 
 
 def test_wsb_text_artifact_rebasing_rewrites_guest_report_paths_in_junit_and_markdown(tmp_path: Path) -> None:
@@ -686,9 +655,9 @@ def test_wsb_text_artifact_rebasing_rewrites_guest_report_paths_in_junit_and_mar
         '<testsuite name="fsq-quick-test-windows" tests="1" failures="1">\n'
         '  <testcase classname="fsq.windows" name="case-1" time="1.0">\n'
         '    <failure type="target_resolution_error" message="Execution failed.">Execution failed.\n'
-        f'Report: {guest_qt}\\.fsq\\runs\\windows\\run-1\\report.html</failure>\n'
-        '  </testcase>\n'
-        '</testsuite>\n',
+        f"Report: {guest_qt}\\.fsq\\runs\\windows\\run-1\\report.html</failure>\n"
+        "  </testcase>\n"
+        "</testsuite>\n",
         encoding="utf-8",
     )
     dest = tmp_path / "junit.xml"

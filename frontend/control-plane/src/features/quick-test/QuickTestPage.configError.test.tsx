@@ -7,14 +7,6 @@ import { QuickTestPage } from './QuickTestPage';
 
 afterEach(() => vi.restoreAllMocks());
 
-// Byte-identical actual HTTP 200 capture from Application/Doctor/HTTP projection
-// with only settings-load failure injected.
-// Verified against the supplied capture with cmp/shasum:
-// a0031f4e6651e1797a7225808d41e097bb47e71f517b3f3ca8361f1ecd231bbb
-it('retains the captured HTTP body byte length', () => {
-  expect(new TextEncoder().encode(capturedBody).byteLength).toBe(4125);
-});
-
 it('decodes the actual selected-device failure and displays it through shared Preflight without losing scope', async () => {
   const serial = 'selected-device';
   const goal = 'Open the application and verify its welcome page';
@@ -31,8 +23,7 @@ it('decodes the actual selected-device failure and displays it through shared Pr
     contextRequests.push(target);
     if (target === serial) return new Response(capturedBody, { status: 200 });
     expect(target).toBeNull();
-    // Controlled initial discovery only; the selected-device failure response
-    // below is the unmodified real HTTP capture, not a reconstructed projection.
+    // Controlled initial discovery; the fixture above represents the selected-device failure.
     return new Response(JSON.stringify({
       platform: 'android', targetId: null, canStart: true,
       choices: [
@@ -44,7 +35,7 @@ it('decodes the actual selected-device failure and displays it through shared Pr
   });
   const start = vi.spyOn(controlPlaneClient, 'startQuickTest');
   const user = userEvent.setup();
-  render(<QuickTestPage active onCaseManager={vi.fn()} onOpenReport={vi.fn()} />);
+  render(<QuickTestPage active />);
   await screen.findByRole('option', { name: 'Android' });
   await user.selectOptions(screen.getByRole('combobox', { name: 'Platform' }), 'android');
   await screen.findByRole('option', { name: 'Selected phone' });

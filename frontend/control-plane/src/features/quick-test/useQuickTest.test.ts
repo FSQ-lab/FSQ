@@ -5,7 +5,7 @@ import { useQuickTest } from './useQuickTest';
 import { quickDiagnostics } from '../../test/quickTestFixtures';
 
 const bootstrap: BootstrapResponse = { apiVersion: '1', platforms: [{ id: 'android', label: 'Android' }, { id: 'web', label: 'Web' }, { id: 'macos', label: 'macOS' }, { id: 'windows', label: 'Windows' }], busy: false, activeTask: null };
-const prep: RunSnapshot = { requestId: 'q1', workflow: 'quick-test', workspaceName: null, platform: 'macos', targetId: null, application: null, platformRevision: null, runId: null, mode: 'explore', status: 'preparing', source: { goal: 'Test Notes' }, startedAt: '', completedAt: null, cancelRequested: false, events: [], activeStep: null, result: null, summary: 'Preparing', screenshotRevision: 0, uiSnapshotRevision: 0, evidenceAvailable: false, reportAvailable: false, terminal: false };
+const prep: RunSnapshot = { requestId: 'q1', workflow: 'quick-test', platform: 'macos', targetId: null, application: null, runId: null, mode: 'explore', status: 'preparing', source: { goal: 'Test Notes' }, startedAt: '', completedAt: null, cancelRequested: false, events: [], activeStep: null, result: null, summary: 'Preparing', screenshotRevision: 0, uiSnapshotRevision: 0, evidenceAvailable: false, reportAvailable: false, terminal: false };
 const context = (platform: QuickTestContext['platform'], targetId?: string): QuickTestContext => ({ platform, targetId: targetId ?? null, canStart: true, choices: ['one', 'two'].map(id => ({ id, label: id, selectable: true, status: 'ready' })), checks: [], diagnostics: quickDiagnostics(platform, targetId ?? null) });
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { promise, resolve }; }
 beforeEach(() => {
@@ -59,7 +59,7 @@ it('keeps an unknown outcome locked until explicit successful reconciliation', a
 });
 it('returning restores a running task; navigation/unmount never cancels', async () => {
   vi.mocked(controlPlaneClient.bootstrap).mockResolvedValue({ ...bootstrap, busy: true, activeTask: prep });
-  vi.mocked(controlPlaneClient.runSnapshot).mockResolvedValue({ ...prep, workspaceName: 'quick-test', runId: 'r1', application: 'Notes', status: 'running' });
+  vi.mocked(controlPlaneClient.runSnapshot).mockResolvedValue({ ...prep, runId: 'r1', application: 'Notes', status: 'running' });
   const { result, rerender, unmount } = renderHook(({ active }) => useQuickTest(active), { initialProps: { active: true } });
   await waitFor(() => expect(result.current.snapshot?.status).toBe('running'));
   rerender({ active: false });
@@ -79,9 +79,9 @@ it('service restart has no implicit resume or fabricated terminal success', asyn
   await waitFor(() => expect(result.current.running).toBe(false));
   expect(controlPlaneClient.startQuickTest).not.toHaveBeenCalled();
 });
-it('rejects a snapshot from another workflow instead of silently adopting it', async () => {
+it('rejects a snapshot from another request instead of silently adopting it', async () => {
   vi.mocked(controlPlaneClient.bootstrap).mockResolvedValue({ ...bootstrap, busy: true, activeTask: prep });
-  vi.mocked(controlPlaneClient.runSnapshot).mockResolvedValue({ ...prep, workflow: 'case-manager', workspaceName: 'quick-test', targetId: 'app' });
+  vi.mocked(controlPlaneClient.runSnapshot).mockResolvedValue({ ...prep, requestId: 'other-request', targetId: 'app' });
   const { result } = renderHook(() => useQuickTest(true));
   await waitFor(() => expect(result.current.error?.code).toBe('task_mismatch'));
   expect(result.current.snapshot).toBeNull();

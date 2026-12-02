@@ -304,6 +304,12 @@ export function QuickTestCasesPage({ active, onReplayCase, onNewQuickTest }: Qui
               {batch.skipped > 0 && <span className="status-pill">{batch.skipped} skipped</span>}
               {batch.currentCasePath && <span className="quick-test-muted">Running: <code>{batch.currentCasePath}</code></span>}
             </div>
+            {batch.terminal && batch.status === 'error' && (
+              <div className="error-box" role="alert">
+                <strong>{batch.errorDetail?.message || batch.summary}</strong>
+                {batch.errorDetail?.action && <p>{batch.errorDetail.action}</p>}
+              </div>
+            )}
             {batch.terminal && (
               <table className="quick-test-batch-table" aria-label="Batch replay summary">
                 <thead>
@@ -322,14 +328,14 @@ export function QuickTestCasesPage({ active, onReplayCase, onNewQuickTest }: Qui
                         <strong>{item.caseName || item.caseId}</strong>
                         <div className="quick-test-muted"><code>{item.casePath}</code></div>
                       </td>
-                      <td><span className="status-pill">{item.status}</span></td>
+                      <td><span className="status-pill">{item.status === 'pending' ? 'Not run' : item.status}</span></td>
                       <td>{typeof item.durationMs === 'number' ? `${(item.durationMs / 1000).toFixed(2)}s` : '—'}</td>
                       <td>{item.diagnosisSummary || item.errorMessage || '—'}</td>
                       <td>
                         {item.runId ? (
                           <a
                             className="button button--compact"
-                            href={runHash({ workspace: 'quick-test', platform: item.platform, run: item.runId })}
+                            href={runHash({ platform: item.platform, run: item.runId })}
                           >
                             <ExternalLink size={12} aria-hidden="true" />
                             <span>Open report</span>
@@ -363,7 +369,7 @@ export function QuickTestCasesPage({ active, onReplayCase, onNewQuickTest }: Qui
             <h2>No saved Cases yet</h2>
           </header>
           <div className="quick-test-fields">
-            <p>Run a passing Quick Test and choose <strong>Save Case</strong> to store reusable <code>.fsq.yaml</code> files under <code>fsq-tests/</code> without initializing a Workspace.</p>
+            <p>Run a passing Quick Test and choose <strong>Save Case</strong> to store reusable <code>.fsq.yaml</code> files under <code>fsq-tests/</code>.</p>
             <div>
               <button className="button button--primary" type="button" onClick={onNewQuickTest}>
                 Start a Quick Test

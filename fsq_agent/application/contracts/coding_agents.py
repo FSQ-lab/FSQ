@@ -11,7 +11,6 @@ class CodingAgentInstallRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     project_directory: Path
     agent: Literal["skill"]
-    workspace_root: Path
     no_overwrite: bool = False
 
 
@@ -26,7 +25,6 @@ class CodingAgentInstallResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     agent: Literal["skill"]
     project_directory: Path
-    workspace_root: Path
     files: tuple[CodingAgentInstallFileResult, ...]
 
 

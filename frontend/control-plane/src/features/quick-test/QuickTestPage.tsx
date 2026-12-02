@@ -7,10 +7,11 @@ import type {
   QuickTestReplayPayload,
   QuickTestSaveCaseResponse,
 } from '../../api/types';
-import { LiveEvidencePanel } from '../devices/components/LiveEvidencePanel';
-import { RunTimeline } from '../devices/components/RunTimeline';
-import { PreflightStatus } from '../devices/components/PreflightStatus';
+import { LiveEvidencePanel } from '../workbench/components/LiveEvidencePanel';
+import { RunTimeline } from '../workbench/components/RunTimeline';
+import { PreflightStatus } from '../workbench/components/PreflightStatus';
 import { SaveCaseModal } from './SaveCaseModal';
+import { runHash } from '../runs/runRoute';
 import { useQuickTest, WINDOWS_TARGET_PRESETS, type WindowsTargetPreset } from './useQuickTest';
 import './quick-test.css';
 
@@ -18,8 +19,6 @@ interface QuickTestPageProps {
   active: boolean;
   pendingReplay?: QuickTestReplayPayload | null;
   onReplayConsumed?: () => void;
-  onCaseManager: () => void;
-  onOpenReport: (workspace: string, platform: QuickTestPlatformId, runId: string) => void;
 }
 
 function iosChoiceLabel(choice: QuickTestChoice) {
@@ -62,8 +61,6 @@ export function QuickTestPage({
   active,
   pendingReplay = null,
   onReplayConsumed,
-  onCaseManager,
-  onOpenReport,
 }: QuickTestPageProps) {
   const test = useQuickTest(active);
   const [tab, setTab] = useState<EvidenceTab>('screen');
@@ -72,7 +69,6 @@ export function QuickTestPage({
   const [copiedCli, setCopiedCli] = useState(false);
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [savedBanner, setSavedBanner] = useState<QuickTestSaveCaseResponse | null>(null);
-  const heading = useRef<HTMLHeadingElement>(null);
   const prompt = useRef<HTMLTextAreaElement>(null);
   const saveButtonRef = useRef<HTMLButtonElement>(null);
   const lastConsumedReplayRef = useRef<QuickTestReplayPayload | null>(null);
@@ -156,13 +152,14 @@ export function QuickTestPage({
   const specPreview: Record<string, unknown> = {
     platform: test.platform || 'windows',
     goal: test.goal.trim() || '<goal>',
+    save_case: false,
     ...(Object.keys(targetSpec).length > 0 ? { target: targetSpec } : {}),
     ...(test.platform === 'windows' && test.windowsSandbox && test.hostWindowsReady
       ? { sandbox: { backend: 'wsb' } }
       : {}),
   };
 
-  const cliParts = ['fsq', 'quick-test', 'run', '--platform', test.platform || 'windows'];
+  const cliParts = ['fsq', 'case', 'create', '--save=false', '--platform', test.platform || 'windows'];
   if (test.targetNeeded && test.targetId) {
     cliParts.push('--target-id', shellQuote(test.targetId));
   }
@@ -209,15 +206,9 @@ export function QuickTestPage({
   return (
     <div className={`devices-page quick-test-page${showWorkbench ? ' quick-test-page--workbench' : ''}`}>
       <header className="devices-intro">
-        <h1>Quick Test</h1>
+        <h1>Create / Run</h1>
         <p>Describe what to test, the actions to take, and the expected result.</p>
       </header>
-      {test.foreign && (
-        <div className="page-notice" role="status">
-          <p>FSQ Case Manager has an active task. Wait for it to finish.</p>
-          <button className="button" onClick={onCaseManager}>Open FSQ Case Manager</button>
-        </div>
-      )}
       {test.error && (
         <div className="page-notice" role="alert" data-error-code={test.error.code}>
           <strong>{test.error.message}</strong>
@@ -393,8 +384,8 @@ export function QuickTestPage({
 
           <aside className="composer-environment" aria-label="Environment checks">
             <PreflightStatus
-              mode="explore"
-              pendingContext={{ platform: test.platform, diagnostics: test.context?.diagnostics ?? null }}
+              platform={test.platform}
+              diagnostics={test.context?.diagnostics ?? null}
               loading={test.checkingContext}
               locked={test.starting || (test.running && !test.ended)}
               onRecheck={test.refresh}
@@ -441,14 +432,8 @@ export function QuickTestPage({
                 <span>Replay Case</span>
               </button>
             )}
-            {snapshot?.terminal && snapshot.workspaceName && snapshot.runId && (
-              <button
-                className="button button--compact"
-                type="button"
-                onClick={() => onOpenReport(snapshot.workspaceName!, snapshot.platform, snapshot.runId!)}
-              >
-                Open report
-              </button>
+            {snapshot?.terminal && snapshot.runId && (
+              <a className="button button--compact" href={runHash({ platform: snapshot.platform, run: snapshot.runId })}>Open report</a>
             )}
           </div>
         </div>
@@ -499,12 +484,9 @@ export function QuickTestPage({
             <header className="card-header"><h2>Activity</h2></header>
             <div className="operation-body operation-body--run">
               <RunTimeline
-                variant="quick-test"
                 snapshot={snapshot}
                 pendingGoal={test.pendingGoal}
-                connection={test.connection}
                 selectedStepId={step}
-                resultHeadingRef={heading}
                 onSelectStep={setStep}
                 onCancel={() => void test.cancel()}
                 onNewRun={newTest}

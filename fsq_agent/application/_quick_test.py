@@ -10,21 +10,22 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, get_args
 
 from fsq_agent.ai_services import build_quick_test_intent_analyzer, validate_quick_test_web_url
+from fsq_agent.application.contracts.quick_test import QuickTestCheck, QuickTestChoice, QuickTestContextRequest, QuickTestContextResult, QuickTestPrepareRequest, QuickTestPrepareResult
 from fsq_agent.application.contracts.shared import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
-from fsq_agent.application.contracts.workspace import QuickTestCheck, QuickTestChoice, QuickTestContextRequest, QuickTestContextResult, QuickTestPrepareRequest, QuickTestPrepareResult
 from fsq_agent.application.doctor import PlatformDiagnosticContext, diagnose_platform_settings
 from fsq_agent.case_dsl import FSQ_CASE_SUFFIX
 from fsq_agent.config import (
     ProjectConfig,
     Settings,
+    load_ios_signing,
     load_platform_settings,
     load_project_config,
-    load_quick_test_workspace_settings,
     load_windows_application_catalogue,
+    resolve_run_store_root,
     validate_runtime_settings,
 )
 from fsq_agent.environments import AndroidDeviceDiscovery, IOSDeviceDiscovery, PlatformRuntimeService
-from fsq_agent.models import AndroidWorkspaceTarget, ConfigurationError, IOSWorkspaceTarget, MacOSWorkspaceTarget, WebWorkspaceTarget, WindowsApplicationConfig, WindowsWorkspaceTarget
+from fsq_agent.models import AndroidTarget, ConfigurationError, IOSTarget, MacOSTarget, WebTarget, WindowsApplicationConfig, WindowsTarget
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -42,13 +43,9 @@ _ERRORS = {
     "discovery_failed": ("Application discovery could not be completed.", "Check the selected host/device and use a supported explicit application identity."),
     "inference_failed": ("Quick Test intent analysis could not be completed.", "Check Provider availability and submit a new request."),
     "prerequisites": ("Quick Test prerequisites are not ready.", "Check Provider, platform, and device or browser readiness."),
-    "workspace_conflict": ("The dedicated Quick Test Workspace is conflicting or unavailable.", "Inspect the quick-test Workspace in Case Manager; no alternate Workspace was used."),
-    "persistence_failed": ("The dedicated Quick Test Workspace could not be persisted.", "Check local storage availability and permissions, then retry."),
+    "persistence_failed": ("The Quick Test Run store is unsafe or unavailable.", "Check local Run storage and permissions, then retry."),
 }
-_IOS_SIGNING_ACTION = (
-    "Configure target.xcode_org_id and target.xcode_signing_id in the dedicated Quick Test Workspace's .fsq/config/config.ios.yaml. "
-    "If absent, initialize iOS locally with fsq init --platform ios from the exact dedicated quick-test root (normally ~/.fsq/quick-test)."
-)
+_IOS_SIGNING_ACTION = "Configure xcode_org_id and xcode_signing_id in the local user configuration's ios-signing.yaml."
 _IOS_SIGNING_FIELDS = ("xcode_org_id", "xcode_signing_id", "updated_wda_bundle_id")
 _IOS_EXPLICIT_BUNDLE_ACTION = "Put the exact installed application's iOS bundle ID in the goal; this host cannot verify installation on the selected physical device."
 
@@ -126,7 +123,7 @@ def _error(
 
 def get_quick_test_context(request: QuickTestContextRequest) -> QuickTestContextResult:
     try:
-        settings = load_platform_settings(request.platform, user_config_root=request.user_config_root)
+        settings = load_platform_settings(request.platform, user_config_root=request.user_config_root, initialize_missing=False)
     except Exception:  # noqa: BLE001 -- never expose provider credentials or host probe output.
         settings = None
     return _context(request, settings)
@@ -151,18 +148,15 @@ def _context(request: QuickTestContextRequest | QuickTestPrepareRequest, setting
             settings.harness.ios.udid = request.target_id
             if any(choice.id == request.target_id and choice.selectable and choice.kind == "device" for choice in choices):
                 try:
-                    _, _, configured = load_quick_test_workspace_settings("ios", None, request.user_config_root)
+                    _bind_ios_signing(settings, request.user_config_root)
                 except ConfigurationError:
                     # The shared signing fact reports missing/invalid configuration without input values.
                     pass
-                else:
-                    for field in _IOS_SIGNING_FIELDS:
-                        setattr(settings.harness.ios, field, getattr(configured.harness.ios, field))
     elif settings is not None and request.platform == "web":
         settings.harness.web.browser_executable_path = None
         if request.target_id is not None:
             settings.harness.web.channel = request.target_id
-        for channel in get_args(WebWorkspaceTarget.model_fields["browser_channel"].annotation):
+        for channel in get_args(WebTarget.model_fields["browser_channel"].annotation):
             try:
                 paths = runtime.discover_web_executables(channel)
                 valid = len(paths) == 1 and runtime.web_executable_matches_channel(channel, paths[0])
@@ -176,7 +170,6 @@ def _context(request: QuickTestContextRequest | QuickTestPrepareRequest, setting
         context=PlatformDiagnosticContext(
             platform=request.platform,
             application_pending=True,
-            workspace_pending=True,
             require_explicit_selection=True,
             sandbox=getattr(request, "sandbox", None),
             target_id=request.target_id if request.platform in {"android", "ios"} else None,
@@ -187,8 +180,6 @@ def _context(request: QuickTestContextRequest | QuickTestPrepareRequest, setting
             item.model_copy(update={"action": _IOS_SIGNING_ACTION}) if item.identifier == "wda_signing" and item.status in {"unavailable", "error"} else item for item in diagnosis.prerequisites
         )
         diagnosis = diagnosis.model_copy(update={"prerequisites": prerequisites})
-    # Retain the original compact fields as a compatibility projection, not a
-    # second diagnostic graph or eligibility calculation.
     checks = [
         QuickTestCheck(id=name, status=detail.status, message=detail.message or "", action=detail.action or "")
         for name in type(diagnosis.checks).model_fields
@@ -204,7 +195,7 @@ def _context(request: QuickTestContextRequest | QuickTestPrepareRequest, setting
         can_start=(
             diagnosis.preparation is not None
             and diagnosis.preparation.status == "ready"
-            and (request.platform != "ios" or any(choice.id == request.target_id and choice.selectable for choice in choices))
+            and (request.platform not in {"android", "ios", "web"} or any(choice.id == request.target_id and choice.selectable for choice in choices))
         ),
         choices=tuple(choices),
         checks=tuple(checks),
@@ -228,12 +219,12 @@ def _ios_choices() -> list[QuickTestChoice]:
 
 def _build_native_target(platform: str, candidate: ApplicationCandidate):
     if platform == "android":
-        return AndroidWorkspaceTarget(app_id=candidate.app_id)
+        return AndroidTarget(app_id=candidate.app_id)
     if platform == "macos":
-        return MacOSWorkspaceTarget(app_path=candidate.app_path, bundle_id=candidate.bundle_id)
+        return MacOSTarget(app_path=candidate.app_path, bundle_id=candidate.bundle_id)
     if platform == "ios":
-        return IOSWorkspaceTarget(bundle_id=candidate.bundle_id, app_path=candidate.app_path)
-    return WindowsWorkspaceTarget(app_path=candidate.app_path, window_title_re=candidate.window_title_re)
+        return IOSTarget(bundle_id=candidate.bundle_id, app_path=candidate.app_path)
+    return WindowsTarget(app_path=candidate.app_path, window_title_re=candidate.window_title_re)
 
 
 def _selected_candidates(inventory: Sequence[ApplicationCandidate], candidate_ids: Sequence[str]) -> list[ApplicationCandidate]:
@@ -269,7 +260,7 @@ def _resolve_explicit_windows_app(
     base_dir: Path,
     from_project_config: bool,
     project_config: ProjectConfig | None,
-) -> tuple[WindowsWorkspaceTarget, str, str | None]:
+) -> tuple[WindowsTarget, str, str | None]:
     by_id = {entry.id: entry for entry in catalogue}
     preset = by_id.get(raw_app)
     if preset is not None:
@@ -277,7 +268,7 @@ def _resolve_explicit_windows_app(
             expanded = Path(os.path.expandvars(raw_candidate))
             if expanded.is_file():
                 return (
-                    WindowsWorkspaceTarget(app_path=expanded.resolve(), window_title_re=preset.window_title_re),
+                    WindowsTarget(app_path=expanded.resolve(), window_title_re=preset.window_title_re),
                     preset.name,
                     preset.id,
                 )
@@ -300,21 +291,20 @@ def _resolve_explicit_windows_app(
             reason="explicit_app_path_not_found",
             action="Verify the executable path exists before running Quick Test.",
         )
-    return WindowsWorkspaceTarget(app_path=resolved), resolved.stem, None
+    return WindowsTarget(app_path=resolved), resolved.stem, None
 
 
 def _resolve_explicit_native_app(
     *,
     platform: str,
     raw_app: str,
-    target_id: str | None,
     physical_ios: bool,
     base_dir: Path,
     from_project_config: bool,
     project_config: ProjectConfig | None,
     catalogue: Sequence[WindowsApplicationConfig] | None,
-    runtime: PlatformRuntimeService,
-) -> tuple[AndroidWorkspaceTarget | MacOSWorkspaceTarget | IOSWorkspaceTarget | WindowsWorkspaceTarget, str, str | None]:
+    bundle_id_only: bool = False,
+) -> tuple[AndroidTarget | MacOSTarget | IOSTarget | WindowsTarget, str, str | None]:
     if platform == "windows":
         return _resolve_explicit_windows_app(
             raw_app,
@@ -324,7 +314,7 @@ def _resolve_explicit_native_app(
             project_config=project_config,
         )
     if platform == "android":
-        return AndroidWorkspaceTarget(app_id=raw_app), raw_app, None
+        return AndroidTarget(app_id=raw_app), raw_app, None
     if platform == "macos":
         if "/" in raw_app or "\\" in raw_app or raw_app.casefold().endswith(".app") or raw_app.startswith("."):
             if from_project_config and project_config is not None:
@@ -334,12 +324,18 @@ def _resolve_explicit_native_app(
                 resolved = candidate_path if candidate_path.is_absolute() else (base_dir / candidate_path).resolve()
             if not resolved.exists():
                 raise _error("target_not_found", target_name=raw_app, reason="explicit_app_path_not_found")
-            return MacOSWorkspaceTarget(app_path=resolved), resolved.name, None
-        return MacOSWorkspaceTarget(bundle_id=raw_app), raw_app, None
-    # iOS
-    if "/" in raw_app or "\\" in raw_app or raw_app.casefold().endswith((".app", ".ipa")) or raw_app.startswith("."):
-        if physical_ios:
-            raise _error("target_not_found", target_name=raw_app, reason="ios_physical_bundle_id_required", action=_IOS_EXPLICIT_BUNDLE_ACTION)
+            return MacOSTarget(app_path=resolved), resolved.name, None
+        return MacOSTarget(bundle_id=raw_app), raw_app, None
+    # Physical iOS and Case appId use exact bundle identities, including IDs ending in .app.
+    if physical_ios or bundle_id_only:
+        try:
+            target = IOSTarget(bundle_id=raw_app)
+        except ValueError:
+            reason = "ios_physical_bundle_id_required" if physical_ios else "ios_bundle_id_invalid"
+            raise _error("target_not_found", target_name=raw_app, reason=reason, action="Supply the exact installed application's bundle ID, not a local path.") from None
+        return target, raw_app, None
+    explicit_path = "/" in raw_app or "\\" in raw_app or raw_app.startswith(".")
+    if explicit_path or (raw_app.casefold().endswith((".app", ".ipa")) and (base_dir / raw_app).exists()):
         if from_project_config and project_config is not None:
             resolved = project_config.resolve_app_path(raw_app)
         else:
@@ -347,8 +343,8 @@ def _resolve_explicit_native_app(
             resolved = candidate_path if candidate_path.is_absolute() else (base_dir / candidate_path).resolve()
         if not resolved.exists():
             raise _error("target_not_found", target_name=raw_app, reason="explicit_app_path_not_found")
-        return IOSWorkspaceTarget(app_path=resolved), resolved.name, None
-    return IOSWorkspaceTarget(bundle_id=raw_app), raw_app, None
+        return IOSTarget(app_path=resolved), resolved.name, None
+    return IOSTarget(bundle_id=raw_app), raw_app, None
 
 
 def _validate_windows_target_options(platform: str, *, launch_args: Sequence[str], window_title_re: str | None) -> None:
@@ -376,19 +372,17 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
     cancel()
     _validate_windows_target_options(request.platform, launch_args=request.launch_args, window_title_re=request.window_title_re)
 
-    project_config: ProjectConfig | None = None
-    project_base_dir = request.project_directory.resolve() if request.project_directory is not None else None
-    if project_base_dir is not None:
-        try:
-            project_config = load_project_config(project_base_dir)
-        except ConfigurationError as exc:
-            raise ApplicationError(
-                code=ApplicationErrorCode.CONFIGURATION_INVALID,
-                category=ApplicationErrorCategory.CONFIGURATION,
-                message=str(exc),
-                action="Fix or remove the invalid project fsq.yaml and retry.",
-                details={"reason": exc.context.get("reason", "invalid_project_config")} if exc.context else None,
-            ) from None
+    project_base_dir = (request.project_directory or Path.cwd()).expanduser().resolve()
+    try:
+        project_config = load_project_config(project_base_dir)
+    except ConfigurationError as exc:
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message=str(exc),
+            action="Fix or remove the invalid project fsq.yaml and retry.",
+            details={"reason": exc.context.get("reason", "invalid_project_config")} if exc.context else None,
+        ) from None
 
     project_platform = project_config.platform_config(request.platform) if project_config is not None else None
     effective_app = request.app if request.app is not None else (project_platform.app if project_platform is not None else None)
@@ -419,7 +413,7 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
             raise _error("invalid_web_address", reason="invalid_explicit_url", url=effective_url_input) from None
     effective_request = request.model_copy(update={"target_id": requested_target_id, "url": effective_url_input})
     try:
-        settings = load_platform_settings(request.platform, user_config_root=request.user_config_root)
+        settings = load_platform_settings(request.platform, user_config_root=request.user_config_root, initialize_missing=False)
         context = _context(effective_request, settings)
     except Exception:  # noqa: BLE001 -- configuration and host errors become safe prerequisite facts.
         raise _error("prerequisites", reason="context_unavailable") from None
@@ -429,11 +423,7 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
         if len(selectable) == 1:
             effective_target_id = selectable[0].id
             resolved_request = effective_request.model_copy(update={"target_id": effective_target_id})
-            try:
-                settings = load_platform_settings(request.platform, user_config_root=request.user_config_root)
-                context = _context(resolved_request, settings)
-            except Exception:  # noqa: BLE001 -- configuration and host errors become safe prerequisite facts.
-                raise _error("prerequisites", reason="context_unavailable") from None
+            context = _context(resolved_request, settings)
         elif len(selectable) > 1:
             noun = "browser channels" if request.platform == "web" else "devices"
             raise _error(
@@ -478,13 +468,11 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
         target, application, windows_preset_id = _resolve_explicit_native_app(
             platform=request.platform,
             raw_app=effective_app,
-            target_id=effective_target_id,
             physical_ios=physical_ios,
             base_dir=base_dir,
             from_project_config=app_from_project_config,
             project_config=project_config,
             catalogue=catalogue,
-            runtime=runtime,
         )
     else:
         if request.platform != "web":
@@ -575,7 +563,7 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
             paths = runtime.discover_web_executables(effective_target_id)
             if len(paths) != 1 or not runtime.web_executable_matches_channel(effective_target_id, paths[0]):
                 raise _error("prerequisites", reason="browser_executable_unavailable")
-            target = WebWorkspaceTarget(browser_channel=effective_target_id, browser_executable_path=paths[0])
+            target = WebTarget(browser_channel=effective_target_id, browser_executable_path=paths[0])
             settings.harness.web.base_url = address
         else:
             if inventory_result is None:
@@ -628,7 +616,7 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
             else:
                 raise _error("application_missing", target_name=intent.target_name, reason=intent.explanation or "missing_application")
 
-    if request.platform == "windows" and isinstance(target, WindowsWorkspaceTarget):
+    if request.platform == "windows" and isinstance(target, WindowsTarget):
         target_updates: dict[str, object] = {}
         if request.window_title_re is not None:
             target_updates["window_title_re"] = request.window_title_re
@@ -647,24 +635,14 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
     if not available:
         raise _error("prerequisites", target_name=application, reason="target_unavailable")
     cancel()
-    name, revision, frozen = _load_workspace_settings(request, None if physical_ios else target)
-    if physical_ios:
-        _check_ios_signing(frozen, request.goal)
-    elif request.platform == "ios":
-        for field in _IOS_SIGNING_FIELDS:
-            setattr(frozen.harness.ios, field, None)
-    _bind_target(frozen, target, effective_target_id, launch_args=request.launch_args)
-    if request.platform == "web":
-        frozen.harness.web.base_url = address
+    _bind_runtime_paths(settings, _run_store_root(request.user_config_root), resolved_project_root / "fsq-tests" / request.platform)
     cancel()
     return QuickTestPrepareResult(
-        workspace_name=name,
-        root_path=frozen.workspace.root_dir,
-        platform_revision=revision,
+        platform=request.platform,
         target_id=effective_target_id or f"{request.platform}-app",
         target=target,
         application=application,
-        settings=frozen,
+        settings=settings,
         requires_web_search_evidence=requires_web_search_evidence,
         installation_unverified=installation_unverified,
         windows_preset_id=windows_preset_id,
@@ -674,16 +652,16 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
 
 
 def _bind_target(settings, target, target_id, *, launch_args: Sequence[str] = ()):
-    if isinstance(target, AndroidWorkspaceTarget):
+    if isinstance(target, AndroidTarget):
         settings.harness.android.app_id = target.app_id
         settings.harness.android.serial = target_id
-    elif isinstance(target, WebWorkspaceTarget):
+    elif isinstance(target, WebTarget):
         settings.harness.web.channel = target.browser_channel
         settings.harness.web.browser_executable_path = target.browser_executable_path
-    elif isinstance(target, MacOSWorkspaceTarget):
+    elif isinstance(target, MacOSTarget):
         settings.harness.macos.app_path = target.app_path
         settings.harness.macos.bundle_id = target.bundle_id
-    elif isinstance(target, IOSWorkspaceTarget):
+    elif isinstance(target, IOSTarget):
         settings.harness.ios.app_path = target.app_path
         settings.harness.ios.bundle_id = target.bundle_id
         settings.harness.ios.udid = target_id
@@ -711,18 +689,44 @@ def _has_io_cause(error: BaseException) -> bool:
     return False
 
 
-def _load_workspace_settings(request, target):
+def _bind_ios_signing(settings: Settings, user_config_root: Path | None) -> None:
+    signing = load_ios_signing(user_config_root)
+    if signing is None:
+        return
+    for field in _IOS_SIGNING_FIELDS:
+        setattr(settings.harness.ios, field, getattr(signing, field))
+
+
+def _require_ios_signing(settings: Settings, user_config_root: Path | None) -> None:
+    reason = "ios_wda_signing_required"
     try:
-        return load_quick_test_workspace_settings(request.platform, target, request.user_config_root)
-    except ConfigurationError as error:
-        if _has_io_cause(error):
-            raise _error("persistence_failed", stage="workspace_persistence", reason="io_error") from None
-        reason = error.context.get("workspace_failure")
-        if isinstance(reason, str) and reason in {"identity_conflict", "identity_unavailable", "configuration_conflict", "unsafe_root"}:
-            raise _error("workspace_conflict", stage="workspace_persistence", reason=reason) from None
-        raise _error("persistence_failed", stage="workspace_persistence", reason="storage_error") from None
-    except Exception as error:  # noqa: BLE001 -- storage and unexpected persistence failures must not masquerade as identity conflicts.
-        raise _error("persistence_failed", stage="workspace_persistence", reason="io_error" if _has_io_cause(error) else "storage_error") from None
+        _bind_ios_signing(settings, user_config_root)
+    except ConfigurationError:
+        reason = "ios_wda_signing_invalid"
+    else:
+        if settings.harness.ios.xcode_org_id and settings.harness.ios.xcode_signing_id:
+            return
+    raise ApplicationError(
+        code=ApplicationErrorCode.QUICK_TEST_PREREQUISITES,
+        category=ApplicationErrorCategory.UNAVAILABLE,
+        message="The selected physical iOS device requires valid local WDA signing configuration.",
+        action=_IOS_SIGNING_ACTION,
+        details={"reason": reason},
+    )
+
+
+def _run_store_root(user_config_root: Path | None) -> Path:
+    try:
+        return resolve_run_store_root(user_config_root)
+    except (ConfigurationError, OSError) as exc:
+        raise _error("persistence_failed", reason="io_error" if _has_io_cause(exc) else "unsafe_run_store") from None
+
+
+def _bind_runtime_paths(settings: Settings, run_store_root: Path, cases_dir: Path) -> None:
+    # The low-level root also supplies the historical on-disk Run namespace.
+    settings.workspace.root_dir = run_store_root
+    settings.output.runs_dir = run_store_root / ".fsq" / "runs" / settings.harness.platform
+    settings.cases.dir = cases_dir
 
 
 _SAVE_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")

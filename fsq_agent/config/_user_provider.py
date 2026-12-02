@@ -14,9 +14,11 @@ from typing import TYPE_CHECKING, Annotated, BinaryIO, Literal
 from urllib.parse import urlparse
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
 
-from fsq_agent.models import ConfigurationError, WorkspaceRegistryEntry
+from fsq_agent.config._paths import _user_config_root
+from fsq_agent.config._yaml import _UniqueKeyLoader
+from fsq_agent.models import ConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -36,7 +38,6 @@ GITHUB_PROVIDER_AUTH_FILENAME = "github-copilot-provider-token.json"
 
 _WRITE_LOCK = RLock()
 _LOCK_FILENAME = ".config.lock"
-_LOCKED_ROOTS: set[Path] = set()  # Accessed only while the thread owns _WRITE_LOCK.
 
 
 def _required_text(value: str, field_name: str) -> str:
@@ -134,25 +135,9 @@ class UserProviderConfig(BaseModel):
 
     version: Literal[3] = USER_CONFIG_VERSION
     provider: _ProviderRecord | None = None
-    workspaces: list[WorkspaceRegistryEntry] = Field(default_factory=list)
     _api_key: str = PrivateAttr(default="")
     _github_token: dict[str, object] | None = PrivateAttr(default=None)
     _provider_token: dict[str, object] | None = PrivateAttr(default=None)
-
-    @model_validator(mode="after")
-    def _validate_workspace_uniqueness(self) -> UserProviderConfig:
-        names: set[str] = set()
-        roots: set[str] = set()
-        for workspace in self.workspaces:
-            normalized_name = workspace.name.casefold()
-            normalized_root = os.path.normcase(str(workspace.root_path.resolve()))
-            if normalized_name in names:
-                raise ValueError("workspace names must be unique")
-            if normalized_root in roots:
-                raise ValueError("workspace root paths must be unique")
-            names.add(normalized_name)
-            roots.add(normalized_root)
-        return self
 
     @property
     def api_key(self) -> str:
@@ -167,73 +152,10 @@ class UserProviderConfig(BaseModel):
         return dict(self._provider_token) if self._provider_token is not None else None
 
 
-class _WorkspaceRegistryEntryV2(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: str
-    config_path: Path
-
-    @field_validator("config_path")
-    @classmethod
-    def _validate_config_path(cls, value: Path) -> Path:
-        expanded = value.expanduser()
-        if not expanded.is_absolute():
-            raise ValueError("workspace config_path must be absolute")
-        metadata_path = expanded.parent
-        workspace_root = metadata_path.parent
-        if expanded.is_symlink() or metadata_path.is_symlink() or workspace_root.is_symlink():
-            raise ValueError("workspace config_path must not traverse symbolic links")
-        normalized = expanded.resolve()
-        if normalized.name != "config.yaml" or normalized.parent.name != ".fsq":
-            raise ValueError("workspace config_path must identify .fsq/config.yaml")
-        return normalized
-
-
-class _UserProviderConfigV2(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    version: Literal[2]
-    provider: _ProviderRecord | None = None
-    workspaces: list[_WorkspaceRegistryEntryV2] = Field(default_factory=list)
-
-
 def load_user_provider_config(user_config_root: str | Path | None = None) -> UserProviderConfig:
     root = _user_config_root(user_config_root)
     with _user_config_lock(root):
         return _load_complete_user_config(root)
-
-
-def list_workspace_registry(user_config_root: str | Path | None = None) -> list[WorkspaceRegistryEntry]:
-    root = _user_config_root(user_config_root)
-    config, _, _ = _load_user_document(root, initialize=False, persist_upgrade=False)
-    return [entry.model_copy(deep=True) for entry in config.workspaces]
-
-
-def _register_workspace(entry: WorkspaceRegistryEntry, user_config_root: str | Path | None = None) -> None:
-    root = _user_config_root(user_config_root)
-    with _user_config_lock(root):
-        config, config_path, _ = _load_user_document(root)
-        normalized_name = entry.name.casefold()
-        normalized_root = os.path.normcase(str(entry.root_path.resolve()))
-        if any(existing.name.casefold() == normalized_name for existing in config.workspaces):
-            raise ConfigurationError(
-                "A workspace with this name is already registered.",
-                context={"name": entry.name, "workspace_failure": "identity_conflict"},
-            )
-        if any(os.path.normcase(str(existing.root_path.resolve())) == normalized_root for existing in config.workspaces):
-            raise ConfigurationError(
-                "This workspace path is already registered.",
-                context={"root_path": str(entry.root_path), "workspace_failure": "identity_conflict"},
-            )
-        updated = config.model_copy(update={"workspaces": [*config.workspaces, entry]})
-        try:
-            _atomic_write(config_path, _yaml_bytes(updated))
-        except OSError as exc:
-            raise ConfigurationError("Unable to register workspace.", context={"name": entry.name}) from exc
-
-
-def register_existing_workspace_root(entry: WorkspaceRegistryEntry, user_config_root: str | Path | None = None) -> None:
-    _register_workspace(entry, user_config_root)
 
 
 def _openai_key(value: str) -> str:
@@ -444,7 +366,7 @@ def activate_github_copilot_provider(
         _credential_text(github_payload, "access_token", "GitHub OAuth access token")
         _credential_text(provider_payload, "token", "GitHub Copilot provider token")
         _credential_text(provider_payload, "plan", "GitHub Copilot plan")
-    except (ValidationError, ValueError) as exc:
+    except (ConfigurationError, ValueError) as exc:
         raise ConfigurationError("Invalid GitHub Copilot Provider configuration.", context={"error": str(exc)}) from exc
     root = _user_config_root(user_config_root)
     with _user_config_lock(root):
@@ -491,12 +413,22 @@ def update_github_copilot_model(
         return _load_complete_user_config(root)
 
 
+def _read_user_provider_config(root: Path) -> UserProviderConfig:
+    with _user_config_lock(root, initialize_missing=False) as locked:
+        if not locked:
+            return UserProviderConfig()
+        return _load_complete_user_config(root, initialize_missing=False)
+
+
 def refresh_provider_settings(
     settings: Settings,
     user_config_root: str | Path | None = None,
+    *,
+    initialize_missing: bool = True,
 ) -> Settings:
+    """Apply the selected Provider without changing the preset or other runtime inputs."""
     root = _user_config_root(user_config_root)
-    config = load_user_provider_config(root)
+    config = load_user_provider_config(root) if initialize_missing else _read_user_provider_config(root)
     refreshed = settings.model_copy(deep=True)
     provider_settings = refreshed.agent_runtime
     provider_settings.provider = config.provider.type if config.provider is not None else None
@@ -519,43 +451,52 @@ def refresh_provider_settings(
     return refreshed
 
 
-def _user_config_root(value: str | Path | None) -> Path:
-    return Path(value).expanduser() if value is not None else Path.home() / ".fsq"
+def _open_provider_lock(root: Path, *, initialize_missing: bool) -> BinaryIO | None:
+    lock_path = root / _LOCK_FILENAME
+    if initialize_missing:
+        root.mkdir(parents=True, exist_ok=True)
+        return lock_path.open("a+b")
+    try:
+        return lock_path.open("rb")
+    except FileNotFoundError:
+        # A writer creates the lock before publishing any Provider document. If
+        # neither file exists, this probe is complete and must not read further.
+        try:
+            (root / USER_CONFIG_FILENAME).stat()
+        except FileNotFoundError:
+            return None
+    # Existing legacy installations may not yet have a lock file.
+    return lock_path.open("a+b")
 
 
 @contextmanager
-def _user_config_lock(root: Path, *, provider: str | None = None) -> Iterator[None]:
+def _user_config_lock(root: Path, *, provider: str | None = None, initialize_missing: bool = True) -> Iterator[bool]:
     with _WRITE_LOCK:
-        lock_identity = root.resolve()
-        if lock_identity in _LOCKED_ROOTS:
-            # Workspace creation can register while holding the same user-root transaction.
-            yield
-            return
         try:
-            root.mkdir(parents=True, exist_ok=True)
-            lock_file = (root / _LOCK_FILENAME).open("a+b")
+            lock_file = _open_provider_lock(root, initialize_missing=initialize_missing)
         except OSError as exc:
             raise ConfigurationError(
                 "Unable to lock user Provider configuration.",
                 context={"provider": provider, "reason": "storage"} if provider else {"path": str(root)},
             ) from exc
+        if lock_file is None:
+            yield False
+            return
         with lock_file:
             try:
-                _acquire_process_lock(lock_file)
+                _acquire_process_lock(lock_file, shared=not initialize_missing)
             except OSError as exc:
                 raise ConfigurationError(
                     "Unable to lock user Provider configuration.",
                     context={"provider": provider, "reason": "storage"} if provider else {"path": str(root)},
                 ) from exc
-            _LOCKED_ROOTS.add(lock_identity)
             try:
-                yield
+                yield True
             finally:
-                _LOCKED_ROOTS.remove(lock_identity)
                 _release_process_lock(lock_file)
 
 
-def _acquire_process_lock(lock_file: BinaryIO) -> None:
+def _acquire_process_lock(lock_file: BinaryIO, *, shared: bool = False) -> None:
     if os.name == "nt":
         import msvcrt
 
@@ -563,7 +504,7 @@ def _acquire_process_lock(lock_file: BinaryIO) -> None:
         lock_file.seek(0)
         while True:
             try:
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_RLCK if shared else msvcrt.LK_LOCK, 1)
             except OSError as error:
                 # LK_LOCK waits internally, but gives up after ten contention attempts.
                 if error.errno != errno.EDEADLK:
@@ -572,7 +513,7 @@ def _acquire_process_lock(lock_file: BinaryIO) -> None:
                 return
     import fcntl
 
-    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
 
 
 def _release_process_lock(lock_file: BinaryIO) -> None:
@@ -600,63 +541,41 @@ def _ensure_layout(root: Path) -> tuple[Path, Path]:
     return config_path, auth_dir
 
 
-def _load_user_document(
-    root: Path,
-    *,
-    initialize: bool = True,
-    persist_upgrade: bool = True,
-) -> tuple[UserProviderConfig, Path, Path]:
-    if initialize:
-        config_path, auth_dir = _ensure_layout(root)
-    else:
-        config_path, auth_dir = root / USER_CONFIG_FILENAME, root / AUTH_DIRECTORY
+class _ProviderDocumentLoader(_UniqueKeyLoader):
+    def get_single_data(self):
+        # Ignore legacy registry values before the safe loader constructs them.
+        node = self.get_single_node()
+        if isinstance(node, yaml.MappingNode):
+            node.value[:] = [(key, value) for key, value in node.value if not (isinstance(key, yaml.ScalarNode) and key.tag == "tag:yaml.org,2002:str" and key.value == "workspaces")]
+        return self.construct_document(node) if node is not None else None
+
+
+def _load_user_document(root: Path, *, initialize_missing: bool = True) -> tuple[UserProviderConfig, Path, Path]:
+    config_path, auth_dir = _ensure_layout(root) if initialize_missing else (root / USER_CONFIG_FILENAME, root / AUTH_DIRECTORY)
     try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        data = yaml.load(config_path.read_text(encoding="utf-8"), Loader=_ProviderDocumentLoader)  # noqa: S506 -- SafeLoader subclass.
     except FileNotFoundError as exc:
-        if not initialize:
+        if not initialize_missing:
             return UserProviderConfig(), config_path, auth_dir
         raise ConfigurationError("Unable to read user Provider configuration.", context={"path": str(config_path)}) from exc
-    except (OSError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeError, yaml.YAMLError, ConfigurationError) as exc:
         raise ConfigurationError("Unable to read user Provider configuration.", context={"path": str(config_path)}) from exc
     if not isinstance(data, dict):
         raise ConfigurationError("User Provider configuration must contain a YAML mapping.", context={"path": str(config_path)})
-    if data.get("version") == 2:
-        try:
-            legacy = _UserProviderConfigV2.model_validate(data)
-        except ValidationError as exc:
-            raise ConfigurationError(
-                "Invalid user Provider configuration.",
-                context={"path": str(config_path), "errors": exc.errors()},
-            ) from exc
-        try:
-            workspaces = [WorkspaceRegistryEntry(name=entry.name, root_path=entry.config_path.parent.parent) for entry in legacy.workspaces]
-            upgraded = UserProviderConfig(provider=legacy.provider, workspaces=workspaces)
-        except ValidationError as exc:
-            raise ConfigurationError(
-                "Invalid user Provider configuration.",
-                context={"path": str(config_path), "errors": exc.errors()},
-            ) from exc
-        if persist_upgrade:
-            try:
-                _atomic_write(config_path, _yaml_bytes(upgraded))
-            except OSError as exc:
-                raise ConfigurationError(
-                    "Unable to upgrade user Provider configuration.",
-                    context={"path": str(config_path)},
-                ) from exc
-        return upgraded, config_path, auth_dir
+    if type(data.get("version")) is int and data["version"] == 2:
+        data["version"] = USER_CONFIG_VERSION
     try:
         config = UserProviderConfig.model_validate(data)
     except ValidationError as exc:
         raise ConfigurationError(
             "Invalid user Provider configuration.",
-            context={"path": str(config_path), "errors": exc.errors()},
+            context={"path": str(config_path), "errors": exc.errors(include_input=False)},
         ) from exc
     return config, config_path, auth_dir
 
 
-def _load_complete_user_config(root: Path) -> UserProviderConfig:
-    config, _, auth_dir = _load_user_document(root)
+def _load_complete_user_config(root: Path, *, initialize_missing: bool = True) -> UserProviderConfig:
+    config, _, auth_dir = _load_user_document(root, initialize_missing=initialize_missing)
     if config.provider is None:
         return config
     if config.provider.type == "google_gemini":
@@ -687,28 +606,30 @@ def _load_complete_user_config(root: Path) -> UserProviderConfig:
         except (ConfigurationError, ValueError, TypeError):
             raise ConfigurationError("Unable to load valid Kimi credentials.", context={"provider": "kimi", "reason": "invalid_candidate"}) from None
         return config
-    if config.provider.type == "azure_openai":
-        credentials = _read_json_object(auth_dir / AZURE_AUTH_FILENAME, "Azure OpenAI credentials")
-        config._api_key = _credential_text(credentials, "api_key", "Azure OpenAI API key")
-        return config
-    if config.provider.type != "github_copilot":
-        raise ConfigurationError("Unsupported user Provider configuration.", context={"provider": config.provider.type})
-    config._github_token = _read_json_object(auth_dir / GITHUB_AUTH_FILENAME, "GitHub OAuth credentials")
-    config._provider_token = _read_json_object(
-        auth_dir / GITHUB_PROVIDER_AUTH_FILENAME,
-        "GitHub Copilot provider credentials",
-    )
-    _credential_text(config._github_token, "access_token", "GitHub OAuth access token")
-    _credential_text(config._provider_token, "token", "GitHub Copilot provider token")
-    _credential_text(config._provider_token, "plan", "GitHub Copilot plan")
+    provider = config.provider.type
+    if provider not in {"azure_openai", "github_copilot"}:
+        raise ConfigurationError("Unsupported user Provider configuration.", context={"provider": provider})
+    try:
+        if provider == "azure_openai":
+            credentials = _read_json_object(auth_dir / AZURE_AUTH_FILENAME, "Azure OpenAI credentials")
+            config._api_key = _credential_text(credentials, "api_key", "Azure OpenAI API key")
+        else:
+            config._github_token = _read_json_object(auth_dir / GITHUB_AUTH_FILENAME, "GitHub OAuth credentials")
+            config._provider_token = _read_json_object(auth_dir / GITHUB_PROVIDER_AUTH_FILENAME, "GitHub Copilot provider credentials")
+            _credential_text(config._github_token, "access_token", "GitHub OAuth access token")
+            _credential_text(config._provider_token, "token", "GitHub Copilot provider token")
+            _credential_text(config._provider_token, "plan", "GitHub Copilot plan")
+    except ConfigurationError:
+        label = "Azure OpenAI" if provider == "azure_openai" else "GitHub Copilot"
+        raise ConfigurationError(f"Unable to load valid {label} credentials.", context={"provider": provider, "reason": "invalid_candidate"}) from None
     return config
 
 
 def _read_json_object(path: Path, description: str) -> dict[str, object]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ConfigurationError(f"Unable to read {description}.", context={"path": str(path)}) from exc
+    except (OSError, ValueError, RecursionError):
+        raise ConfigurationError(f"Unable to read {description}.", context={"path": str(path)}) from None
     if not isinstance(data, dict):
         raise ConfigurationError(f"{description} must contain a JSON object.", context={"path": str(path)})
     return data
@@ -717,7 +638,7 @@ def _read_json_object(path: Path, description: str) -> dict[str, object]:
 def _credential_text(data: Mapping[str, object], key: str, description: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{description} is required")
+        raise ConfigurationError(f"{description} is required.")
     return value
 
 

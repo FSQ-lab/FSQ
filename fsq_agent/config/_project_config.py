@@ -9,7 +9,7 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
-from fsq_agent.config._workspace import _UniqueKeyLoader
+from fsq_agent.config._yaml import _UniqueKeyLoader
 from fsq_agent.models import ConfigurationError
 
 ProjectPlatformName = Literal["windows", "macos", "android", "ios", "web"]

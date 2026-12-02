@@ -13,11 +13,11 @@ from fsq_agent.ai_services import build_quick_test_case_naming_analyzer
 from fsq_agent.application._quick_test import prepare_quick_test, resolve_explicit_save_destination
 from fsq_agent.application._quick_test_diagnosis import build_quick_test_run_diagnosis
 from fsq_agent.application._result_summary import _safe_encoded_values, _safe_text, primary_summary
+from fsq_agent.application.contracts.quick_test import QuickTestPrepareRequest, QuickTestPrepareResult, QuickTestRunResult
 from fsq_agent.application.contracts.shared import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
-from fsq_agent.application.contracts.workspace import QuickTestPrepareRequest, QuickTestPrepareResult, QuickTestRunResult
 from fsq_agent.application.doctor import diagnose_platform_settings
 from fsq_agent.case_dsl import FsqCaseLoader
-from fsq_agent.config import validate_runtime_settings
+from fsq_agent.config import resolve_run_store_root, validate_runtime_settings
 from fsq_agent.execution import DynamicExecutionRequest, DynamicExecutionService, RunLifecycleService, publish_recorded_case
 from fsq_agent.models import ConfigurationError, Task, VerificationResult
 
@@ -36,8 +36,6 @@ async def run_quick_test(request: QuickTestPrepareRequest, *, agent_factory, eve
             ApplicationErrorCode.QUICK_TEST_PREREQUISITES: ApplicationErrorCategory.UNAVAILABLE,
             ApplicationErrorCode.QUICK_TEST_INFERENCE_FAILED: ApplicationErrorCategory.UNAVAILABLE,
             ApplicationErrorCode.QUICK_TEST_DISCOVERY_FAILED: ApplicationErrorCategory.UNAVAILABLE,
-            ApplicationErrorCode.QUICK_TEST_WORKSPACE_CONFLICT: ApplicationErrorCategory.WORKSPACE_CONFIGURATION,
-            ApplicationErrorCode.QUICK_TEST_PERSISTENCE_FAILED: ApplicationErrorCategory.INTERNAL,
         }
         raise ApplicationError(code=error.code, category=categories.get(error.code, error.category), message=error.message, action=error.action, details=error.details) from None
     return await execute_prepared_quick_test(prepared, request.goal, agent_factory=agent_factory, event_sink=event_sink, check_cancelled=check_cancelled)
@@ -87,10 +85,7 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
 
     task = Task(id=re.sub(r"[^a-z0-9]+", "-", goal.casefold()).strip("-")[:80] or "quick-test", name=goal, description=goal, planning_reference_kind="goal", planning_reference_text=goal)
     base = {
-        "workspace_name": prepared.workspace_name,
-        "root_path": prepared.root_path.resolve(),
         "platform": settings.harness.platform,
-        "platform_revision": prepared.platform_revision,
         "target_id": prepared.target_id,
         "target": prepared.target,
         "application": safe(prepared.application),
@@ -173,7 +168,7 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
     result = execution.task_result
     await _emit(event_sink, {"phase": "finalizing", "message": "Collecting completed execution and artifact facts.", "run_id": result.report.run_id})
     recording = execution.recording
-    paths = _paths(settings.output.runs_dir, result.report.run_id, report=result.report.path, candidate=recording.recorded_case_path if recording else None)
+    paths = _paths(settings.output.runs_dir, result.report.run_id, report=result.report.path, candidate=recording.recorded_case_path if recording and recording.status == "recorded" else None)
     verification = VerificationResult.model_validate(_safe_encoded_values(RunLifecycleService.safe_value(result.verification.model_dump(), secrets), secrets))
     warnings = [*preparation_warnings, *(safe(item) for item in recording.warnings)] if recording else [*preparation_warnings, "case.recording_unavailable"]
     if recording and recording.status != "recorded":
@@ -320,6 +315,8 @@ def promote_recorded_quick_test_candidate(
     save_case: str | bool,
     project_root: Path,
     user_config_root: Path | None = None,
+    publication_bytes: bytes | None = None,
+    expected_candidate_sha256: str | None = None,
 ) -> tuple[Path | None, str, list[str]]:
     """Host-side --save promotion gate for an already recorded candidate (e.g. recovered from Windows Sandbox)."""
     from fsq_agent.config import load_platform_settings
@@ -328,6 +325,13 @@ def promote_recorded_quick_test_candidate(
         return None, "skipped", ["quick_test.save_skipped_non_passing"]
     if recording_draft is True or candidate_path is None or not candidate_path.is_file():
         return None, "skipped", ["quick_test.save_skipped_invalid_recording"]
+    if publication_bytes is not None:
+        try:
+            platform_runs_dir = resolve_run_store_root(user_config_root) / ".fsq" / "runs" / platform
+        except ConfigurationError:
+            return None, "failed", ["case.publication_failed"]
+        if candidate_path.parent.parent != platform_runs_dir:
+            return None, "failed", ["case.publication_failed"]
 
     resolved_project_root = project_root.expanduser().resolve()
     if save_case is True:
@@ -366,6 +370,8 @@ def promote_recorded_quick_test_candidate(
             destination_directory=destination_dir,
             platform=platform,
             case_name=case_slug,
+            publication_bytes=publication_bytes,
+            expected_candidate_sha256=expected_candidate_sha256,
         )
     except ConfigurationError as exc:
         code = (exc.context or {}).get("code") if isinstance(getattr(exc, "context", None), dict) else None

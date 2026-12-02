@@ -17,15 +17,11 @@ class ApplicationErrorCode(StrEnum):
     QUICK_TEST_DISCOVERY_FAILED = "quick_test.discovery_failed"
     QUICK_TEST_INFERENCE_FAILED = "quick_test.inference_failed"
     QUICK_TEST_PREREQUISITES = "quick_test.prerequisites"
-    QUICK_TEST_WORKSPACE_CONFLICT = "quick_test.workspace_conflict"
     QUICK_TEST_PERSISTENCE_FAILED = "quick_test.persistence_failed"
     QUICK_TEST_PLATFORM_REQUIRED = "quick_test.platform_required"
     QUICK_TEST_NO_CASES_MATCHED = "quick_test.no_cases_matched"
-    WORKSPACE_NOT_INITIALIZED = "workspace.not_initialized"
-    CASE_GOAL_INVALID = "case.goal_invalid"
     CASE_NOT_FOUND = "case.not_found"
     CASE_INVALID = "case.invalid"
-    CASE_SUGGESTION_FAILED = "case.suggestion_failed"
     CONFIGURATION_INVALID = "configuration.invalid"
     PROVIDER_UNAVAILABLE = "provider.unavailable"
     ENVIRONMENT_UNAVAILABLE = "environment.unavailable"
@@ -47,7 +43,6 @@ class ApplicationErrorCode(StrEnum):
 
 
 class ApplicationErrorCategory(StrEnum):
-    WORKSPACE_CONFIGURATION = "workspace_configuration"
     REQUEST_VALIDATION = "request_validation"
     CONFIGURATION = "configuration"
     UNAVAILABLE = "unavailable"

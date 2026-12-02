@@ -2,9 +2,6 @@
 # Licensed under the MIT License.
 
 from fsq_agent.application.contracts.cases import (
-    CaseCreateEventSink,
-    CaseCreateRequest,
-    CaseCreateResult,
     CaseFormatBatchRequest,
     CaseFormatBatchResult,
     CaseFormatDiagnostic,
@@ -12,8 +9,6 @@ from fsq_agent.application.contracts.cases import (
     CaseFormatResult,
     CaseSaveRequest,
     CaseSaveResult,
-    CaseTestRequest,
-    CaseTestResult,
 )
 from fsq_agent.application.contracts.coding_agents import CodingAgentInstallFileResult, CodingAgentInstallRequest, CodingAgentInstallResult
 from fsq_agent.application.contracts.doctor import (
@@ -25,13 +20,31 @@ from fsq_agent.application.contracts.doctor import (
     DoctorRequest,
     DoctorResult,
     DoctorStatusDetail,
-    DoctorWorkspaceSummary,
     PlatformDiagnosticContext,
-    RegisteredPlatformDoctorRequest,
     SandboxBackend,
 )
 from fsq_agent.application.contracts.environments import EnvironmentSummary
 from fsq_agent.application.contracts.providers import ProviderConfigurationResult, ProviderStatusResult
+from fsq_agent.application.contracts.quick_test import (
+    QuickTestCheck,
+    QuickTestChoice,
+    QuickTestContextRequest,
+    QuickTestContextResult,
+    QuickTestDiagnosis,
+    QuickTestDiagnosisStage,
+    QuickTestPlatform,
+    QuickTestPrepareRequest,
+    QuickTestPrepareResult,
+    QuickTestReplayRequest,
+    QuickTestReplayResult,
+    QuickTestRunResult,
+    QuickTestSandboxMount,
+    QuickTestSandboxSpec,
+    QuickTestSpec,
+    QuickTestSuiteReplayRequest,
+    QuickTestSuiteReplayResult,
+    QuickTestTargetSpec,
+)
 from fsq_agent.application.contracts.runs import (
     ExportRunReportRequest,
     ExportRunReportResult,
@@ -58,28 +71,6 @@ from fsq_agent.application.contracts.runs import (
     ShowRunResult,
 )
 from fsq_agent.application.contracts.shared import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode, ApplicationRecordType, event_record, result_record
-from fsq_agent.application.contracts.workspace import (
-    QuickTestCheck,
-    QuickTestChoice,
-    QuickTestContextRequest,
-    QuickTestContextResult,
-    QuickTestDiagnosis,
-    QuickTestPrepareRequest,
-    QuickTestPrepareResult,
-    QuickTestReplayRequest,
-    QuickTestReplayResult,
-    QuickTestRunResult,
-    QuickTestSandboxMount,
-    QuickTestSandboxSpec,
-    QuickTestSpec,
-    QuickTestTargetSpec,
-    QuickTestSuiteReplayRequest,
-    QuickTestSuiteReplayResult,
-    WorkspaceInitializeRequest,
-    WorkspaceInitializeResult,
-    WorkspaceRequest,
-    WorkspaceResult,
-)
 
 __all__ = [
     "SANDBOX_BACKEND_PLATFORMS",
@@ -87,9 +78,6 @@ __all__ = [
     "ApplicationErrorCategory",
     "ApplicationErrorCode",
     "ApplicationRecordType",
-    "CaseCreateEventSink",
-    "CaseCreateRequest",
-    "CaseCreateResult",
     "CaseFormatBatchRequest",
     "CaseFormatBatchResult",
     "CaseFormatDiagnostic",
@@ -97,8 +85,6 @@ __all__ = [
     "CaseFormatResult",
     "CaseSaveRequest",
     "CaseSaveResult",
-    "CaseTestRequest",
-    "CaseTestResult",
     "CodingAgentInstallFileResult",
     "CodingAgentInstallRequest",
     "CodingAgentInstallResult",
@@ -109,7 +95,6 @@ __all__ = [
     "DoctorRequest",
     "DoctorResult",
     "DoctorStatusDetail",
-    "DoctorWorkspaceSummary",
     "EnvironmentSummary",
     "ExportRunReportRequest",
     "ExportRunReportResult",
@@ -127,6 +112,8 @@ __all__ = [
     "QuickTestContextRequest",
     "QuickTestContextResult",
     "QuickTestDiagnosis",
+    "QuickTestDiagnosisStage",
+    "QuickTestPlatform",
     "QuickTestPrepareRequest",
     "QuickTestPrepareResult",
     "QuickTestReplayRequest",
@@ -135,12 +122,11 @@ __all__ = [
     "QuickTestSandboxMount",
     "QuickTestSandboxSpec",
     "QuickTestSpec",
-    "QuickTestTargetSpec",
     "QuickTestSuiteReplayRequest",
     "QuickTestSuiteReplayResult",
+    "QuickTestTargetSpec",
     "ReadRunLogsRequest",
     "ReadRunLogsResult",
-    "RegisteredPlatformDoctorRequest",
     "ResolveRunArtifactRequest",
     "ResolvedRunArtifact",
     "RunArtifactIndex",
@@ -155,10 +141,6 @@ __all__ = [
     "SandboxBackend",
     "ShowRunRequest",
     "ShowRunResult",
-    "WorkspaceInitializeRequest",
-    "WorkspaceInitializeResult",
-    "WorkspaceRequest",
-    "WorkspaceResult",
     "event_record",
     "result_record",
 ]

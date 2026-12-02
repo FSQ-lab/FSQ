@@ -2,15 +2,15 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { ControlPlaneApiError, controlPlaneClient } from '../../api/controlPlaneClient';
 import type { RunSnapshot } from '../../api/types';
 import { quickDiagnostics } from '../../test/quickTestFixtures';
-import * as runStream from '../devices/hooks/useRunStream';
+import * as runStream from '../workbench/hooks/useRunStream';
 import { QuickTestPage } from './QuickTestPage';
 
 const reconnecting = 'Live updates were interrupted. Reconnecting…';
 const polling = 'Live updates are unavailable. Checking test status periodically.';
 const goal = 'Check live content after playback ended';
 const snapshot: RunSnapshot = {
-  requestId: 'q1', workflow: 'quick-test', application: 'Notes', platformRevision: null,
-  workspaceName: 'quick-test', targetId: null, runId: 'run-1', platform: 'macos', mode: 'explore',
+  requestId: 'q1', workflow: 'quick-test', application: 'Notes',
+  targetId: null, runId: 'run-1', platform: 'macos', mode: 'explore',
   status: 'running', source: { goal }, startedAt: '', completedAt: null, cancelRequested: false,
   events: [{ sequence: 1, label: 'live', message: 'ended' }], activeStep: null, result: null,
   summary: 'Checking the application', screenshotRevision: 0, uiSnapshotRevision: 0,
@@ -20,7 +20,7 @@ const bootstrap = {
   apiVersion: '1', platforms: [{ id: 'macos' as const, label: 'macOS' }],
   busy: true, activeTask: snapshot,
 };
-const props = { active: true, onCaseManager: vi.fn(), onOpenReport: vi.fn() };
+const props = { active: true };
 
 beforeEach(() => {
   vi.spyOn(controlPlaneClient, 'bootstrap').mockResolvedValue(bootstrap);
@@ -96,7 +96,7 @@ it.each(['failed', 'cancelled', 'success'] as const)('retains authoritative %s c
     expect(screen.getByLabelText('Run context').querySelector('.status-badge')).toHaveTextContent(status);
     expect(screen.getByText(goal)).toBeVisible();
     expect(screen.getByRole('button', { name: 'New test' })).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Open report' })).toBeEnabled();
+    expect(screen.getByRole('link', { name: 'Open report' })).toHaveAttribute('href', '#runs?platform=macos&run=run-1');
     expect(screen.queryByRole('button', { name: 'Cancel run' })).not.toBeInTheDocument();
   }
 });
@@ -116,7 +116,7 @@ it.each(['invalid_stream', 'run_ended'] as const)('retains %s error and guidance
 
 it('retains task mismatch protection when transport has ended', async () => {
   vi.spyOn(runStream, 'useRunStream').mockReturnValue({
-    snapshot: { ...snapshot, workflow: 'case-manager' }, connection: 'ended', error: null,
+    snapshot: { ...snapshot, requestId: 'other-request' }, connection: 'ended', error: null,
   });
   render(<QuickTestPage {...props} />);
   expect(await screen.findByRole('alert')).toHaveAttribute('data-error-code', 'task_mismatch');

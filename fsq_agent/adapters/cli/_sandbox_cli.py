@@ -8,7 +8,7 @@ from pathlib import Path
 import click
 
 from fsq_agent.application import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
-from fsq_agent.application.contracts.workspace import QuickTestSandboxMount, QuickTestSandboxSpec
+from fsq_agent.application.contracts.quick_test import QuickTestSandboxMount, QuickTestSandboxSpec
 from fsq_agent.config import load_project_config
 from fsq_agent.models import ConfigurationError
 
@@ -67,7 +67,7 @@ def _start_app(app: str | None, *, base: Path) -> str | None:
 
 
 def make_sandbox_group(*, emit_terminal: Callable[..., None], emit_error: Callable[..., None]) -> click.Group:
-    """Build the Workspace-independent lifecycle commands using the host CLI's protocol."""
+    """Build lifecycle commands using the host CLI's protocol."""
 
     def run(context: click.Context, operation: Callable[[], dict]) -> None:
         try:
@@ -97,7 +97,7 @@ def make_sandbox_group(*, emit_terminal: Callable[..., None], emit_error: Callab
 
     @click.group("sandbox")
     def sandbox_group() -> None:
-        """Manage a reusable Windows Sandbox without a project Workspace."""
+        """Manage a reusable Windows Sandbox."""
 
     @sandbox_group.command()
     @click.option("--backend", type=_BACKENDS, help="Select wsb, or use windows.sandbox in fsq.yaml.")

@@ -8,28 +8,10 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from fsq_agent.config._paths import resolve_runtime_paths, resolve_workspace_runtime_paths
+from fsq_agent.config._paths import _user_config_root, resolve_runtime_paths
 from fsq_agent.config._settings import Settings
 from fsq_agent.config._user_provider import refresh_provider_settings
-from fsq_agent.config._workspace import (
-    WEB_CHANNEL_EXECUTABLE_NAMES,
-    _is_ios_app_bundle_or_ipa,
-    _is_macos_app_bundle_or_executable,
-    _parse_windows_launch_args,
-    _quick_test_workspace_snapshot,
-    load_workspace_config,
-)
-from fsq_agent.models import (
-    AndroidWorkspaceTarget,
-    ConfigurationError,
-    IOSWorkspaceTarget,
-    MacOSWorkspaceTarget,
-    WebWorkspaceTarget,
-    WindowsWorkspaceTarget,
-    WorkspaceConfig,
-    WorkspaceSettings,
-    web_executable_matches_channel,
-)
+from fsq_agent.models import ConfigurationError, web_executable_matches_channel
 
 DEFAULT_CONFIG_PATHS = (Path("config.yaml"), Path("config.yml"))
 _PLATFORM_CONFIG_FILENAMES = {
@@ -39,6 +21,45 @@ _PLATFORM_CONFIG_FILENAMES = {
     "macos": "config.macos.yaml",
     "ios": "config.ios.yaml",
 }
+
+WEB_CHANNEL_EXECUTABLE_NAMES = {
+    "chromium": {"chromium", "chromium.exe", "chromium-browser"},
+    "chrome": {"chrome", "chrome.exe", "google chrome", "google-chrome", "google-chrome-stable"},
+    "chrome-beta": {"chrome", "chrome.exe", "google chrome beta", "google-chrome-beta"},
+    "chrome-dev": {"chrome", "chrome.exe", "google chrome dev", "google-chrome-unstable"},
+    "chrome-canary": {"chrome", "chrome.exe", "google chrome canary"},
+    "msedge": {"msedge", "msedge.exe", "microsoft edge"},
+    "msedge-beta": {"msedge", "msedge.exe", "microsoft edge beta"},
+    "msedge-dev": {"msedge", "msedge.exe", "microsoft edge dev"},
+    "msedge-canary": {"msedge", "msedge.exe", "microsoft edge canary"},
+}
+
+
+def _is_macos_app_bundle_or_executable(path: Path) -> bool:
+    return (path.is_dir() and path.suffix.casefold() == ".app") or (path.is_file() and (os.name == "nt" or os.access(path, os.X_OK)))
+
+
+def _is_ios_app_bundle_or_ipa(path: Path) -> bool:
+    expanded = path.expanduser()
+    if not expanded.is_absolute() or "." in expanded.parts or ".." in expanded.parts:
+        return False
+    suffix = expanded.suffix.casefold()
+    if suffix not in {".app", ".ipa"}:
+        return False
+    current = Path(expanded.anchor)
+    try:
+        if current.is_symlink():
+            return False
+        for part in expanded.parts[1:]:
+            current /= part
+            if current.is_symlink():
+                return False
+        if suffix == ".app":
+            plist = expanded / "Info.plist"
+            return expanded.is_dir() and not plist.is_symlink() and plist.is_file() and os.access(plist, os.R_OK)
+        return expanded.is_file() and os.access(expanded, os.R_OK)
+    except OSError:
+        return False
 
 
 def _package_config_root() -> Path:
@@ -85,8 +106,16 @@ def load_settings(
     workspace: str | Path | None = None,
     user_config_root: str | Path | None = None,
 ) -> Settings:
+    settings = _load_runtime_settings(path, workspace)
+    return refresh_provider_settings(settings, user_config_root)
+
+
+def _load_runtime_settings(path: str | Path | None, workspace: str | Path | None) -> Settings:
     config_path = Path(path) if path is not None else _find_default_config()
     data = _read_yaml(config_path) if config_path else {}
+    package_preset = config_path is not None and _is_package_platform_config(config_path)
+    if package_preset:
+        _reject_preset_runtime_paths(data)
     _reject_obsolete_settings(data)
     try:
         settings = Settings.model_validate(data)
@@ -94,10 +123,9 @@ def load_settings(
         raise ConfigurationError("Invalid configuration.", context={"errors": exc.errors()}) from exc
     if workspace is not None:
         settings.workspace.root_dir = Path(workspace)
-    settings = refresh_provider_settings(settings, user_config_root)
     base_dir = config_path.parent if config_path is not None else Path.cwd()
     resolve_runtime_paths(settings, base_dir)
-    if config_path is not None and _is_package_platform_config(config_path):
+    if package_preset:
         _bind_package_skill_resources(settings)
     return settings
 
@@ -122,94 +150,30 @@ def load_platform_settings(
     platform: str,
     workspace: str | Path | None = None,
     user_config_root: str | Path | None = None,
+    *,
+    load_provider: bool = True,
+    initialize_missing: bool = True,
 ) -> Settings:
+    """Compose a package preset with optional, independently controlled Provider loading."""
     platform_id = platform.strip().lower()
     preset_path = resolve_platform_config_path(platform_id)
-    settings = load_settings(preset_path, workspace, user_config_root)
+    settings = _load_runtime_settings(preset_path, workspace)
     if settings.harness.platform != platform_id:
         raise ConfigurationError(
             "Platform configuration does not match requested platform.",
             context={"platform": platform_id, "configured_platform": settings.harness.platform},
         )
+    if load_provider:
+        return refresh_provider_settings(settings, user_config_root, initialize_missing=initialize_missing)
+    settings.agent_runtime.user_config_root = _user_config_root(user_config_root)
     return settings
 
 
-def load_workspace_platform_settings(
-    workspace: str | Path,
-    platform: str,
-    user_config_root: str | Path | None = None,
-) -> Settings:
-    platform_id = platform.strip().lower()
-    workspace_config, workspace_root, workspace_config_path = load_workspace_config(workspace, platform_id)
-    return _compose_workspace_platform_settings(workspace_config, workspace_root, workspace_config_path, user_config_root)
-
-
-def load_quick_test_workspace_settings(platform: str, target: object, user_config_root: str | Path | None = None) -> tuple[str, str, Settings]:
-    """Compose shared settings, initializing only when an initial target is supplied and the document is absent."""
-    platform_id = platform.strip().lower()
-    if platform_id not in {"android", "web", "windows", "macos", "ios"}:
-        raise ConfigurationError("Unsupported Quick Test platform.", context={"platform": platform_id})
-    config, root, path, revision = _quick_test_workspace_snapshot(platform_id, target, user_config_root)
-    if isinstance(config.target, WindowsWorkspaceTarget) and config.target.launch_args:
-        _parse_windows_launch_args(config.target.launch_args)
-    settings = _compose_workspace_platform_settings(config, root, path, user_config_root, include_target=False)
-    if isinstance(config.target, IOSWorkspaceTarget):
-        _apply_ios_signing(settings, config.target)
-    return config.name, revision, settings
-
-
-def _compose_workspace_platform_settings(
-    workspace_config: WorkspaceConfig, workspace_root: Path, workspace_config_path: Path, user_config_root: str | Path | None, *, include_target: bool = True
-) -> Settings:
-    platform_id = workspace_config.platform
-    preset_path = resolve_platform_config_path(platform_id)
-    preset_data = _read_yaml(preset_path)
-    _reject_obsolete_settings(preset_data)
-    _reject_workspace_owned_preset_settings(preset_data)
-    try:
-        settings = Settings.model_validate(preset_data)
-    except ValidationError as exc:
-        raise ConfigurationError("Invalid platform preset.", context={"errors": exc.errors()}) from exc
-    _bind_package_skill_resources(settings)
-
-    settings.workspace = WorkspaceSettings(root_dir=workspace_root, config_path=workspace_config_path)
-    settings.harness.platform = platform_id
-    target = workspace_config.target if include_target else None
-    if isinstance(target, AndroidWorkspaceTarget):
-        settings.harness.android.app_id = target.app_id
-    elif isinstance(target, WebWorkspaceTarget):
-        settings.harness.web.channel = target.browser_channel
-        settings.harness.web.browser_executable_path = target.browser_executable_path
-    elif isinstance(target, WindowsWorkspaceTarget):
-        settings.harness.windows.app_path = target.app_path
-        settings.harness.windows.window_title_re = target.window_title_re
-        settings.harness.windows.launch_args = _parse_windows_launch_args(target.launch_args) if target.launch_args else []
-    elif isinstance(target, MacOSWorkspaceTarget):
-        settings.harness.macos.bundle_id = target.bundle_id
-        settings.harness.macos.app_path = target.app_path
-    elif isinstance(target, IOSWorkspaceTarget):
-        settings.harness.ios.bundle_id = target.bundle_id
-        settings.harness.ios.app_path = target.app_path
-        _apply_ios_signing(settings, target)
-
-    settings.runtime_secrets.set_values(workspace_config.env)
-    settings = refresh_provider_settings(settings, user_config_root)
-    resolve_workspace_runtime_paths(settings, workspace_root, preset_path.parent, platform_id)
-    return settings
-
-
-def _apply_ios_signing(settings: Settings, target: IOSWorkspaceTarget) -> None:
-    ios = settings.harness.ios
-    ios.xcode_org_id = target.xcode_org_id
-    ios.xcode_signing_id = target.xcode_signing_id
-    ios.updated_wda_bundle_id = target.updated_wda_bundle_id
-
-
-def _reject_workspace_owned_preset_settings(data: dict[str, Any]) -> None:
+def _reject_preset_runtime_paths(data: dict[str, Any]) -> None:
     for key in ("workspace", "cases", "output", "runtime_secrets"):
         if key in data:
             raise ConfigurationError(
-                "Platform preset contains workspace-owned configuration.",
+                "Platform preset contains run-specific configuration.",
                 context={"config_key": key},
             )
 

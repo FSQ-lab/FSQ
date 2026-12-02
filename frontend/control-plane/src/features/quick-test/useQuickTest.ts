@@ -7,7 +7,7 @@ import type {
   QuickTestPlatformId,
   QuickTestReplayPayload,
 } from '../../api/types';
-import { useRunStream } from '../devices/hooks/useRunStream';
+import { useRunStream } from '../workbench/hooks/useRunStream';
 
 export type WindowsTargetPreset =
   | 'auto'
@@ -86,7 +86,6 @@ export function useQuickTest(active: boolean) {
     code: 'task_mismatch', message: 'The server snapshot does not match this Quick Test task.',
     action: 'Check the server task before starting another test.',
   } : null;
-  const foreign = bootstrap?.activeTask && bootstrap.activeTask.workflow !== 'quick-test' && bootstrap.busy;
   const preparationFailed = snapshot?.terminal === true && snapshot.runId === null;
   const running = Boolean(requestId) && !preparationFailed;
   const locked = starting || uncertain || running;
@@ -117,14 +116,25 @@ export function useQuickTest(active: boolean) {
       if (generation !== bootstrapGeneration.current) return;
       setBootstrap(data);
       setBootstrapError(null);
-      if (data.activeTask?.workflow === 'quick-test' && data.activeTask.requestId !== requestRef.current) {
-        if (needsTarget(data.activeTask.platform)) contextController.current?.abort();
+      const task = data.activeTask;
+      if (task && task.requestId !== requestRef.current) {
+        if (task.mode === 'strict') {
+          try {
+            // Batches reserve the same global slot but recover in Cases, not the single-Run stream.
+            await controlPlaneClient.getQuickTestReplayBatch(task.requestId);
+            return;
+          } catch (caught) {
+            if (!(caught instanceof ControlPlaneApiError) || caught.body.code !== 'batch_not_found') throw caught;
+          }
+        }
+        if (generation !== bootstrapGeneration.current || task.requestId === requestRef.current) return;
+        if (needsTarget(task.platform)) contextController.current?.abort();
         ++contextGeneration.current;
-        if (data.activeTask.platform !== 'windows') setWindowsHostReadyCache(false);
-        setRestoredRequest(data.activeTask.requestId);
-        setRequestId(data.activeTask.requestId);
-        setPlatform(data.activeTask.platform);
-        setTargetId(needsTarget(data.activeTask.platform) ? data.activeTask.targetId ?? '' : '');
+        if (task.platform !== 'windows') setWindowsHostReadyCache(false);
+        setRestoredRequest(task.requestId);
+        setRequestId(task.requestId);
+        setPlatform(task.platform);
+        setTargetId(needsTarget(task.platform) ? task.targetId ?? '' : '');
         setUncertain(false);
       } else if (explicit && !data.busy) {
         setUncertain(false);
@@ -328,7 +338,7 @@ export function useQuickTest(active: boolean) {
     comparison,
     checkingContext: Boolean(platform && (contextLoading || !context) && !contextError && !locked && active),
     deviceSelectionStatus, targetNeeded, hasDeviceSelection,
-    foreign, canStart, blockedReason, preparationFailed,
+    canStart, blockedReason, preparationFailed,
     error: identityError ?? error ?? snapshot?.error ?? bootstrapError ?? contextError ?? streamError,
     setGoal, setPlatform: (value: QuickTestPlatformId | '') => {
       if (locked || (targetNeeded && (startLock.current || value === platform))) return;

@@ -8,14 +8,14 @@ import json
 import os
 import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 
 from fsq_agent._capability_bootstrap import build_capability_registry
-from fsq_agent.case_dsl import FSQ_CASE_SUFFIX, FsqCaseLoader, FsqCaseSerializer, FsqExecutableStepAdapter
+from fsq_agent.case_dsl import FSQ_CASE_SUFFIX, FsqCaseLoader, FsqCaseSerializer, FsqExecutableStepAdapter, is_fsq_case_file
 from fsq_agent.config import load_windows_application_catalogue
 from fsq_agent.models import ConfigurationError, RunEvent, Task, TaskResult
 
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from fsq_agent.config import Settings
+    from fsq_agent.models import FsqCase
 
 RecordingStatus = Literal["recorded", "skipped", "failed"]
 _DEFAULT_PUBLICATION = object()
@@ -670,30 +671,58 @@ def _atomic_bytes(path: Path, content: bytes, *, create_only: bool = False) -> N
             temporary.unlink(missing_ok=True)
 
 
-def publish_recorded_case(*, candidate_path: Path, destination_directory: Path, platform: str, case_name: str) -> tuple[Path | None, str]:
+def publish_recorded_case(
+    *,
+    candidate_path: Path,
+    destination_directory: Path,
+    platform: str,
+    case_name: str,
+    publication_bytes: bytes | None = None,
+    expected_candidate_sha256: str | None = None,
+) -> tuple[Path | None, str]:
+    """Publish a recording, or a verified host-safe derivative of a recovered recording."""
+    recovered = publication_bytes is not None
+    if recovered != (expected_candidate_sha256 is not None):
+        raise ConfigurationError("Recovered publication requires both a candidate digest and publication bytes.")
+    if recovered and (
+        platform != "windows"
+        or candidate_path.name != f"recorded{FSQ_CASE_SUFFIX}"
+        or candidate_path.parent.parent.parts[-3:] != (".fsq", "runs", "windows")
+        or candidate_path.resolve() != candidate_path.absolute()
+        or candidate_path.is_symlink()
+    ):
+        raise ConfigurationError("Recovered recording is not a contained Windows Run candidate.")
     name = _valid_case_name(case_name)
     root = destination_directory.resolve()
     destination = root / f"{name}{FSQ_CASE_SUFFIX}"
     if destination.is_symlink() or destination.resolve().parent != root:
         raise ConfigurationError("Case publication must remain in its directory.")
     candidate_bytes = candidate_path.read_bytes()
-    case = FsqCaseLoader().load_case(candidate_path)
-    if candidate_path.read_bytes() != candidate_bytes:
-        raise ConfigurationError("Recording source changed during publication.")
+    candidate_digest = hashlib.sha256(candidate_bytes).hexdigest()
+    if recovered and candidate_digest != expected_candidate_sha256:
+        raise ConfigurationError("Recovered recording digest does not match the candidate.")
+    if not is_fsq_case_file(candidate_path):
+        raise ConfigurationError(f"FSQ case files must use the {FSQ_CASE_SUFFIX} suffix.")
+    try:
+        case = FsqCaseLoader().load_text(candidate_bytes.decode("utf-8"), candidate_path)
+    except UnicodeError as exc:
+        raise ConfigurationError("Recording is not valid UTF-8.") from exc
     if case.config.platform != platform:
         raise ConfigurationError("Case platform mismatch.")
+    mapping = _publication_mapping(candidate_path, case, recovered=recovered)
+    if publication_bytes is not None:
+        case = _recovered_publication_case(candidate_path, case, publication_bytes)
     coordinate_violations = _find_absolute_coordinate_commands(list(case.commands))
     if coordinate_violations:
-        summary_items = ", ".join(
-            f"step {item['command_index'] + 1} ({item['alias']}: {', '.join(item['fields'])})"
-            for item in coordinate_violations[:5]
-        )
+        summary_items = ", ".join(f"step {item['command_index'] + 1} ({item['alias']}: {', '.join(item['fields'])})" for item in coordinate_violations[:5])
         raise ConfigurationError(
             f"{ABSOLUTE_COORDINATE_RECORDING_MESSAGE} Detected: {summary_items}.",
             context={"code": ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE},
         )
     case = case.model_copy(update={"config": case.config.model_copy(update={"name": name})})
     content = FsqCaseSerializer(build_capability_registry(platform=platform).snapshot()).serialize(case)
+    if candidate_path.read_bytes() != candidate_bytes:
+        raise ConfigurationError("Recording source changed during publication.")
     outcome = "created"
     try:
         root.mkdir(parents=True, exist_ok=True)
@@ -708,30 +737,96 @@ def publish_recorded_case(*, candidate_path: Path, destination_directory: Path, 
                 if destination.read_bytes() != content:
                     return None, "conflict"
                 outcome = "unchanged"
-        _append_publication_lineage(candidate_path, candidate_bytes, destination, content)
+        if mapping is not None:
+            _append_publication_lineage(candidate_path, candidate_digest, destination, content, mapping)
     except OSError:
         return None, "failed"
     return destination, outcome
 
 
-def _append_publication_lineage(candidate_path, candidate_bytes, destination, content):
-    from .runs import RunLifecycleService
+def _publication_mapping(candidate_path: Path, case: FsqCase, *, recovered: bool) -> list[dict[str, Any]] | None:
+    from .runs import RunLifecycleService, load_run_metadata
 
     root = candidate_path.parent.resolve()
     recording_path = root / "recording.json"
-    if not recording_path.is_file():
-        return
-    if candidate_path.is_symlink() or recording_path.is_symlink() or candidate_path.read_bytes() != candidate_bytes:
+    if not recovered and not recording_path.is_file():
+        return None
+    if candidate_path.is_symlink() or recording_path.is_symlink():
         raise ConfigurationError("Recording source changed during publication.")
-    recording = json.loads(recording_path.read_text(encoding="utf-8"))
-    if not recording.get("source_run_id") and not recording.get("command_mapping"):
-        return
+    try:
+        recording = json.loads(recording_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigurationError("Recording manifest is unavailable or invalid.") from exc
+    if not isinstance(recording, dict):
+        raise ConfigurationError("Recording manifest is invalid.")
+    if not recovered and not recording.get("source_run_id") and not recording.get("command_mapping"):
+        return None
     mapping = recording.get("command_mapping")
-    case = FsqCaseLoader().load_text(candidate_bytes.decode("utf-8"), candidate_path)
     if recording.get("source_run_id") != root.name or not isinstance(mapping, list):
         raise ConfigurationError("Recording source identity is invalid.")
-    if mapping and [item.get("command_index") for item in mapping] != list(range(len(case.commands))):
+    if (recovered or mapping) and (
+        len(mapping) != len(case.commands) or any(not isinstance(item, dict) or type(item.get("command_index")) is not int or item["command_index"] != index for index, item in enumerate(mapping))
+    ):
         raise ConfigurationError("Recording command mapping is invalid.")
+    if recovered:
+        if any(
+            not all(isinstance(item.get(key), str) and 0 < len(item[key]) <= 2000 for key in ("source_step_id", "step_execution_id"))
+            or not isinstance(item.get("invocation_path"), list)
+            or not item["invocation_path"]
+            or any(not isinstance(part, str) or len(part) > 2000 for part in item["invocation_path"])
+            for item in mapping
+        ):
+            raise ConfigurationError("Recovered recording is missing valid command-to-execution links.")
+        facts = (recording.get("status"), recording.get("source_status"), recording.get("validation_status"), recording.get("draft"))
+        if facts[:3] != ("recorded", "success", "passed") or facts[3] is not False:
+            raise ConfigurationError("Recovered recording is not a validated passing candidate.")
+        if (root / "run.json").is_symlink() or (root / "execution-result.json").is_symlink():
+            raise ConfigurationError("Recovered Run execution facts must remain inside the Run.")
+        try:
+            metadata = load_run_metadata(root)
+            frozen = RunLifecycleService.load_result(root)
+        except (OSError, ValueError) as exc:
+            raise ConfigurationError("Recovered Run execution facts are unavailable or invalid.") from exc
+        expected = (root.name, case.config.platform, "explore", "success")
+        if (
+            (metadata.run_id, metadata.platform, metadata.mode, metadata.status) != expected
+            or (frozen.run_id, frozen.platform, frozen.mode, frozen.outcome) != expected
+            or metadata.source.kind != "goal"
+            or metadata.execution_result != "execution-result.json"
+            or metadata.artifacts.candidate_case != candidate_path.name
+        ):
+            raise ConfigurationError("Recovered recording is not bound to a passing Explore Run.")
+        steps = {step_id: step for step in frozen.steps if isinstance((step_id := step.get("step_execution_id") or step.get("step_id")), str)}
+        for item in mapping:
+            step = steps.get(item["step_execution_id"])
+            if step is None or step.get("source_step_id") != item["source_step_id"] or step.get("invocation_path") != item["invocation_path"]:
+                raise ConfigurationError("Recovered recording command links do not match the frozen execution.")
+        mapping = [{key: item[key] for key in ("command_index", "source_step_id", "step_execution_id", "invocation_path")} for item in mapping]
+    if (root / "saved-cases").is_symlink() or (root / "lineage.jsonl").is_symlink():
+        raise ConfigurationError("Saved Case provenance must remain inside its Run.")
+    return mapping
+
+
+def _recovered_publication_case(candidate_path: Path, candidate: FsqCase, content: bytes) -> FsqCase:
+    try:
+        published = FsqCaseLoader().load_text(content.decode("utf-8"), candidate_path)
+    except UnicodeError as exc:
+        raise ConfigurationError("Recovered publication is not valid UTF-8.") from exc
+    config = candidate.config
+    app_id = config.app_id
+    if app_id and (PureWindowsPath(app_id).drive or "\\" in app_id or "/" in app_id):
+        config = config.model_copy(update={"app_id": None})
+    expected = yaml.safe_dump({"config": config.model_dump(mode="json"), "commands": candidate.commands}, sort_keys=True)
+    actual = yaml.safe_dump({"config": published.config.model_dump(mode="json"), "commands": published.commands}, sort_keys=True)
+    if expected != actual:
+        raise ConfigurationError("Recovered publication may only remove a Sandbox application path; it cannot change the Case commands or other metadata.")
+    return published
+
+
+def _append_publication_lineage(candidate_path: Path, candidate_digest: str, destination: Path, content: bytes, mapping: list[dict[str, Any]]) -> None:
+    from .runs import RunLifecycleService
+
+    root = candidate_path.parent.resolve()
     digest = hashlib.sha256(content).hexdigest()
     snapshot_dir = root / "saved-cases"
     if snapshot_dir.is_symlink():
@@ -750,7 +845,7 @@ def _append_publication_lineage(candidate_path, candidate_bytes, destination, co
         {
             "kind": "recording",
             "originating_run_id": root.name,
-            "candidate_digest": hashlib.sha256(candidate_bytes).hexdigest(),
+            "candidate_digest": candidate_digest,
             "candidate_path": candidate_path.name,
             "case_digest": digest,
             "saved_case_path": destination.name,

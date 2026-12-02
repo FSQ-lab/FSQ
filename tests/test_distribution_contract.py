@@ -381,13 +381,10 @@ def test_bilingual_readmes_present_two_complete_quick_start_paths() -> None:
             assert re.search(rf"\[[^\]]+\]\(docs/{re.escape(guide_name)}#{anchor}\)", quick_start)
         assert "python -m pip install --upgrade fsq-agent" in quick_start
         assert "fsq ui" in quick_start
-        assert all(marker in quick_start for marker in ("Quick Test", "Settings", "Provider", "Web"))
+        assert all(marker in quick_start for marker in ("fsq case create", "Create / Run", "Settings", "Provider", "Web"))
         assert re.search(r"model|模型", quick_start, re.IGNORECASE)
         assert re.search(r"reload|重新加载", quick_start, re.IGNORECASE)
         assert re.search(r"never[^\n]*chat|不要[^\n]*聊天", quick_start, re.IGNORECASE)
-        normalized = " ".join(quick_start.split())
-        assert re.search(r"without manual[^.]*Workspace|无需手动[^。]*Workspace", normalized)
-        assert re.search(r"neither[^.]*formal Case|不保存正式 Case", normalized)
 
         guide = (ROOT / "docs" / guide_name).read_text(encoding="utf-8")
         first_goal_heading = "## Complete first test" if name == "README.md" else "## 完整首次测试"
@@ -422,24 +419,20 @@ def test_bilingual_getting_started_guides_follow_the_guided_skill_protocol() -> 
             "getting-started.md",
             "## Review results before choosing advanced workflows",
             "## Provider-free Web troubleshooting fallback",
-            "No registered project Workspace, manual project initialization, or project Doctor is required",
-            "authorizes one normal Quick Test without another FSQ-layer run confirmation",
-            "never automatically resubmits",
-            "Only your explicit confirmation after that disclosure",
+            "No project registration or platform initialization is needed",
+            "does not retry missing or uncertain outcomes",
             "not the primary experience or a prerequisite",
         ),
         (
             "getting-started.zh-CN.md",
             "## 检查结果\uff0c再选择进阶操作",
             "## 无需 Provider 的 Web 故障排查后备流程",
-            "无需注册或初始化项目 Workspace\uff0c也无需先运行项目 Doctor",
-            "授权一次正常 Quick Test\uff0c无需另一层 FSQ 执行确认",
-            "不会自动重提",
-            "你明确确认后才执行一次 Strict Replay",
+            "无需注册项目或初始化平台",
+            "执行结果未知时不重提",
             "不是主要体验\uff0c也不是用户 Goal 的前置步骤",
         ),
     )
-    for name, review_heading, fallback_heading, no_project_setup, one_request, no_retry, replay_confirmation, fallback_boundary in contracts:
+    for name, review_heading, fallback_heading, no_project_setup, no_retry, fallback_boundary in contracts:
         guide = (ROOT / "docs" / name).read_text(encoding="utf-8")
         first_use = guide[: guide.index(review_heading)]
         assert "~/.fsq/quick-test/" in first_use
@@ -447,42 +440,23 @@ def test_bilingual_getting_started_guides_follow_the_guided_skill_protocol() -> 
         assert "<project-root>/fsq_workspace" not in first_use
         agent = _markdown_section(guide, "## Coding Agent")
         assert agent.index("fsq init --agent skill") < agent.index(".agents/skills/fsq/")
-        assert agent.index("quick-test context") < agent.index("quick-test run")
-        assert one_request in agent
+        assert agent.index("fsq doctor") < agent.index("JSONL")
         assert no_retry in agent
-        assert all(marker in agent for marker in ("JSONL", "Settings", "Provider"))
-        assert "case create" not in agent
-        assert "case test" not in agent
-        if name == "getting-started.md":
-            assert all(
-                marker in agent
-                for marker in (
-                    "Never put keys, tokens, or secrets in chat",
-                    "failure, timeout, interruption, lost output, or malformed output",
-                    "authoritative execution status",
-                    "whole-goal verification",
-                )
-            )
-        else:
-            assert all(marker in agent for marker in ("不要将 Key、token 或 secret 放进聊天", "失败、超时、中断、输出丢失或格式错误", "权威执行状态", "整体验证结论"))
+        assert all(marker in agent for marker in ("fsq case create", "save_case: false", "Settings", "Provider"))
         ui = _markdown_section(guide, "## FSQ UI")
-        assert all(marker in ui for marker in ("python -m pip install --upgrade fsq-agent", "fsq ui", "Quick Test", "Settings", "Start Quick Test", "Open report"))
+        assert all(marker in ui for marker in ("python -m pip install --upgrade fsq-agent", "fsq ui", "Create / Run", "Settings", "Open report"))
         advanced = _markdown_section(guide, review_heading)
-        assert "FSQ Case Manager" in advanced
-        assert "Doctor" in advanced
-        assert replay_confirmation in advanced
+        assert all(marker in advanced for marker in ("fsq case test", "fsq case format --check", "**Cases**", "**Runs**"))
         fallback = " ".join(_markdown_section(guide, fallback_heading).split())
         assert "assets/getting-started.web.fsq.yaml" in fallback
         assert fallback_boundary in fallback
-        assert guide.index(review_heading) < guide.index(fallback_heading) < guide.index("case create")
+        assert "fsq quick-test" not in guide
 
 
 def test_changelog_keeps_released_skill_behavior_historical() -> None:
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    unreleased = changelog[changelog.index("## [Unreleased]") : changelog.index("## [0.1.6]")]
     release_015 = changelog[changelog.index("## [0.1.5]") : changelog.index("## [0.1.0]")]
 
-    assert "platform-neutral AI testing workflow" in unreleased
     assert ("Package-owned, host-neutral FSQ Agent Skill onboarding for a provider-free Web Strict self-check and exact Run handoff to the local Control Plane.") in release_015
     assert "platform-neutral guided AI testing workflow" not in release_015
 
@@ -573,16 +547,7 @@ def test_readme_uses_current_installation_and_cli_contract(name: str, quick_head
     for pattern in safety_patterns:
         assert re.search(pattern, safety_text, re.IGNORECASE), (name, pattern)
     advanced = " ".join(_markdown_section(readme, advanced_heading).split())
-    assert "FSQ Case Manager" in advanced
-    assert "Strict Replay" in advanced
-    if name == "README.md":
-        assert re.search(r"Case[^.]*conditional|(?:run|Run).*may.*Case", advanced)
-        assert re.search(r"(?:separat|independent)[^.]*Strict Replay", advanced, re.IGNORECASE)
-        assert re.search(r"Quick Test (?:never|does not)[^.]*automatic", advanced, re.IGNORECASE)
-    else:
-        assert re.search(r"Run[^\n]*可能[^\n]*Case", advanced)
-        assert re.search(r"(?:独立|单独)[^\n]*Strict Replay", advanced)
-        assert re.search(r"Quick Test\s*不(?:会)?自动[^。\uff1b;]*重放", advanced)
+    assert all(marker in advanced for marker in ("fsq case create", "fsq case test", "**Cases**", "**Runs**", "#managed-windows-sandbox"))
     assert readme.index(quick_heading) < readme.index(advanced_heading) < readme.index(feedback_heading)
     assert "https://github.com/FSQ-lab/FSQ/issues/new/choose" in _markdown_section(readme, feedback_heading)
     for link in (
@@ -602,6 +567,9 @@ def test_readme_uses_current_installation_and_cli_contract(name: str, quick_head
         "fsq-agent report",
         "fsq-agent playground",
         "init --name",
+        "init --platform",
+        "fsq quick-test",
+        "FSQ Case Manager",
         "fsq-agent[web]",
         "fsq-agent[android]",
         "fsq-agent[windows]",

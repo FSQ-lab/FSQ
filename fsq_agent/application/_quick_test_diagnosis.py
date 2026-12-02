@@ -7,8 +7,8 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from fsq_agent.application._result_summary import _safe_encoded_values, _safe_text
+from fsq_agent.application.contracts.quick_test import QuickTestDiagnosis, QuickTestDiagnosisStage
 from fsq_agent.application.contracts.shared import ApplicationError, ApplicationErrorCode
-from fsq_agent.application.contracts.workspace import QuickTestDiagnosis, QuickTestDiagnosisStage
 from fsq_agent.execution import RunLifecycleService
 
 if TYPE_CHECKING:

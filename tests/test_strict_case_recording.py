@@ -17,6 +17,82 @@ def _write_event(path: Path, event: RunEvent) -> None:
         handle.write(event.model_dump_json() + "\n")
 
 
+@pytest.mark.parametrize("defect", [None, "digest", "command", "header", "manifest", "link", "unsanitized"])
+def test_recovered_publication_binds_saved_bytes_to_original_run(tmp_path, defect):
+    import hashlib
+
+    from fsq_agent.execution import RunLifecycleService, RunSource, allocate_run, publish_recorded_case
+    from fsq_agent.models import EvidenceBundle, RunnerStepResult
+
+    root = tmp_path / "quick-test"
+    run = allocate_run(workspace=root, workspace_name="quick-test", platform="windows", source_id="fixture", mode="explore", source=RunSource(kind="goal", goal_summary="Verify the fixture"))
+    run_dir = root / ".fsq/runs/windows" / run.run_id
+    candidate = run_dir / "recorded.fsq.yaml"
+    common_header = b"schemaVersion: fsq.ai-test/v1\nname: original\nplatform: windows\n"
+    commands = b"---\n- waitMs:\n    duration_ms: 1\n"
+    original = common_header + b"appId: 'C:\\fsq_app\\fixture.exe'\n" + commands
+    candidate.write_bytes(original)
+    mapping = [{"command_index": 0, "source_step_id": "source-step", "step_execution_id": "execution-step", "invocation_path": ["root", "0"]}]
+    recording = run_dir / "recording.json"
+    recording.write_text(
+        json.dumps(
+            {
+                "status": "recorded",
+                "validation_status": "failed" if defect == "manifest" else "passed",
+                "draft": False,
+                "source_run_id": run.run_id,
+                "source_status": "success",
+                "command_mapping": mapping,
+            }
+        ),
+        encoding="utf-8",
+    )
+    lifecycle = RunLifecycleService()
+    step = RunnerStepResult(
+        step_id="execution-step", source_step_id="other-step" if defect == "link" else "source-step", step_execution_id="execution-step", invocation_path=("root", "0"), status="passed"
+    )
+    frozen = lifecycle.freeze(
+        run_dir,
+        run,
+        bundle=EvidenceBundle(bundle_id="fixture", run_id=run.run_id, completeness="complete", steps=[step]),
+        verification=VerificationResult(status="success", summary="Passed"),
+    )
+    lifecycle.finalize(run_dir, run, execution_result=frozen)
+    output = tmp_path / "project" / "fsq-tests" / "windows"
+    source_digest = hashlib.sha256(original).hexdigest()
+    sanitized = common_header + commands
+    if defect == "command":
+        sanitized = sanitized.replace(b"duration_ms: 1", b"duration_ms: 2")
+    elif defect == "header":
+        sanitized = sanitized.replace(b"name: original", b"name: changed")
+    elif defect == "unsanitized":
+        sanitized = original
+    kwargs = {
+        "platform": "windows",
+        "case_name": "published",
+        "candidate_path": candidate,
+        "destination_directory": output,
+        "publication_bytes": sanitized,
+        "expected_candidate_sha256": ("0" * 64 if defect == "digest" else source_digest),
+    }
+    if defect is not None:
+        with pytest.raises(ConfigurationError):
+            publish_recorded_case(**kwargs)
+        assert not output.exists()
+        assert not (run_dir / "saved-cases").exists()
+    else:
+        path, outcome = publish_recorded_case(**kwargs)
+        assert outcome == "created"
+        content = path.read_bytes()
+        assert b"fsq_app" not in content
+        relation = json.loads((run_dir / "lineage.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        assert relation["candidate_digest"] == source_digest
+        assert relation["case_digest"] == hashlib.sha256(content).hexdigest()
+        assert relation["command_mapping"] == mapping
+        assert (run_dir / relation["saved_snapshot_path"]).read_bytes() == content
+    assert candidate.read_bytes() == original
+
+
 def test_renamed_save_retains_both_digests_outside_candidate_yaml(tmp_path):
     import hashlib
 
@@ -727,13 +803,13 @@ def test_publish_recorded_case_rejects_candidate_containing_absolute_point(tmp_p
 
     candidate = tmp_path / "recorded.fsq.yaml"
     candidate.write_text(
-        "schemaVersion: fsq.ai-test/v1\nname: bad-point\ndescription: bad\nplatform: windows\n---\n"
-        "- clickOn:\n    target: Settings\n    point:\n      x: 1383\n      y: 773\n",
+        "schemaVersion: fsq.ai-test/v1\nname: bad-point\ndescription: bad\nplatform: windows\n---\n- clickOn:\n    target: Settings\n    point:\n      x: 1383\n      y: 773\n",
         encoding="utf-8",
     )
     with pytest.raises(ConfigurationError) as exc:
         publish_recorded_case(candidate_path=candidate, destination_directory=tmp_path / "out", platform="windows", case_name="edge-about")
     assert (exc.value.context or {}).get("code") == "recording.absolute_coordinates_unsupported"
+
 
 def test_record_dynamic_goal_publishes_validated_case_to_platform_cases_dir(tmp_path: Path) -> None:
     run_dir, task, result, settings = _recordable_web_run(tmp_path)

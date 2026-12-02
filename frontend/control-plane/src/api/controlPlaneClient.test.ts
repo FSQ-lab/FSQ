@@ -2,37 +2,11 @@ import { controlPlaneClient, ControlPlaneApiError, validateRunSnapshot } from '.
 
 afterEach(() => vi.restoreAllMocks());
 
-it('sends Android device binding in POST body, never in a URL',async()=>{
-  const ok={status:'ready',message:'Ready',action:''};
-  const payload={workspaceName:'mobile',platformId:'android',targetId:'device-2',workspace:ok,platform:ok,provider:ok,target:ok,strict:ok,prerequisites:[],commands:{caseCreate:ok,caseTest:ok},checkedAt:'2026-09-08T00:00:00Z'};
-  const fetch=vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response(JSON.stringify(payload),{status:200}));
-  expect((await controlPlaneClient.readiness('mobile','android',undefined,'device-2')).targetId).toBe('device-2');
-  expect(String(fetch.mock.calls[0][0])).not.toContain('device-2');
-  expect(fetch.mock.calls[0][1]?.method).toBe('POST');
-  expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toEqual({workspaceName:'mobile',platform:'android',targetId:'device-2'});
-  fetch.mockResolvedValue(new Response(JSON.stringify({...payload,targetId:undefined}),{status:200}));
-  await expect(controlPlaneClient.readiness('mobile','android')).rejects.toMatchObject({body:{code:'invalid_response'}});
-});
-
-it('validates macOS diagnostic records including commands and verdicts',async()=>{
-  const ok={status:'ready',message:'Ready',action:''};
-  const cmd='python -c "from appium_connect_agent.contracts import LocalSettings; from appium_connect_agent.runtime import Runtime; Runtime(LocalSettings()).ensure_managed_driver(\'mac2\')"';
-  const payload={workspaceName:'mobile',platformId:'macos',workspace:ok,platform:ok,provider:ok,target:ok,strict:ok,prerequisites:[{identifier:'appium_connect_runtime',status:'unavailable',message:'Missing',action:'Install',commands:[cmd]}],commands:{caseCreate:ok,caseTest:ok},checkedAt:'2026-09-07T00:00:00Z'};
-  const fetch=vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response(JSON.stringify(payload),{status:200}));
-  expect((await controlPlaneClient.readiness('mobile','macos')).prerequisites?.[0].commands).toEqual([cmd]);
-  fetch.mockResolvedValue(new Response(JSON.stringify({...payload,commands:undefined}),{status:200}));
-  await expect(controlPlaneClient.readiness('mobile','macos')).rejects.toMatchObject({body:{code:'invalid_response'}});
-});
-
 it.each([
-  ['history', () => controlPlaneClient.history('mobile')],
-  ['report', () => controlPlaneClient.runReport('mobile', 'web', 'run-1')],
-  ['report export', () => controlPlaneClient.exportReport('mobile', 'web', 'run-1', 'html')],
+  ['history', () => controlPlaneClient.history()],
+  ['report', () => controlPlaneClient.runReport('web', 'run-1')],
+  ['report export', () => controlPlaneClient.exportReport('web', 'run-1', 'html')],
   ['bootstrap', () => controlPlaneClient.bootstrap()],
-  ['readiness', () => controlPlaneClient.readiness('mobile', 'web')],
-  ['targets', () => controlPlaneClient.targets('mobile', 'web')],
-  ['cases', () => controlPlaneClient.cases('mobile', 'web')],
-  ['start', () => controlPlaneClient.startRun({ mode: 'explore', workspaceName: 'mobile', platform: 'web', targetId: 'chrome', goal: 'Verify' })],
   ['cancel', () => controlPlaneClient.cancelRun('request-1')],
   ['snapshot', () => controlPlaneClient.runSnapshot('request-1')],
   ['ui snapshot', () => controlPlaneClient.uiSnapshot('request-1')],
@@ -51,15 +25,6 @@ it.each([
   ['GitHub model save', () => controlPlaneClient.saveGithubModel('auth-1', 'gpt-5')],
   ['GitHub device-flow cancellation', () => controlPlaneClient.cancelGithubDeviceFlow('auth-1')],
   ['connection test', () => controlPlaneClient.testConnection()],
-  ['workspace registry', () => controlPlaneClient.workspaces()],
-  ['workspace detail', () => controlPlaneClient.workspace('mobile')],
-  ['workspace platform detail', () => controlPlaneClient.workspacePlatform('mobile', 'android')],
-  ['workspace parent directory picker', () => controlPlaneClient.pickWorkspaceParentDirectory()],
-  ['workspace create', () => controlPlaneClient.createWorkspace({ name: 'mobile', selectedPath: 'C:\\projects', platforms: [{ platform: 'android', target: { appId: 'com.example' }, env: {} }] })],
-  ['workspace platform add', () => controlPlaneClient.addWorkspacePlatform('mobile', { platform: 'android', target: { appId: 'com.example' }, env: {} })],
-  ['workspace platform update', () => controlPlaneClient.updateWorkspacePlatform('mobile', 'android', { target: { appId: 'com.example' }, env: {}, expectedRevision: 'sha256:old' })],
-  ['workspace entries', () => controlPlaneClient.workspaceEntries('mobile', 'cases')],
-  ['workspace file', () => controlPlaneClient.workspaceFile('mobile', 'knowledge/project.md')],
 ])('rejects a malformed successful %s response', async (_name, request) => {
   vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({}), {
     status: 200,
@@ -68,22 +33,6 @@ it.each([
 
   await expect(request()).rejects.toMatchObject({
     status: 200,
-    body: expect.objectContaining({ code: 'invalid_response' }),
-  });
-});
-
-it('rejects environment values in the workspace registry projection', async () => {
-  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
-    workspaces: [{
-      name: 'mobile', rootPath: 'C:\\projects\\mobile', status: 'available', message: 'Available.',
-      platforms: [{
-        platform: 'android', configPath: 'C:\\projects\\mobile\\.fsq\\config\\config.android.yaml',
-        status: 'available', message: 'Available.', env: { SECRET: 'must-not-enter-navigation-state' },
-      }],
-    }],
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-
-  await expect(controlPlaneClient.workspaces()).rejects.toMatchObject({
     body: expect.objectContaining({ code: 'invalid_response' }),
   });
 });
@@ -133,66 +82,6 @@ it('uses saved-session GitHub model endpoints and validates their secret-free sh
     expect(fetch).toHaveBeenNthCalledWith(2, '/api/control-plane/config/github/model', expect.objectContaining({ method: 'PUT', body: '{"modelName":"gpt-5.2"}' }));
 });
 
-it('accepts unavailable workspace platforms without optional macOS diagnostic flags', async () => {
-  const payload = {
-    workspaces: [
-      {
-        name: 'ready-web', rootPath: '/projects/ready-web', status: 'available', message: 'Workspace is available.',
-        platforms: [{
-          platform: 'web', configPath: '/projects/ready-web/.fsq/config/config.web.yaml',
-          status: 'available', message: 'Platform configuration is available.',
-        }],
-      },
-      {
-        name: 'broken-mac', rootPath: '/projects/broken-mac', status: 'unavailable',
-        message: 'No valid platform configuration is available.', action: 'Add or repair a supported platform configuration.',
-        platforms: [{
-          platform: 'macos', configPath: '/projects/broken-mac/.fsq/config/config.macos.yaml',
-          status: 'unavailable', message: 'Platform configuration is unavailable.', action: 'Repair config.macos.yaml manually.',
-        }],
-      },
-    ],
-  };
-  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(payload), {
-    status: 200, headers: { 'Content-Type': 'application/json' },
-  }));
-
-  await expect(controlPlaneClient.workspaces()).resolves.toEqual(payload);
-});
-
-it('encodes explicit workspace and platform identity in Devices discovery requests', async () => {
-  const ready = { status: 'ready', message: 'Ready.', action: '' };
-  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
-    workspaceName: 'mobile main', platformId: 'web', workspace: ready, platform: ready,
-    provider: ready, target: ready, strict: ready,
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-
-  await expect(controlPlaneClient.readiness('mobile main', 'web')).resolves.toMatchObject({
-    workspaceName: 'mobile main', platformId: 'web',
-  });
-  expect(fetch).toHaveBeenCalledWith(
-    '/api/control-plane/readiness?workspace=mobile%20main&platform=web',
-    expect.objectContaining({ headers: expect.objectContaining({ 'Content-Type': 'application/json' }) }),
-  );
-});
-
-it('encodes workspace names and file paths in client requests', async () => {
-  const workspaceFile = {
-    path: 'knowledge/project notes.md', name: 'project notes.md', mediaType: 'text/markdown', presentation: 'markdown',
-    size: 4, lineCount: 1, modifiedTime: '2030-01-01T00:00:00Z', content: 'test',
-  };
-  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(workspaceFile), {
-    status: 200, headers: { 'Content-Type': 'application/json' },
-  }));
-
-  await controlPlaneClient.workspaceFile('mobile main', 'knowledge/project notes.md');
-
-  expect(fetch).toHaveBeenCalledWith(
-    '/api/control-plane/workspaces/mobile%20main/file?path=knowledge%2Fproject%20notes.md',
-    expect.objectContaining({ headers: expect.objectContaining({ 'Content-Type': 'application/json' }) }),
-  );
-});
-
 it.each([
   ['GitHub device-flow start', () => controlPlaneClient.startGithubDeviceFlow(), '/api/control-plane/config/github/device-flow', 'POST'],
   ['GitHub model retry', () => controlPlaneClient.retryGithubModels('auth-1'), '/api/control-plane/config/github/device-flow/auth-1/models', 'POST'],
@@ -211,36 +100,6 @@ it.each([
     expect.objectContaining({ method: expectedMethod }),
   );
   expect(fetch.mock.calls[0][1]).not.toHaveProperty('body');
-});
-
-it('sends the confirmed Save yaml case name without a suffix', async () => {
-  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
-    savedPath: 'checkout-flow.fsq.yaml', outcome: 'created', draft: false,
-    message: 'Saved YAML to cases/web/checkout-flow.fsq.yaml.',
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-
-  await expect(controlPlaneClient.saveYaml('request-1', { caseName: 'checkout-flow' })).resolves.toEqual({
-    savedPath: 'checkout-flow.fsq.yaml', outcome: 'created', draft: false,
-    message: 'Saved YAML to cases/web/checkout-flow.fsq.yaml.',
-  });
-  expect(fetch).toHaveBeenCalledWith(
-    '/api/control-plane/runs/request-1/save-yaml',
-    expect.objectContaining({ method: 'POST', body: JSON.stringify({ caseName: 'checkout-flow' }) }),
-  );
-});
-
-it('accepts selected and cancelled workspace directory responses', async () => {
-  const fetch = vi.spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(new Response(JSON.stringify({ status: 'selected', selectedPath: 'C:\\projects', isEmpty: false }), {
-      status: 200, headers: { 'Content-Type': 'application/json' },
-    }))
-    .mockResolvedValueOnce(new Response(JSON.stringify({ status: 'cancelled' }), {
-      status: 200, headers: { 'Content-Type': 'application/json' },
-    }));
-
-  await expect(controlPlaneClient.pickWorkspaceParentDirectory()).resolves.toEqual({ status: 'selected', selectedPath: 'C:\\projects', isEmpty: false });
-  await expect(controlPlaneClient.pickWorkspaceParentDirectory()).resolves.toEqual({ status: 'cancelled' });
-  expect(fetch).toHaveBeenNthCalledWith(1, '/api/control-plane/workspaces/pick-parent-directory', expect.objectContaining({ method: 'POST', body: '{}' }));
 });
 
 it('requires step artifacts to contain readable content or an item error', async () => {
@@ -376,24 +235,24 @@ it('rejects malformed stream snapshots and non-image screen responses', async ()
 });
 
 it('rejects rendered history fields with invalid types', async () => {
-  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ workspace: 'demo', platforms: ['web'], filters: {}, matched_count: 1, returned_count: 1, truncated: false, warnings: [], runs: [{ run_id: 'r1', platform: 'web', status: 'success', started_at: { unsafe: 'object' }, warnings: [] }] })));
-  await expect(controlPlaneClient.history('demo')).rejects.toMatchObject({ body: { code: 'invalid_response' } });
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ platforms: ['web'], filters: {}, matched_count: 1, returned_count: 1, truncated: false, warnings: [], runs: [{ run_id: 'r1', platform: 'web', status: 'success', started_at: { unsafe: 'object' }, warnings: [] }] })));
+  await expect(controlPlaneClient.history()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
 });
 
 it('rejects another Run or format in a successful export response', async () => {
-  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ run_id: 'other', platform: 'android', export_id: 'e1', format: 'json', files: [{ file_id: 'report', name: 'report.json', mime_type: 'application/json', size_bytes: 3, download_url: '/api/control-plane/history/android/other/exports/e1/files/report?workspace=another' }], warnings: [] })));
-  await expect(controlPlaneClient.exportReport('demo', 'web', 'r1', 'html')).rejects.toMatchObject({ body: { code: 'invalid_response' } });
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ run_id: 'other', platform: 'android', export_id: 'e1', format: 'json', files: [{ file_id: 'report', name: 'report.json', mime_type: 'application/json', size_bytes: 3, download_url: '/api/control-plane/history/android/other/exports/e1/files/report' }], warnings: [] })));
+  await expect(controlPlaneClient.exportReport('web', 'r1', 'html')).rejects.toMatchObject({ body: { code: 'invalid_response' } });
 });
 
 it('accepts unknown historical status and completed tool transport facts', async () => {
-  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({ workspace: 'demo', platforms: ['web'], filters: {}, matched_count: 1, returned_count: 1, truncated: false, warnings: [], runs: [{ run_id: 'history', platform: 'web', status: null, started_at: null, mode: null, warnings: [] }] })));
-  expect((await controlPlaneClient.history('demo')).runs[0].status).toBeNull();
+  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({ platforms: ['web'], filters: {}, matched_count: 1, returned_count: 1, truncated: false, warnings: [], runs: [{ run_id: 'history', platform: 'web', status: null, started_at: null, mode: null, warnings: [] }] })));
+  expect((await controlPlaneClient.history()).runs[0].status).toBeNull();
   const report = { schema_version: 'fsq.report/v1', run: { run_id: 'r1', platform: 'web', gate: { status: 'incomplete', reasons: [] } }, source: {}, execution: { outcome: 'inconclusive' }, verification: { status: 'unknown' }, evidence: { status: 'unavailable' }, processing: {}, steps: [], artifacts: [], metrics: {}, lineage: {}, comparison: {}, warnings: [], logs: [], tool_calls: [{ status: 'completed', tool_name: 'read_file', tool_origin: 'agent_tool' }] };
-  vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ workspace: 'demo', run_id: 'r1', platform: 'web', report, warnings: [] })));
-  expect((await controlPlaneClient.runReport('demo', 'web', 'r1')).report.tool_calls[0].status).toBe('completed');
+  vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ run_id: 'r1', platform: 'web', report, warnings: [] })));
+  expect((await controlPlaneClient.runReport('web', 'r1')).report.tool_calls[0].status).toBe('completed');
 });
 
 it('accepts backend recording warning with nullable live timestamp', () => {
-  const value={requestId:'r',runId:'run',workspaceName:'w',platform:'web',targetId:'chrome',mode:'explore',status:'failed',source:{goal:'g'},startedAt:'2026-09-08T00:00:00Z',completedAt:null,cancelRequested:false,events:[{sequence:1,time:null,phase:'finalizing',label:'Dynamic recording',status:'failed',message:'Recording unavailable'}],activeStep:null,result:null,summary:'failed',screenshotRevision:0,uiSnapshotRevision:0,evidenceAvailable:false,reportAvailable:false,terminal:true};
-  expect(validateRunSnapshot({ ...value, workflow: 'case-manager', application: null, platformRevision: null }).events[0].time).toBeNull();
+  const value={requestId:'r',runId:'run',platform:'web',targetId:'chrome',mode:'explore',status:'failed',source:{goal:'g'},startedAt:'2026-09-08T00:00:00Z',completedAt:null,cancelRequested:false,events:[{sequence:1,time:null,phase:'finalizing',label:'Dynamic recording',status:'failed',message:'Recording unavailable'}],activeStep:null,result:null,summary:'failed',screenshotRevision:0,uiSnapshotRevision:0,evidenceAvailable:false,reportAvailable:false,terminal:true};
+  expect(validateRunSnapshot({ ...value, workflow: 'quick-test', application: null }).events[0].time).toBeNull();
 });

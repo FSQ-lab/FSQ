@@ -7,7 +7,7 @@ import { QuickTestPage } from './QuickTestPage';
 import { useQuickTest } from './useQuickTest';
 
 const stream = vi.hoisted(() => ({ snapshot: null as RunSnapshot | null }));
-vi.mock('../devices/hooks/useRunStream', () => ({
+vi.mock('../workbench/hooks/useRunStream', () => ({
   useRunStream: () => ({ snapshot: stream.snapshot, connection: 'idle', error: null }),
 }));
 
@@ -239,7 +239,7 @@ it.each(['preparing', 'running'] as const)('gives a restored %s task priority ov
   vi.mocked(controlPlaneClient.bootstrap).mockReturnValueOnce(restore.promise);
   act(() => hook.result.current.refresh());
   await act(async () => {
-    restore.resolve({ ...bootstrap, busy: true, activeTask: { requestId: 'restored', workflow: 'quick-test', platform: 'android', targetId: 'frozen', status, runId: status === 'running' ? 'r1' : null, workspaceName: null, mode: 'explore', application: null, platformRevision: null } });
+    restore.resolve({ ...bootstrap, busy: true, activeTask: { requestId: 'restored', workflow: 'quick-test', platform: 'android', targetId: 'frozen', status, runId: status === 'running' ? 'r1' : null, mode: 'explore', application: null } });
     discovery.resolve(context([phone('one')]));
   });
   expect(hook.result.current.targetId).toBe('frozen');
@@ -271,7 +271,7 @@ it.each(['accepted', 'unknown'] as const)('locks Android intent during a pending
 
 it('renders automatic selection, explicit clearing and retained missing identity in the existing Device control', async () => {
   const user = userEvent.setup();
-  render(<QuickTestPage active onCaseManager={vi.fn()} onOpenReport={vi.fn()} />);
+  render(<QuickTestPage active />);
   await screen.findByRole('option', { name: 'Android' });
   await user.selectOptions(screen.getByLabelText('Platform'), 'android');
   const device = screen.getByRole('combobox', { name: 'Device' });
@@ -307,7 +307,7 @@ it.each([
     return new Response(JSON.stringify(context(inventory, target ?? undefined)));
   });
   const user = userEvent.setup();
-  render(<QuickTestPage active onCaseManager={vi.fn()} onOpenReport={vi.fn()} />);
+  render(<QuickTestPage active />);
   await screen.findByRole('option', { name: 'Android' });
   await user.selectOptions(screen.getByLabelText('Platform'), 'android');
   await screen.findByText('The Control Plane server returned an invalid response.');
@@ -455,8 +455,8 @@ it.each(takeoverResponses)('F004: Android restore wins over same-batch late $pla
   const restore = deferred<BootstrapResponse>();
   const task: RunSnapshot = {
     requestId: 'restored-android', workflow: 'quick-test', platform: 'android', targetId: 'frozen',
-    workspaceName: 'quick-test', runId: 'restored-run', mode: 'explore', status: 'running',
-    application: null, platformRevision: null, source: { goal: 'Verify the restored goal' },
+    runId: 'restored-run', mode: 'explore', status: 'running',
+    application: null, source: { goal: 'Verify the restored goal' },
     startedAt: '', completedAt: null, cancelRequested: false, events: [], activeStep: null,
     result: null, summary: 'Running', screenshotRevision: 0, uiSnapshotRevision: 0,
     evidenceAvailable: false, reportAvailable: false, terminal: false, error: null,

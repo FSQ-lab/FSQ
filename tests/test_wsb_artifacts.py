@@ -1,0 +1,186 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+import yaml
+
+from fsq_agent.adapters.cli import _wsb_artifacts as artifacts
+from fsq_agent.adapters.cli._windows_sandbox import _copy_run_artifact
+
+
+def _link(path: Path, target: Path) -> None:
+    try:
+        path.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError as exc:
+        if os.name != "nt" or exc.winerror != 1314:
+            raise
+        pytest.skip("Creating symlinks requires Developer Mode or elevated privileges")
+
+
+def _case(path: Path, *hooks: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    metadata = {"schemaVersion": "fsq.ai-test/v1", "platform": "windows", "name": path.stem, "onCaseStart": [{"runCase": hook} for hook in hooks]}
+    path.write_text(yaml.safe_dump(metadata), encoding="utf-8")
+    return path
+
+
+def test_disposable_replay_keeps_relative_case_paths_and_only_their_dependencies(tmp_path):
+    host = tmp_path / "host"
+    mirror = tmp_path / "mirror"
+    selected = _case(host / "input/selected.fsq.yaml", "sibling.codex.yaml", "../unrelated.fsq.yaml", "notes.yaml")
+    sibling = _case(host / "input/sibling.codex.yaml", r"nested\child.fsq.yaml")
+    child = _case(host / "input/nested/child.fsq.yaml", "sibling.codex.yaml", ".fsq/private.fsq.yaml")
+    second = _case(host / "other/selected.fsq.yaml")
+    for relative in ("unrelated.fsq.yaml", "input/unrelated.fsq.yaml", "input/notes.yaml", "input/.fsq/private.fsq.yaml", "input/.git/private.fsq.yaml"):
+        _case(host / relative)
+    lease_state = host / "wsb-sandbox.json"
+    lease_state.write_bytes(b"host lease state")
+
+    artifacts.stage_case_tree(selected, mirror / "000")
+    artifacts.stage_case_tree(second, mirror / "001")
+
+    expected = {Path("000") / source.relative_to(selected.parent): source.read_bytes() for source in (selected, sibling, child)}
+    expected[Path("001") / second.name] = second.read_bytes()
+    assert {path.relative_to(mirror): path.read_bytes() for path in mirror.rglob("*") if path.is_file()} == expected
+    assert lease_state.read_bytes() == b"host lease state"
+
+
+def test_disposable_replay_stages_selected_run_candidate_outside_harvest_roots(tmp_path):
+    host = tmp_path / "host"
+    mirror = tmp_path / "mirror"
+    run_inputs = tmp_path / "run-inputs"
+    relative = Path(".fsq/runs/windows/existing-run")
+    selected = _case(host / relative / "recorded.fsq.yaml", "dependency.fsq.yaml")
+    dependency = _case(host / relative / "dependency.fsq.yaml")
+    _case(host / relative / "unrelated.fsq.yaml")
+    (host / relative / "recording.json").write_text("private metadata", encoding="utf-8")
+
+    artifacts.stage_case_tree(selected, run_inputs)
+
+    assert {path.relative_to(run_inputs) for path in run_inputs.rglob("*") if path.is_file()} == {Path(source.name) for source in (selected, dependency)}
+    assert not (mirror / ".fsq/runs").exists()
+
+
+def test_disposable_replay_rejects_redirected_relative_case_dependency(tmp_path):
+    host = tmp_path / "host"
+    selected = _case(host / "selected.fsq.yaml", "child.fsq.yaml")
+    outside = _case(tmp_path / "child.fsq.yaml")
+    _link(host / "child.fsq.yaml", outside)
+
+    mirror = tmp_path / "mirror"
+    with pytest.raises(OSError, match="Redirected"):
+        artifacts.stage_case_tree(selected, mirror)
+    assert not (mirror / "child.fsq.yaml").exists()
+
+
+def test_failed_publication_retains_run_and_descriptor_for_recovery(tmp_path):
+    lease = tmp_path / "lease"
+    mirror = lease / "mirror"
+    host = tmp_path / "host"
+    run = Path(".fsq/runs/windows/run-id")
+    mirror.mkdir(parents=True)
+    artifacts.record_artifacts(lease, mirror, host)
+    (mirror / run).mkdir(parents=True)
+    (mirror / run / "evidence").write_bytes(b"evidence")
+    (host / run).mkdir(parents=True)
+    with pytest.raises(FileExistsError, match="artifact identity"):
+        artifacts.harvest_artifacts(lease)
+    assert (mirror / run / "evidence").read_bytes() == b"evidence"
+    (host / run).rmdir()
+    artifacts.harvest_artifacts(lease)
+    artifacts.harvest_artifacts(lease)
+    assert (host / run / "evidence").read_bytes() == b"evidence"
+
+
+def test_harvest_never_publishes_files_outside_run_and_suite_trees(tmp_path):
+    lease = tmp_path / "lease"
+    mirror = lease / "mirror"
+    host = tmp_path / "host"
+    mirror.mkdir(parents=True)
+    artifacts.record_artifacts(lease, mirror, host)
+    candidate = mirror / "fsq-tests/windows/guest-only.fsq.yaml"
+    candidate.parent.mkdir(parents=True)
+    candidate.write_bytes(b"guest-only")
+    mapped_identity = mirror.stat().st_ino
+
+    artifacts.harvest_artifacts(lease)
+
+    assert not list(mirror.iterdir())
+    assert mirror.stat().st_ino == mapped_identity
+    assert not host.exists()
+
+
+def test_clear_mirror_unlinks_redirected_entries_without_traversing_them(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "sentinel"
+    sentinel.write_bytes(b"exterior data")
+    mirror = tmp_path / "mirror"
+    (mirror / "nested").mkdir(parents=True)
+    _link(mirror / "redirected-directory", outside)
+    _link(mirror / "nested/redirected-file", sentinel)
+
+    artifacts.clear_artifact_mirror(mirror)
+
+    assert not list(mirror.iterdir())
+    assert sentinel.read_bytes() == b"exterior data"
+    _link(mirror / "redirected-root", outside)
+    with pytest.raises(OSError, match="Redirected"):
+        artifacts.clear_artifact_mirror(mirror / "redirected-root")
+    assert sentinel.read_bytes() == b"exterior data"
+
+
+def test_replay_harvests_suite_and_keeps_existing_reports(tmp_path):
+    lease = tmp_path / "lease"
+    mirror = lease / "mirror"
+    host = tmp_path / "host"
+    old = host / ".fsq/suites/old-suite"
+    new = mirror / ".fsq/suites/new-suite"
+    mirror.mkdir(parents=True)
+    artifacts.record_artifacts(lease, mirror, host)
+    for path in (old, new):
+        path.mkdir(parents=True)
+        (path / "report.json").write_text(path.name, encoding="utf-8")
+    artifacts.harvest_artifacts(lease)
+    assert (old / "report.json").read_text(encoding="utf-8") == "old-suite"
+    assert (host / ".fsq/suites/new-suite/report.json").read_text(encoding="utf-8") == "new-suite"
+    assert not list(mirror.iterdir())
+
+
+def test_retrying_harvest_preserves_completed_host_suite_export_outcomes(tmp_path):
+    lease = tmp_path / "lease"
+    mirror = lease / "mirror"
+    host = tmp_path / "host"
+    mirror.mkdir(parents=True)
+    artifacts.record_artifacts(lease, mirror, host)
+    suite_ref = Path(".fsq/suites/completed")
+    source = mirror / suite_ref
+    collision = host / suite_ref
+    source.mkdir(parents=True)
+    collision.mkdir(parents=True)
+    guest_summary = {
+        "suite_id": "completed",
+        "status": "failed",
+        "junit_xml_path": r"C:\fsq_sandbox\_suite_junit.xml",
+        "markdown_summary_path": r"C:\fsq_sandbox\_suite_summary.md",
+        "warnings": [],
+    }
+    (source / "suite-result.json").write_text(json.dumps(guest_summary), encoding="utf-8")
+    exports = {
+        "suite_id": "completed",
+        "junit_xml_path": None,
+        "markdown_summary_path": str(tmp_path / "summary.md"),
+        "warnings": ["quick_test.junit_export_failed: completed Case results are preserved."],
+    }
+    with pytest.raises(FileExistsError, match="artifact identity"):
+        artifacts.harvest_artifacts(lease, rebase_artifact=_copy_run_artifact, suite_exports=exports)
+    collision.rmdir()
+
+    artifacts.harvest_artifacts(lease, rebase_artifact=_copy_run_artifact)
+
+    summary = json.loads((collision / "suite-result.json").read_text(encoding="utf-8"))
+    assert summary == {**guest_summary, **exports}

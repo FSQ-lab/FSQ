@@ -4,15 +4,13 @@
 import asyncio
 import json
 import sys
-import tempfile
 import webbrowser
-from contextvars import ContextVar
 from datetime import UTC, datetime
 from enum import IntEnum
 from importlib import metadata as importlib_metadata
 from math import isfinite
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import click
 from pydantic import ValidationError
@@ -22,10 +20,8 @@ from fsq_agent.application import (
     ApplicationError,
     ApplicationErrorCategory,
     ApplicationErrorCode,
-    CaseCreateRequest,
     CaseFormatBatchRequest,
     CaseFormatRequest,
-    CaseTestRequest,
     CodingAgentInstallRequest,
     DoctorRequest,
     ExportRunReportRequest,
@@ -36,8 +32,6 @@ from fsq_agent.application import (
     QuickTestSuiteReplayRequest,
     ReadRunLogsRequest,
     ShowRunRequest,
-    WorkspaceInitializeRequest,
-    WorkspaceRequest,
     build_quick_test_error_diagnosis,
     build_quick_test_run_diagnosis,
     complete_github_configuration,
@@ -46,8 +40,7 @@ from fsq_agent.application import (
     configure_google_gemini,
     configure_kimi,
     configure_openai,
-    create_case,
-    diagnose_workspace,
+    diagnose_host,
     discover_quick_test_suite_cases,
     event_record,
     export_run_report,
@@ -55,7 +48,6 @@ from fsq_agent.application import (
     format_cases,
     generate_run_html,
     get_quick_test_context,
-    initialize_workspace,
     install_coding_agent,
     list_deepseek_models,
     list_google_gemini_models,
@@ -68,13 +60,13 @@ from fsq_agent.application import (
     read_run_logs,
     replay_quick_test_suite,
     request_github_device_code,
-    require_initialized_workspace,
+    resolve_explicit_save_destination,
     result_record,
     run_quick_test,
     show_run,
-    test_case,
 )
-from fsq_agent.config import load_project_config
+from fsq_agent.case_dsl import is_fsq_case_file
+from fsq_agent.config import load_project_config, resolve_run_store_root
 from fsq_agent.models import ConfigurationError
 
 from ._composition import create_case_agent
@@ -82,26 +74,26 @@ from ._quick_test_spec import load_quick_test_spec, merge_quick_test_replay_inpu
 from ._sandbox_cli import make_sandbox_group
 from ._windows_sandbox import (
     SandboxCommandSpec,
-    _is_windows_preset_id,
+    SandboxExecutionOutcome,
     describe_windows_exit_code,
     ensure_sandbox_platform_supported,
     execute_in_windows_sandbox,
     extract_safe_stderr_exception_type,
     reconcile_managed_windows_sandbox,
+    resolve_wsb_effective_app,
 )
 
 PLATFORMS = click.Choice(["android", "web", "windows", "macos", "ios"])
 SANDBOX_BACKENDS = click.Choice(["wsb"], case_sensitive=False)
 OUTPUTS = click.Choice(["human", "json", "jsonl"])
 RUN_STATUSES = click.Choice(["preparing", "running", "finalizing", "success", "failed", "inconclusive", "cancelled", "error", "interrupted"])
-_DEFER_CASE_PUBLICATION: ContextVar[bool] = ContextVar("defer_sandbox_case_publication", default=False)
 
 
 class ExitCode(IntEnum):
     SUCCESS = 0
     CASE_FAILED = 1
     USAGE = 2
-    WORKSPACE = 3
+    CONFIGURATION = 3
     UNAVAILABLE = 4
     INTERNAL = 5
     INTERRUPTED = 130
@@ -112,7 +104,7 @@ _EXIT_CODE_LABELS: dict[int, str] = {
     int(ExitCode.SUCCESS): "success",
     int(ExitCode.CASE_FAILED): "case_failed",
     int(ExitCode.USAGE): "usage",
-    int(ExitCode.WORKSPACE): "workspace",
+    int(ExitCode.CONFIGURATION): "configuration",
     int(ExitCode.UNAVAILABLE): "unavailable",
     int(ExitCode.INTERNAL): "internal",
     int(ExitCode.INTERRUPTED): "interrupted",
@@ -248,7 +240,7 @@ def _finish_invocation(result: object, standalone_mode: bool) -> object:
 
 def _error_record_with_diagnosis(error: ApplicationError, *, operation: str) -> dict[str, object]:
     record = error.to_record(operation=operation)
-    if operation in {"quick-test.run", "quick-test.replay"}:
+    if operation in {"quick-test.run", "quick-test.replay", "case.create", "case.test"}:
         record["diagnosis"] = build_quick_test_error_diagnosis(error).model_dump(mode="json")
     return record
 
@@ -311,150 +303,31 @@ def main(context: click.Context, output_format: str, non_interactive: bool) -> N
 
 
 @main.command()
-@click.option("--platform", type=PLATFORMS, default=None, help="Platform to initialize or update in the Workspace.")
-@click.option("--agent", type=click.Choice(["skill"]), default=None, help="Install the project-local host-neutral FSQ Agent Skill.")
-@click.option("--no-overwrite", is_flag=True, default=False, help="Skip existing managed files when installing a Coding Agent integration.")
-@click.option("--name", default=None, help="Explicit Workspace name to create or reuse.")
-@click.option("--app-id", default=None, help="Android application package ID (--platform android).")
-@click.option(
-    "--browser-channel",
-    type=click.Choice(["chromium", "chrome", "chrome-beta", "chrome-dev", "chrome-canary", "msedge", "msedge-beta", "msedge-dev", "msedge-canary"]),
-    default=None,
-    help="Browser channel to use (--platform web).",
-)
-@click.option("--browser-executable-path", type=click.Path(path_type=Path, dir_okay=False), default=None, help="Explicit browser executable path (--platform web).")
-@click.option("--app-path", type=click.Path(path_type=Path), default=None, help="Application executable or bundle path (Windows, macOS, or iOS).")
-@click.option("--window-title-re", default=None, help="Regular expression matching the target window title (--platform windows).")
-@click.option("--launch-args", default=None, help="Additional launch arguments for the Windows application (--platform windows).")
-@click.option("--bundle-id", default=None, help="Application bundle identifier (macOS or iOS).")
-@click.option("--xcode-org-id", default=None, help="Xcode development team ID for physical iOS device signing (--platform ios).")
-@click.option("--xcode-signing-id", default=None, help="Xcode code-signing identity for physical iOS devices (--platform ios).")
-@click.option("--updated-wda-bundle-id", default=None, help="Custom WebDriverAgent bundle ID for physical iOS devices (--platform ios).")
-@click.option("--env", "env_values", multiple=True, metavar="NAME=VALUE", help="Workspace runtime secret in NAME=VALUE form (repeatable).")
-@click.option("--update-existing", is_flag=True, default=False, help="Update an existing platform configuration in the Workspace.")
+@click.option("--agent", type=click.Choice(["skill"]), required=True, help="Install the project-local host-neutral FSQ Agent Skill.")
+@click.option("--no-overwrite", is_flag=True, default=False, help="Skip existing managed files.")
 @click.pass_context
-def init(
-    context: click.Context,
-    platform: str | None,
-    agent: str | None,
-    no_overwrite: bool,
-    name: str | None,
-    app_id: str | None,
-    browser_channel: str | None,
-    browser_executable_path: Path | None,
-    app_path: Path | None,
-    window_title_re: str | None,
-    launch_args: str | None,
-    bundle_id: str | None,
-    xcode_org_id: str | None,
-    xcode_signing_id: str | None,
-    updated_wda_bundle_id: str | None,
-    env_values: tuple[str, ...],
-    update_existing: bool,
-) -> None:
-    """Initialize a Workspace platform, a Coding Agent integration, or both."""
-    if platform is None and agent is None:
-        raise click.UsageError("At least one of --platform or --agent is required.")
-    platform_values = (
-        name,
-        app_id,
-        browser_channel,
-        browser_executable_path,
-        app_path,
-        window_title_re,
-        launch_args,
-        bundle_id,
-        xcode_org_id,
-        xcode_signing_id,
-        updated_wda_bundle_id,
-    )
-    if platform is None and (any(value is not None for value in platform_values) or env_values or update_existing):
-        raise click.UsageError("Workspace and platform options require --platform.")
-    if agent is None and no_overwrite:
-        raise click.UsageError("--no-overwrite requires --agent.")
-    env: dict[str, str] = {}
-    for value in env_values:
-        key, separator, secret = value.partition("=")
-        if not separator or not key or not secret:
-            raise click.UsageError("Each --env must use non-empty NAME=VALUE syntax.")
-        if key in env:
-            raise click.UsageError("Each --env name may be supplied only once.")
-        env[key] = secret
-    current_directory = Path.cwd()
-    workspace = None
-    if platform is not None:
-        if context.obj["output"] == "human":
-            click.echo("Deprecated: `fsq init --platform` is deprecated for new projects; use zero-Workspace `fsq quick-test run/replay` with optional `fsq.yaml`.", err=True)
-        workspace = initialize_workspace(
-            WorkspaceInitializeRequest(
-                current_directory=current_directory,
-                platform=platform,
-                name=name,
-                app_id=app_id,
-                browser_channel=browser_channel,
-                browser_executable_path=browser_executable_path,
-                app_path=app_path,
-                window_title_re=window_title_re,
-                launch_args=launch_args,
-                bundle_id=bundle_id,
-                xcode_org_id=xcode_org_id,
-                xcode_signing_id=xcode_signing_id,
-                updated_wda_bundle_id=updated_wda_bundle_id,
-                env=env,
-                update_existing=update_existing,
-            )
-        )
-    coding_agent = None
-    if agent is not None:
-        try:
-            coding_agent = install_coding_agent(
-                CodingAgentInstallRequest(
-                    project_directory=current_directory,
-                    agent=agent,
-                    workspace_root=workspace.root_path if workspace is not None else current_directory / "workspace",
-                    no_overwrite=no_overwrite,
-                )
-            )
-        except ApplicationError as exc:
-            if workspace is None:
-                raise
-            raise ApplicationError(
-                code=exc.code,
-                category=exc.category,
-                message=f"Workspace initialization completed, but Coding Agent integration installation failed: {exc.message}",
-                action=exc.action,
-                details={**exc.details, "workspace_status": workspace.status, "workspace_root": str(workspace.root_path)},
-            ) from exc
+def init(context: click.Context, agent: str, no_overwrite: bool) -> None:
+    """Install the FSQ Coding Agent Skill in the current directory."""
+    result = install_coding_agent(CodingAgentInstallRequest(project_directory=Path.cwd(), agent=agent, no_overwrite=no_overwrite))
     if context.obj["output"] == "human":
-        if workspace is not None:
-            click.echo(f"Workspace {workspace.name} {workspace.status}: {workspace.platform} at {workspace.root_path}")
-            if workspace.browser_executable_path is not None:
-                click.echo(f"Browser: {workspace.browser_executable_path}")
-        if coding_agent is not None:
-            click.echo(f"Coding Agent {coding_agent.agent}: {coding_agent.project_directory}")
-            for item in coding_agent.files:
-                click.echo(f"{item.status}: {item.path}")
-                if item.backup_path is not None:
-                    click.echo(f"backup: {item.backup_path}")
+        click.echo(f"Coding Agent {result.agent}: {result.project_directory}")
+        for item in result.files:
+            click.echo(f"{item.status}: {item.path}")
+            if item.backup_path is not None:
+                click.echo(f"backup: {item.backup_path}")
     else:
-        if workspace is not None and coding_agent is not None:
-            result = {"workspace": workspace.model_dump(mode="json"), "coding_agent": coding_agent.model_dump(mode="json")}
-        elif workspace is not None:
-            result = workspace.model_dump(mode="json")
-        else:
-            result = coding_agent.model_dump(mode="json")
-        _emit_terminal(context, result)
+        _emit_terminal(context, result.model_dump(mode="json"))
 
 
 @main.command()
-@click.option("--platform", type=PLATFORMS, default=None, help="Diagnose a single platform without requiring a Workspace.")
+@click.option("--platform", type=PLATFORMS, default=None, help="Diagnose a single platform.")
 @click.option("--sandbox", type=SANDBOX_BACKENDS, default=None, help="Include read-only sandbox backend readiness checks (for example: wsb).")
 @click.pass_context
 def doctor(context: click.Context, platform: str | None, sandbox: str | None) -> None:
     """Diagnose readiness; with --sandbox wsb, also reconcile expired FSQ-managed state."""
     normalized_sandbox = sandbox.lower() if sandbox is not None else None
     maintenance_warning = reconcile_managed_windows_sandbox() if normalized_sandbox == "wsb" and platform in {None, "windows"} else None
-    result = diagnose_workspace(DoctorRequest(current_directory=Path.cwd(), platform=platform, sandbox=normalized_sandbox))  # type: ignore[arg-type]
+    result = diagnose_host(DoctorRequest(platform=platform, sandbox=normalized_sandbox))  # type: ignore[arg-type]
     if maintenance_warning is not None:
         result = result.model_copy(update={"warnings": (*result.warnings, maintenance_warning)})
     if context.obj["output"] == "human":
@@ -472,7 +345,7 @@ def case_group() -> None:
 
 @main.group(name="quick-test")
 def quick_test_group() -> None:
-    """Verify a goal without project Workspace setup or an HTTP service."""
+    """Run standalone Explore and Strict verification without an HTTP service."""
 
 
 @quick_test_group.command(name="context")
@@ -519,13 +392,10 @@ def quick_test_run(
     save_case: str | None,
     spec_source: str | None,
 ) -> None:
-    """Execute one standalone Explore goal in the dedicated Quick Test Workspace."""
+    """Execute one Explore goal and optionally save its passing recording."""
+    creating = _context_operation(context) == "case.create"
 
-    def progress(event):
-        if context.obj["output"] == "jsonl":
-            click.echo(json.dumps(event_record(event, operation=_context_operation(context)), ensure_ascii=False, default=str))
-        elif context.obj["output"] == "human":
-            click.echo(event.get("message") or event.get("title") or event.get("phase", ""))
+    progress = _execution_progress(context)
 
     cwd = Path.cwd()
     parsed_spec = None
@@ -540,7 +410,7 @@ def quick_test_run(
     except Exception as error:  # noqa: BLE001 -- invalid fsq.yaml fails fast with configuration exit code.
         _application_error(context, normalize_application_error(error))
 
-    cli_save_case: str | bool | None = True if save_case == "__AUTO__" else save_case
+    cli_save_case: str | bool | None = True if save_case == "__AUTO__" else False if creating and save_case == "false" else save_case
     try:
         merged = merge_quick_test_run_inputs(
             spec=parsed_spec,
@@ -564,16 +434,41 @@ def quick_test_run(
     resolved_launch_args: list[str] = list(merged.get("launch_args") or [])  # type: ignore[arg-type]
     resolved_window_title_re = merged["window_title_re"] if isinstance(merged.get("window_title_re"), str) else None
     resolved_save_case: str | bool | None = merged["save_case"]  # type: ignore[assignment]
+    if creating and resolved_save_case is None:
+        resolved_save_case = True
     normalized_sandbox = merged["sandbox_backend"] if isinstance(merged["sandbox_backend"], str) else None
     sandbox_spec = merged["sandbox_spec"]
+
+    request = QuickTestPrepareRequest(
+        platform=resolved_platform,
+        goal=resolved_goal,
+        app=resolved_app,
+        target_id=resolved_target_id,
+        url=resolved_url,
+        launch_args=resolved_launch_args,
+        window_title_re=resolved_window_title_re,
+        project_directory=cwd,
+        save_case=resolved_save_case,
+    )
+    project_root = project_cfg.root_dir if project_cfg is not None else cwd
 
     if normalized_sandbox == "wsb":
         try:
             ensure_sandbox_platform_supported(sandbox=normalized_sandbox, platform=resolved_platform)  # type: ignore[arg-type]
-            effective_app, app_source = _resolve_wsb_effective_app(resolved_app=resolved_app, project_cfg=project_cfg)
+            if isinstance(request.save_case, str):
+                try:
+                    resolve_explicit_save_destination(save_spec=request.save_case, project_root=project_root, platform=request.platform)
+                except (ConfigurationError, ValueError) as error:
+                    raise ApplicationError(
+                        code=ApplicationErrorCode.CASE_INVALID,
+                        category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                        message=str(error),
+                        action="Provide --save as <module>/<slug> or a project-relative *.fsq.yaml path.",
+                    ) from None
+            effective_app, app_source = resolve_wsb_effective_app(resolved_app=resolved_app, project_cfg=project_cfg)
             outcome = execute_in_windows_sandbox(
                 SandboxCommandSpec(
-                    kind="quick_test_run",
+                    kind="case_create" if creating else "quick_test_run",
                     current_directory=cwd,
                     output_format=context.obj["output"],
                     non_interactive=context.obj["non_interactive"],
@@ -584,7 +479,7 @@ def quick_test_run(
                     url=resolved_url,
                     launch_args=tuple(resolved_launch_args),
                     window_title_re=resolved_window_title_re,
-                    save_case=resolved_save_case,
+                    save_case=request.save_case,
                     sandbox_spec=sandbox_spec,  # type: ignore[arg-type]
                     cli_wsb=True,
                 ),
@@ -600,27 +495,16 @@ def quick_test_run(
             _application_error(context, error)
         except Exception as error:  # noqa: BLE001 -- normalize transport failures without leaking details.
             _application_error(context, normalize_application_error(error))
-        if resolved_save_case is not None and resolved_save_case is not False:
+        if request.save_case not in (None, False):
             outcome = _apply_host_sandbox_save_promotion(
                 outcome=outcome,
                 platform=resolved_platform,
                 goal=resolved_goal,
-                save_case=resolved_save_case,
-                project_root=project_cfg.root_dir if project_cfg is not None else cwd,
+                save_case=request.save_case,
+                project_root=project_root,
             )
         _emit_sandbox_outcome(context, outcome)
         return
-    request = QuickTestPrepareRequest(
-        platform=resolved_platform,  # type: ignore[arg-type]
-        goal=resolved_goal,
-        app=resolved_app,
-        target_id=resolved_target_id,
-        url=resolved_url,
-        launch_args=resolved_launch_args,
-        window_title_re=resolved_window_title_re,
-        project_directory=cwd,
-        save_case=resolved_save_case,
-    )
 
     def check_cancelled():
         task = asyncio.current_task()
@@ -644,44 +528,15 @@ def quick_test_run(
         raise click.exceptions.Exit(ExitCode.CASE_FAILED)
 
 
-def _resolve_wsb_effective_app(
-    *,
-    resolved_app: str | None,
-    project_cfg,
-) -> tuple[str | None, Literal["cli", "project_config"] | None]:
-    if resolved_app is not None:
-        return resolved_app, "cli"
-    if project_cfg is None:
-        return None, None
-    win_cfg = project_cfg.platform_config("windows")
-    if win_cfg is None or win_cfg.app is None:
-        return None, None
-    effective_app = win_cfg.app
-    if not _is_windows_preset_id(effective_app):
-        try:
-            effective_app = str(project_cfg.resolve_app_path(effective_app))
-        except ConfigurationError as exc:
-            raise ApplicationError(
-                code=ApplicationErrorCode.CONFIGURATION_INVALID,
-                category=ApplicationErrorCategory.CONFIGURATION,
-                message=str(exc),
-                action="Fix or remove the invalid fsq.yaml configuration.",
-                details=getattr(exc, "context", None) or {},
-            ) from exc
-    return effective_app, "project_config"
-
-
 def _apply_host_sandbox_save_promotion(
     *,
-    outcome: object,
+    outcome: SandboxExecutionOutcome,
     platform: str,
     goal: str,
     save_case: str | bool,
     project_root: Path,
-) -> object:
-    from ._windows_sandbox import SandboxExecutionOutcome, strip_sandbox_paths_from_case_yaml
-
-    record = getattr(outcome, "terminal_record", None)
+) -> SandboxExecutionOutcome:
+    record = outcome.terminal_record
     if not isinstance(record, dict) or record.get("type") != "result":
         return outcome
     payload = record.get("result")
@@ -689,34 +544,18 @@ def _apply_host_sandbox_save_promotion(
         return outcome
     status = str(payload.get("status") or "error")
     recording_draft = payload.get("recording_draft") if isinstance(payload.get("recording_draft"), bool) else None
-    recovered_bytes = getattr(outcome, "recovered_candidate_bytes", None)
-    temp_candidate: Path | None = None
-    candidate_path: Path | None = None
-    try:
-        if isinstance(recovered_bytes, bytes) and recovered_bytes:
-            with tempfile.NamedTemporaryFile(prefix="fsq-wsb-save-", suffix=".fsq.yaml", delete=False) as tmp:
-                tmp.write(recovered_bytes)
-                temp_candidate = Path(tmp.name)
-            candidate_path = temp_candidate
-        elif isinstance(payload.get("candidate_case_path"), str) and Path(payload["candidate_case_path"]).is_file():
-            raw_fallback = Path(payload["candidate_case_path"]).read_text(encoding="utf-8")
-            cleaned_fallback = strip_sandbox_paths_from_case_yaml(raw_fallback)
-            with tempfile.NamedTemporaryFile(prefix="fsq-wsb-save-", suffix=".fsq.yaml", delete=False, mode="w", encoding="utf-8") as tmp:
-                tmp.write(cleaned_fallback)
-                temp_candidate = Path(tmp.name)
-            candidate_path = temp_candidate
-        saved_path, save_outcome, save_warnings = promote_recorded_quick_test_candidate(
-            platform=platform,
-            goal=goal,
-            status=status,
-            candidate_path=candidate_path,
-            recording_draft=recording_draft,
-            save_case=save_case,
-            project_root=project_root,
-        )
-    finally:
-        if temp_candidate is not None:
-            temp_candidate.unlink(missing_ok=True)
+    candidate = outcome.recovered_candidate
+    saved_path, save_outcome, save_warnings = promote_recorded_quick_test_candidate(
+        platform=platform,
+        goal=goal,
+        status=status,
+        candidate_path=candidate.path if candidate is not None else None,
+        recording_draft=recording_draft,
+        save_case=save_case,
+        project_root=project_root,
+        publication_bytes=candidate.publication_bytes if candidate is not None else None,
+        expected_candidate_sha256=candidate.sha256 if candidate is not None else None,
+    )
 
     updated_payload = dict(payload)
     updated_payload["saved_case_path"] = str(saved_path) if saved_path is not None else None
@@ -736,7 +575,7 @@ def _apply_host_sandbox_save_promotion(
     updated_record = dict(record)
     updated_record["result"] = updated_payload
     updated_record["warnings"] = updated_payload["warnings"]
-    effective_exit = int(getattr(outcome, "exit_code", 0))
+    effective_exit = outcome.exit_code
     if save_outcome in {"conflict", "naming_failed", "failed"}:
         updated_record["status"] = "failed"
         if effective_exit == 0:
@@ -744,8 +583,8 @@ def _apply_host_sandbox_save_promotion(
     return SandboxExecutionOutcome(
         exit_code=effective_exit,
         terminal_record=updated_record,
-        stderr_text=str(getattr(outcome, "stderr_text", "") or ""),
-        recovered_candidate_bytes=recovered_bytes,
+        stderr_text=outcome.stderr_text,
+        recovered_candidate=candidate,
     )
 
 
@@ -777,15 +616,25 @@ def quick_test_replay(
     url: str | None,
     sandbox: str | None,
     spec_source: str | None,
+    suggest: bool = False,
 ) -> None:
-    """Deterministically replay one or more FSQ Cases/directories without Workspace registration or LLM inference."""
+    """Strictly replay Case files and directories without modifying them."""
+    testing = _context_operation(context) == "case.test"
     cwd = Path.cwd()
+    if suggest and (len(case_paths) != 1 or not (cwd / case_paths[0]).is_file()):
+        raise click.UsageError("--suggest requires exactly one explicit Case file.")
     parsed_spec = None
     if spec_source is not None:
         try:
             parsed_spec = load_quick_test_spec(spec_source, current_directory=cwd)
         except ApplicationError as error:
             _application_error(context, error)
+    if parsed_spec is not None and parsed_spec.platform is not None:
+        if platform is not None and platform != parsed_spec.platform:
+            raise click.UsageError("--platform conflicts with spec.platform.")
+        platform = parsed_spec.platform
+    if platform is not None and sandbox is not None:
+        ensure_sandbox_platform_supported(sandbox=sandbox.lower(), platform=platform)  # type: ignore[arg-type]
 
     try:
         project_cfg = load_project_config(cwd)
@@ -837,26 +686,39 @@ def quick_test_replay(
     normalized_sandbox = merged["sandbox_backend"] if isinstance(merged["sandbox_backend"], str) else None
     sandbox_spec = merged["sandbox_spec"]
 
-    def progress(event):
-        if context.obj["output"] == "jsonl":
-            click.echo(json.dumps(event_record(event, operation=_context_operation(context)), ensure_ascii=False, default=str))
-        elif context.obj["output"] == "human":
-            click.echo(event.get("message") or event.get("title") or event.get("phase", ""))
+    progress = _execution_progress(context)
+
+    suite_request = QuickTestSuiteReplayRequest(
+        case_paths=[item.case_path for item in matched_cases],
+        current_directory=cwd,
+        platform=effective_platform,
+        fail_fast=fail_fast,
+        suggest=suggest,
+        app=resolved_app,
+        device=resolved_device,
+        url=resolved_url,
+        launch_args=resolved_launch_args,
+        window_title_re=resolved_window_title_re,
+        junit_xml_path=junit_xml_path,
+        markdown_summary_path=markdown_summary_path,
+    )
 
     if normalized_sandbox == "wsb":
         try:
             ensure_sandbox_platform_supported(sandbox=normalized_sandbox, platform=effective_platform)  # type: ignore[arg-type]
-            effective_app, app_source = _resolve_wsb_effective_app(resolved_app=resolved_app, project_cfg=project_cfg)
-            resolved_case_paths = tuple(item.case_path for item in matched_cases)
+            _validate_sandbox_suite_inputs(suite_request)
+            effective_app, app_source = resolve_wsb_effective_app(resolved_app=resolved_app, project_cfg=project_cfg)
+            resolved_case_paths = tuple(suite_request.case_paths)
             outcome = execute_in_windows_sandbox(
                 SandboxCommandSpec(
-                    kind="quick_test_replay",
+                    kind="case_test" if testing else "quick_test_replay",
                     current_directory=cwd,
                     output_format=context.obj["output"],
                     non_interactive=context.obj["non_interactive"],
                     case_path=resolved_case_paths[0] if len(resolved_case_paths) == 1 else None,
                     case_paths=resolved_case_paths,
                     fail_fast=fail_fast,
+                    suggest=suggest,
                     junit_xml_path=junit_xml_path,
                     markdown_summary_path=markdown_summary_path,
                     app=effective_app,
@@ -879,7 +741,7 @@ def quick_test_replay(
                     message="Quick Test replay interrupted before a terminal result was available.",
                 ),
             )
-        except click.exceptions.Exit:
+        except (click.exceptions.Exit, click.ClickException):
             raise
         except ApplicationError as error:
             _application_error(context, error)
@@ -889,21 +751,6 @@ def quick_test_replay(
         return
 
     try:
-        suite_request = QuickTestSuiteReplayRequest(
-            case_paths=[item.case_path for item in matched_cases],
-            current_directory=cwd,
-            platform=effective_platform,
-            tags=[],
-            filter_pattern=None,
-            fail_fast=fail_fast,
-            app=resolved_app,
-            device=resolved_device,
-            url=resolved_url,
-            launch_args=resolved_launch_args,
-            window_title_re=resolved_window_title_re,
-            junit_xml_path=junit_xml_path,
-            markdown_summary_path=markdown_summary_path,
-        )
         result = replay_quick_test_suite(suite_request, event_sink=progress)
         _emit_terminal(context, result.model_dump(mode="json"))
     except (KeyboardInterrupt, asyncio.CancelledError):
@@ -923,115 +770,22 @@ def quick_test_replay(
         raise click.exceptions.Exit(_case_exit_code(result.status))
 
 
-@case_group.command(name="create")
-@click.option("--platform", type=PLATFORMS, required=True, help="Target platform for Case creation.")
-@click.option("--goal", required=True, help="Natural-language goal to execute and record.")
-@click.option("--name", default=None, help="Stable Case name without a suffix.")
-@click.option("--udid", default=None, help="Transient iOS Simulator or physical device UDID (--platform ios only).")
-@click.option("--sandbox", type=SANDBOX_BACKENDS, default=None, help="Run inside an isolated sandbox backend (wsb: --platform windows only).")
-@click.pass_context
-def case_create(context: click.Context, platform: str, goal: str, name: str | None, udid: str | None, sandbox: str | None) -> None:
-    """Execute an AI-driven goal and record a candidate FSQ Case."""
-    if context.obj["output"] == "human":
-        click.echo("Deprecated: `fsq case create` is deprecated; use `fsq quick-test run --save` instead.", err=True)
-
-    def emit_raw_event(event: dict[str, object]) -> None:
-        if context.obj["output"] == "jsonl":
-            click.echo(json.dumps(event_record(event, operation=_context_operation(context)), ensure_ascii=False, default=str))
-
-    def emit_event(event: object) -> None:
-        if context.obj["output"] == "jsonl":
-            emit_raw_event(event.model_dump(mode="json"))
-
-    try:
-        normalized_sandbox = sandbox.lower() if sandbox is not None else None
-        ensure_sandbox_platform_supported(sandbox=normalized_sandbox, platform=platform, udid=udid)  # type: ignore[arg-type]
-        if normalized_sandbox == "wsb":
-            outcome = execute_in_windows_sandbox(
-                SandboxCommandSpec(
-                    kind="case_create",
-                    current_directory=Path.cwd(),
-                    output_format=context.obj["output"],
-                    non_interactive=context.obj["non_interactive"],
-                    goal=goal,
-                    case_name=name,
-                    cli_wsb=True,
-                ),
-                event_callback=emit_raw_event,
-            )
-            _emit_sandbox_outcome(context, outcome)
-            return
-        result = asyncio.run(
-            create_case(
-                CaseCreateRequest(current_directory=Path.cwd(), platform=platform, goal=goal, case_name=name, udid=udid),
-                event_sink=emit_event,
-                agent_factory=create_case_agent,
-                **({"defer_publication": True} if _DEFER_CASE_PUBLICATION.get() else {}),
-            )
-        )
-        _emit_terminal(context, result.model_dump(mode="json"))
-    except click.exceptions.Exit:
-        raise
-    except ApplicationError as exc:
-        _application_error(context, exc)
-    except KeyboardInterrupt as exc:
-        raise click.exceptions.Exit(ExitCode.INTERRUPTED) from exc
-    except Exception as exc:  # noqa: BLE001 - transport boundary normalization.
-        _application_error(context, normalize_application_error(exc))
-    if result.status != "success" or result.publication_outcome == "conflict":
-        raise click.exceptions.Exit(_case_exit_code(result.status))
-
-
-@case_group.command(name="test")
-@click.argument("case_path", type=click.Path(path_type=Path))
-@click.option("--platform", type=PLATFORMS, required=True, help="Target platform for deterministic replay.")
-@click.option("--suggest", is_flag=True, default=False, help="Run read-only post-execution AI analysis for suggestions and a candidate Case.")
-@click.option("--udid", default=None, help="Transient iOS Simulator or physical device UDID (--platform ios only).")
-@click.option("--sandbox", type=SANDBOX_BACKENDS, default=None, help="Run inside an isolated sandbox backend (wsb: --platform windows only).")
-@click.pass_context
-def case_test(context: click.Context, case_path: Path, platform: str, suggest: bool, udid: str | None, sandbox: str | None) -> None:
-    """Execute an existing FSQ Case once without modifying the source file."""
-    if context.obj["output"] == "human":
-        click.echo("Deprecated: `fsq case test` is deprecated; use `fsq quick-test replay` instead.", err=True)
-    try:
-        normalized_sandbox = sandbox.lower() if sandbox is not None else None
-        ensure_sandbox_platform_supported(sandbox=normalized_sandbox, platform=platform, udid=udid)  # type: ignore[arg-type]
-        if normalized_sandbox == "wsb":
-            outcome = execute_in_windows_sandbox(
-                SandboxCommandSpec(
-                    kind="case_test",
-                    current_directory=Path.cwd(),
-                    output_format=context.obj["output"],
-                    non_interactive=context.obj["non_interactive"],
-                    case_path=case_path,
-                    suggest=suggest,
-                    cli_wsb=True,
-                ),
-            )
-            _emit_sandbox_outcome(context, outcome, case_test_suggest=suggest)
-            return
-        result = test_case(CaseTestRequest(current_directory=Path.cwd(), platform=platform, case_path=case_path, suggest=suggest, udid=udid))
-        if context.obj["output"] == "human":
-            click.echo(f"Case {result.status}: {result.summary}")
-            click.echo(f"Report: {result.report_path}")
-            if result.suggestion_path is not None:
-                click.echo(f"Suggestions: {result.suggestion_path}")
-            if result.candidate_case_path is not None:
-                click.echo(f"Candidate Case: {result.candidate_case_path}")
-            if suggest:
-                click.echo("Source Case was not modified.")
-        else:
-            _emit_terminal(context, result.model_dump(mode="json"))
-    except click.exceptions.Exit:
-        raise
-    except ApplicationError as exc:
-        _application_error(context, exc)
-    except KeyboardInterrupt as exc:
-        raise click.exceptions.Exit(ExitCode.INTERRUPTED) from exc
-    except Exception as exc:  # noqa: BLE001 - transport boundary normalization.
-        _application_error(context, normalize_application_error(exc))
-    if result.status != "success":
-        raise click.exceptions.Exit(_case_exit_code(result.status))
+case_group.add_command(
+    click.Command(
+        "create",
+        callback=quick_test_run.callback,
+        params=list(quick_test_run.params),
+        help="Execute an Explore goal and save its passing recording by default. Use --save=false to skip saving.",
+    )
+)
+case_group.add_command(
+    click.Command(
+        "test",
+        callback=quick_test_replay.callback,
+        params=[*quick_test_replay.params, click.Option(["--suggest"], is_flag=True, help="Analyze the outcome of one explicit Case file without modifying it.")],
+        help="Strictly replay one or more Case files or directories and optionally export suite reports.",
+    )
+)
 
 
 @case_group.command(name="format")
@@ -1236,7 +990,7 @@ def providers_status(context: click.Context) -> None:
 
 @main.group()
 def runs() -> None:
-    """Inspect and export persisted Workspace Run history."""
+    """Inspect and export unified Run history."""
 
 
 @runs.command(name="list")
@@ -1248,8 +1002,8 @@ def runs() -> None:
 @click.option("--limit", type=click.IntRange(1, 200), default=20, show_default=True, help="Maximum number of Runs to return.")
 @click.pass_context
 def runs_list(context: click.Context, platform: str | None, statuses: tuple[str, ...], mode: str | None, since: str | None, case_id: str | None, limit: int) -> None:
-    """List recorded Runs in the current Workspace."""
-    result = list_runs(ListRunsRequest(current_directory=Path.cwd(), platform=platform, statuses=statuses, mode=mode, since=since, case_id=case_id, limit=limit))
+    """List recorded Runs from the unified history store."""
+    result = list_runs(ListRunsRequest(platform=platform, statuses=statuses, mode=mode, since=since, case_id=case_id, limit=limit))
     if context.obj["output"] == "human":
         click.echo("RUN ID  PLATFORM  MODE  STATUS  STARTED  DURATION  CASE/GOAL")
         for item in result.runs:
@@ -1281,11 +1035,11 @@ def runs_show(context: click.Context, run_id: str, platform: str | None, open_re
     """Show bounded summary details for one Run."""
     if open_report and (context.obj["output"] != "human" or context.obj["non_interactive"]):
         raise click.UsageError("--open requires Human interactive mode")
-    request = ShowRunRequest(current_directory=Path.cwd(), run_id=run_id, platform=platform)
+    request = ShowRunRequest(run_id=run_id, platform=platform)
     shown = show_run(request)
     if open_report:
         generated = generate_run_html(GenerateRunHtmlRequest(**request.model_dump()))
-        html_base = generated.root_path if generated.root_path is not None else Path.cwd()
+        html_base = generated.root_path if generated.root_path is not None else resolve_run_store_root()
         if not webbrowser.open((html_base / generated.html_path).as_uri()):
             raise ApplicationError(
                 code=ApplicationErrorCode.RUN_REPORT_OPEN_FAILED,
@@ -1311,6 +1065,8 @@ def runs_show(context: click.Context, run_id: str, platform: str | None, open_re
             click.echo(f"Summary: {run.result.summary}")
         if run.runtime.provider or run.runtime.model:
             click.echo(f"Runtime: {run.runtime.provider or '—'} / {run.runtime.model or '—'}")
+        root = resolve_run_store_root()
+        run_dir = root / ".fsq" / "runs" / run.platform / run.run_id
         for label, path in (
             ("Report", run.artifacts.report),
             ("Report Markdown", run.artifacts.report_markdown),
@@ -1318,10 +1074,11 @@ def runs_show(context: click.Context, run_id: str, platform: str | None, open_re
             ("Evidence", run.artifacts.evidence_manifest),
             ("Suggestions", run.artifacts.suggestions),
             ("Candidate Case", run.artifacts.candidate_case),
-            ("HTML", shown.html_path),
         ):
             if path:
-                click.echo(f"{label}: .fsq/runs/{run.platform}/{run.run_id}/{Path(path).name}")
+                click.echo(f"{label}: {run_dir / path}")
+        if shown.html_path:
+            click.echo(f"HTML: {root / shown.html_path}")
         for warning in shown.warnings:
             click.echo(f"Warning: {warning}")
     else:
@@ -1374,7 +1131,7 @@ def runs_export(
 @click.pass_context
 def runs_logs(context: click.Context, run_id: str, platform: str | None, levels: tuple[str, ...], phases: tuple[str, ...], limit: int) -> None:
     """Read sanitized structured log events for one Run."""
-    result = read_run_logs(ReadRunLogsRequest(current_directory=Path.cwd(), run_id=run_id, platform=platform, levels=levels, phases=phases, limit=limit))
+    result = read_run_logs(ReadRunLogsRequest(run_id=run_id, platform=platform, levels=levels, phases=phases, limit=limit))
     if context.obj["output"] == "human":
         for event in result.events:
             suffix_parts: list[str] = []
@@ -1395,16 +1152,7 @@ def runs_logs(context: click.Context, run_id: str, platform: str | None, levels:
         _emit_terminal(context, result.model_dump(mode="json"))
 
 
-def _workspace(context: click.Context) -> Path:
-    try:
-        return require_initialized_workspace(WorkspaceRequest(current_directory=Path.cwd())).workspace
-    except ApplicationError as exc:
-        _application_error(context, exc)
-    raise AssertionError("unreachable")
-
-
 def _render_doctor(result: object) -> None:
-    click.echo(f"Workspace: {result.workspace.name}")
     click.echo(f"Status: {result.status}")
     check_labels = {
         "configuration": "Configuration",
@@ -1480,7 +1228,7 @@ def _render_doctor(result: object) -> None:
 
 
 def _inject_result_diagnosis(operation: str, value: object) -> object:
-    if operation not in {"quick-test.run", "quick-test.replay"} or not isinstance(value, dict):
+    if operation not in {"quick-test.run", "quick-test.replay", "case.create", "case.test"} or not isinstance(value, dict):
         return value
     if "suite_id" in value and isinstance(value.get("cases"), list):
         return value
@@ -1508,11 +1256,29 @@ def _inject_result_diagnosis(operation: str, value: object) -> object:
 def _machine_result_record(operation: str, payload: object) -> dict[str, object]:
     fields = payload if isinstance(payload, dict) else {}
     status = str(fields.get("status", "success"))
-    save_failure = operation == "quick-test.run" and status == "success" and fields.get("save_case_outcome") in {"conflict", "naming_failed", "failed"}
+    save_failure = operation in {"quick-test.run", "case.create"} and status == "success" and fields.get("save_case_outcome") in {"conflict", "naming_failed", "failed"}
     record = result_record(payload, operation=operation, status="failed" if save_failure else status, warnings=fields.get("warnings", []))
     if save_failure and fields.get("save_case_outcome") == "conflict":
-        record["error"] = {"code": "quick_test.save_case_conflict"}
+        record["error"] = {"code": "case.publication_conflict" if operation == "case.create" else "quick_test.save_case_conflict"}
     return record
+
+
+def _render_case_suite(value: dict[str, Any]) -> None:
+    click.echo(f"Case suite: {value['status']} ({value['passed']}/{value['total']} passed)")
+    for label, key in (("Suite result", "suite_result_path"), ("JUnit", "junit_xml_path"), ("Markdown summary", "markdown_summary_path")):
+        if value.get(key):
+            click.echo(f"{label}: {value[key]}")
+    for case in value.get("cases", ()):
+        click.echo(f"{case['status']}: {case['case_path']}")
+        if case["status"] != "success" and case.get("summary"):
+            click.echo(f"  {case['summary']}")
+        for label, key in (("Report", "report_path"), ("Suggestions", "suggestion_path"), ("Candidate Case", "candidate_case_path")):
+            if case.get(key):
+                click.echo(f"  {label}: {case[key]}")
+        for warning in case.get("warnings", ()):
+            click.echo(f"  Warning: {warning}")
+    for warning in value.get("warnings", ()):
+        click.echo(f"Warning: {warning}")
 
 
 def _emit(context: click.Context, value: object) -> None:
@@ -1520,7 +1286,9 @@ def _emit(context: click.Context, value: object) -> None:
     operation = _context_operation(context)
     enriched = _inject_result_diagnosis(operation, value) if output != "human" else value
     if output == "human":
-        if isinstance(enriched, list):
+        if operation == "case.test" and isinstance(enriched, dict) and "suite_id" in enriched:
+            _render_case_suite(enriched)
+        elif isinstance(enriched, list):
             for item in enriched:
                 click.echo(json.dumps(item, ensure_ascii=False) if isinstance(item, dict) else item)
         else:
@@ -1552,7 +1320,7 @@ def _attach_guest_exit_code_details(details: dict[str, object], exit_code: int) 
         details["guest_exit_code_name"] = described["name"]
 
 
-def _emit_sandbox_outcome(context: click.Context, outcome: object, *, case_test_suggest: bool | None = None) -> None:
+def _emit_sandbox_outcome(context: click.Context, outcome: object) -> None:
     record = getattr(outcome, "terminal_record", None)
     exit_code = int(getattr(outcome, "exit_code", ExitCode.INTERNAL))
     stderr_text = str(getattr(outcome, "stderr_text", "") or "").strip()
@@ -1581,7 +1349,7 @@ def _emit_sandbox_outcome(context: click.Context, outcome: object, *, case_test_
                 code=ApplicationErrorCode.INTERNAL_ERROR,
                 category=ApplicationErrorCategory.INTERNAL,
                 message="Windows Sandbox execution ended without a structured FSQ terminal record.",
-                action="Inspect Workspace Run artifacts and retry.",
+                action="Inspect Run artifacts and retry.",
                 details=details,
             ),
         )
@@ -1612,21 +1380,7 @@ def _emit_sandbox_outcome(context: click.Context, outcome: object, *, case_test_
         effective_exit = _normalize_cli_exit_code(exit_code, fallback_exit) if exit_code != 0 else int(fallback_exit)
         _application_error(context, app_error, exit_code_override=effective_exit)
     payload = record.get("result")
-    if context.obj["output"] == "human" and case_test_suggest is not None and isinstance(payload, dict):
-        click.echo(f"Case {payload.get('status')}: {payload.get('summary')}")
-        click.echo(f"Report: {payload.get('report_path')}")
-        if payload.get("suggestion_path") is not None:
-            click.echo(f"Suggestions: {payload.get('suggestion_path')}")
-        if payload.get("candidate_case_path") is not None:
-            click.echo(f"Candidate Case: {payload.get('candidate_case_path')}")
-        if case_test_suggest:
-            click.echo("Source Case was not modified.")
-    elif context.obj["output"] != "human" and _context_operation(context) == "case.create" and isinstance(payload, dict) and payload.get("publication_outcome") == "conflict":
-        terminal = result_record(payload, operation="case.create", status="failed", warnings=payload.get("warnings", []))
-        terminal["error"] = {"code": "case.publication_conflict"}
-        click.echo(json.dumps(terminal, ensure_ascii=False, default=str))
-    else:
-        _emit_terminal(context, payload)
+    _emit_terminal(context, payload)
     if exit_code != 0:
         result_status = str(payload.get("status", "failed")) if isinstance(payload, dict) else "failed"
         if result_status == "success":
@@ -1755,12 +1509,35 @@ def _error_exit_code(error: ApplicationError) -> ExitCode:
         return ExitCode.INTERRUPTED
     mapping = {
         "request_validation": ExitCode.USAGE,
-        "workspace_configuration": ExitCode.WORKSPACE,
-        "configuration": ExitCode.WORKSPACE,
+        "configuration": ExitCode.CONFIGURATION,
         "unavailable": ExitCode.UNAVAILABLE,
         "internal": ExitCode.INTERNAL,
     }
     return mapping[error.category.value]
+
+
+def _validate_sandbox_suite_inputs(request: QuickTestSuiteReplayRequest) -> None:
+    if request.device is not None or request.url is not None:
+        raise click.UsageError("Windows Sandbox execution does not accept --device or --url.")
+    exports = [(request.current_directory / path).resolve() for path in (request.junit_xml_path, request.markdown_summary_path) if path is not None]
+    if not exports:
+        return
+    store_root = resolve_run_store_root()
+    if len(set(exports)) != len(exports) or any(is_fsq_case_file(path) or path in request.case_paths or path.is_relative_to(store_root) for path in exports):
+        raise click.UsageError("Suite report destinations must use distinct non-Case paths outside the internal Run store.")
+
+
+def _execution_progress(context: click.Context):
+    output = context.obj["output"]
+    operation = _context_operation(context)
+
+    def progress(event: dict[str, object]) -> None:
+        if output == "jsonl":
+            click.echo(json.dumps(event_record(event, operation=operation), ensure_ascii=False, default=str))
+        elif output == "human":
+            click.echo(event.get("message") or event.get("title") or event.get("phase", ""))
+
+    return progress
 
 
 def _context_operation(context: click.Context) -> str:
@@ -1769,6 +1546,7 @@ def _context_operation(context: click.Context) -> str:
     while current is not None and current.parent is not None:
         parts.append(current.info_name or current.command.name or "unknown")
         current = current.parent
+
     return ".".join(reversed(parts)) or "fsq"
 
 

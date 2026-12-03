@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
 from session_reset import FileBaseline, ResetFailure, reset_contract, stop_verified
 
 
@@ -559,7 +560,7 @@ def test_unsupported_host_domain_starts_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(driver, "SandboxSession", forbidden)
     cases = driver.CaseSuite(driver.DEFAULT_WAA).select(domains=["settings"])[:2]
     results = driver.execute_application(SimpleNamespace(diagnose_applications=False), cases, {}, tmp_path)
-    assert all(r["status"] == "blocked_reset" and r["cleanup"] == "no_sandbox_started" for r in results)
+    assert all(r["status"] == "blocked_execution" and r["cleanup"] == "no_sandbox_started" for r in results)
 
 
 def test_original_supported_configs_and_edge_aliases_are_validated(monkeypatch):

@@ -12,7 +12,9 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from native_rules import require_guest
@@ -36,6 +38,7 @@ CONTRACTS = {
     "chrome": {"profile": "waa-chrome-profile", "registry": (r"Software\Google\Chrome",)},
     "msedge": {"profile": r"AppData\Local\Microsoft\Edge\User Data", "registry": (r"Software\Microsoft\Edge",)},
 }
+EXECUTION_DOMAINS = frozenset({"notepad", "chrome", "msedge", "windows_calc"})
 
 
 class ResetFailure(RuntimeError):
@@ -59,6 +62,11 @@ def reset_contract(domain):
     if domain not in CONTRACTS:
         raise ResetFailure("unsupported_domain:" + domain)
     return CONTRACTS[domain]
+
+
+def require_execution_support(domain, *, retained=False):
+    if domain not in EXECUTION_DOMAINS and not (retained and domain == "libreoffice_calc"):
+        raise ResetFailure("unsupported_execution_domain:" + domain)
 
 
 def require_case_reset(config):
@@ -169,6 +177,55 @@ def calc_program_files():
         check_ancestors(path)
         if not path.is_file() or path.stat().st_size == 0:
             raise ResetFailure("calc_program_file_missing", details={"path": str(path)})
+    return files
+
+
+def calculator_program_files():
+    """Resolve the stock launcher and registered Calculator package, guest-only."""
+    require_guest()
+    launcher = Path(os.environ["SystemRoot"]) / "System32" / "calc.exe"
+    files = [launcher]
+    powershell = Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    query = (
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+        "ConvertTo-Json -Compress -InputObject @(Get-AppxPackage -Name Microsoft.WindowsCalculator | "
+        "Select-Object PackageFamilyName,InstallLocation)"
+    )
+    result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", query], capture_output=True, text=True, encoding="utf-8-sig", timeout=30, check=False)
+    if result.returncode:
+        raise ResetFailure("calculator_package_query_failed", details={"exit_code": result.returncode})
+    try:
+        packages = json.loads(result.stdout)
+    except ValueError:
+        raise ResetFailure("calculator_package_query_invalid") from None
+    if not isinstance(packages, list) or len(packages) > 1:
+        raise ResetFailure("calculator_package_identity_ambiguous")
+    for package in packages:
+        if not isinstance(package, dict) or package.get("PackageFamilyName") != "Microsoft.WindowsCalculator_8wekyb3d8bbwe" or not isinstance(package.get("InstallLocation"), str):
+            raise ResetFailure("calculator_package_identity_unverified")
+        directory = Path(package["InstallLocation"])
+        root = Path(os.environ["ProgramFiles"]) / "WindowsApps"
+        if not directory.is_absolute() or directory == root or not directory.is_relative_to(root) or ".." in directory.parts:
+            raise ResetFailure("calculator_package_path_unverified")
+        manifest = directory / "AppxManifest.xml"
+        check_ancestors(manifest)
+        try:
+            applications = ET.parse(manifest).findall(".//{*}Application")
+        except ET.ParseError:
+            raise ResetFailure("calculator_manifest_invalid") from None
+        executables = set()
+        for application in applications:
+            relative = Path(application.get("Executable", ""))
+            if relative.is_absolute() or relative.drive or ".." in relative.parts or relative.name.casefold() not in {"calculator.exe", "calculatorapp.exe"}:
+                raise ResetFailure("calculator_manifest_executable_unverified")
+            executables.add(directory / relative)
+        if not executables:
+            raise ResetFailure("calculator_manifest_executable_missing")
+        files.extend(sorted(executables))
+    for path in files:
+        check_ancestors(path)
+        if not path.is_file() or path.stat().st_size == 0:
+            raise ResetFailure("calculator_program_file_missing", details={"path": str(path)})
     return files
 
 
@@ -374,6 +431,7 @@ def stop_verified(record, factory, *, guard=require_guest):
 class GuestProcesses:
     def __init__(self, domain):
         require_guest()
+        require_execution_support(domain, retained=True)
         import psutil
 
         self.psutil = psutil
@@ -381,6 +439,7 @@ class GuestProcesses:
         self.excluded = {controller.pid, *(p.pid for p in controller.parents())}
         self.since = controller.create_time()
         self.calc = domain == "libreoffice_calc"
+        self.calculator = domain == "windows_calc"
         self.office_names = {"scalc.exe", "soffice.exe", "soffice.bin", "swriter.exe", "simpress.exe", "sdraw.exe", "sbase.exe", "smath.exe"}
         applications = {
             "notepad": str(Path(os.environ["SystemRoot"]) / "System32" / "notepad.exe").casefold(),
@@ -391,6 +450,12 @@ class GuestProcesses:
         if self.calc:
             self.since = time.time()
             self.app_images = {str(path).casefold() for path in calc_program_files()}
+        if self.calculator:
+            self.since = time.time()
+            # Original Calculator cases require a text file; allow fresh Notepad,
+            # but never acquire authority over a pre-existing editor or calculator.
+            self.app_images = {str(path).casefold() for path in calculator_program_files()} | {applications["notepad"]}
+        self.calculator_names = {"calc.exe", "calculator.exe", "calculatorapp.exe", "notepad.exe"}
         self.other_apps = set(applications.values()) - self.app_images
         self.helper_images = {
             r"c:\waa_python\python.exe",
@@ -406,6 +471,10 @@ class GuestProcesses:
             # No cleanup authority is acquired until an empty Office preflight.
             if self.records():
                 raise ResetFailure("preexisting_office_or_helpers")
+        if self.calculator:
+            self.names |= self.calculator_names
+            if self.records():
+                raise ResetFailure("preexisting_calculator_or_helpers")
 
     def records(self):
         require_guest()
@@ -420,9 +489,14 @@ class GuestProcesses:
                 if self.calc and process.name().casefold() in self.office_names:
                     if process.username().rsplit("\\", 1)[-1].casefold() != "wdagutilityaccount" or process.exe().casefold() not in self.app_images or process.create_time() < self.since:
                         raise ResetFailure("office_process_not_owned_fresh_verified")
+                if self.calculator and process.name().casefold() in self.calculator_names:
+                    if process.username().rsplit("\\", 1)[-1].casefold() != "wdagutilityaccount" or process.exe().casefold() not in self.app_images or process.create_time() < self.since:
+                        raise ResetFailure("calculator_process_not_owned_fresh_verified")
                 if process.username().rsplit("\\", 1)[-1].casefold() != "wdagutilityaccount":
                     continue
                 image = process.exe().casefold()
+                if self.calculator and image in self.helper_images and process.create_time() < self.since:
+                    raise ResetFailure("preexisting_calculator_or_helpers")
                 if image not in self.app_images | self.other_apps | self.helper_images and process.create_time() >= self.since:
                     raise ResetFailure("guest_process_image_unverified")
                 if image in self.other_apps and process.create_time() >= self.since:

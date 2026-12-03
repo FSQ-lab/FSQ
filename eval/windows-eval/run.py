@@ -13,13 +13,14 @@ import sys
 from pathlib import Path
 
 from application_reports import emit_application_result
+from calculator_artifact import download_calculator_artifact, load_calculator_artifact, share_calculator_artifact
 from chrome_artifact import load_chrome_artifact, provision_chrome
 from diagnostics import SandboxFailure, error_evidence
 from goal_context import CHROME_OVERRIDES, build_goal_context
 from native_rules import case_coverage
 from notepad_artifact import load_artifact, provision_notepad
 from output_layout import auxiliary_directory, create_run_directory, save_report, update_index, write_json
-from session_reset import APP_LIFECYCLE, DEBUG_MODE, ResetFailure, execution_mode, reset_contract
+from session_reset import APP_LIFECYCLE, DEBUG_MODE, ResetFailure, execution_mode, require_execution_support, reset_contract
 from waa_eval import CaseSuite, sha256
 from wsb_driver import EVAL_ROOT, SandboxSession, contained_output
 
@@ -67,6 +68,10 @@ def arguments():
     parser.add_argument("--guest-bootstrap", type=Path, help="Optional eval-local guest-only application preparation PowerShell script")
     parser.add_argument("--notepad-artifact", type=Path, help="Pinned official Win32 Notepad directory; deploy only if missing, before guest desktop connection")
     parser.add_argument("--chrome-artifact", type=Path, help="Verified pinned Chrome MSI directory; install only in the owned Sandbox")
+    calculator = parser.add_mutually_exclusive_group()
+    calculator.add_argument("--calculator-artifact", type=Path, help="Verified official Calculator Appx/MSIX cache directory; installation is guest-user-only")
+    calculator.add_argument("--download-calculator", action="store_true", help="Explicitly download official Microsoft Store Calculator packages; never install on host or bypass agreements/licensing")
+    parser.add_argument("--accept-calculator-package-agreements", action="store_true", help="Explicit consent to Calculator package agreements; requires --download-calculator")
     parser.add_argument("--baseline-label", help="Required explicit baseline description, not an equivalence assertion")
     parser.add_argument("--fsq-timeout", type=int, default=1200)
     parser.add_argument("--session-timeout", type=int, default=1800)
@@ -74,7 +79,12 @@ def arguments():
     policy.add_argument("--reset-between-cases", action="store_true", help="Restore the finite app baseline before each case; opt-in scoring mode")
     policy.add_argument("--restart-sandbox-per-case", action="store_true", help="Use a fresh Sandbox for each case; the final Sandbox is retained unless --close-sandbox")
     parser.add_argument("--close-sandbox", action="store_true", help="Stop owned Sandbox after execution, including failure; default preserves the debugging session")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.download_calculator and (not args.execute or args.diagnose_applications):
+        parser.error("--download-calculator requires --execute without --diagnose-applications")
+    if args.accept_calculator_package_agreements and not args.download_calculator:
+        parser.error("--accept-calculator-package-agreements requires --download-calculator")
+    return args
 
 
 def selected_session_mode(args):
@@ -116,15 +126,18 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
     if any(case.domain != domain for case in cases):
         raise ValueError("An app session cannot cross original app domains")
     if not args.diagnose_applications:
+        capability = "reset" if getattr(args, "reset_between_cases", False) or getattr(args, "verify_session_reuse", False) else "execution"
         try:
-            reset_contract(domain)
-        except ResetFailure:
+            if capability == "reset":
+                reset_contract(domain)
+            require_execution_support(domain)
+        except ResetFailure as error:
             directory.mkdir(parents=True, exist_ok=True)
             write_json(
                 directory / "lifecycle.json",
                 {
-                    "stage": "blocked_reset",
-                    "reason": "unsupported_domain",
+                    "stage": "blocked_" + capability,
+                    "reason": str(error),
                     "domain": domain,
                     "session_mode": session_mode,
                     "application_lifecycle": APP_LIFECYCLE,
@@ -133,11 +146,11 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
             )
             return [
                 {
-                    "status": "blocked_reset",
+                    "status": "blocked_" + capability,
                     "score": None,
                     "case_sha256": case.identity()["sha256"],
-                    "errors": [{"reason": "unsupported_domain", "domain": domain}],
-                    "reset": {"status": "unsupported"},
+                    "errors": [{"reason": str(error), "domain": domain}],
+                    capability: {"status": "unsupported"},
                     "session_mode": session_mode,
                     "cleanup": "no_sandbox_started",
                 }
@@ -165,6 +178,7 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
         "session_mode": session_mode,
         "reset_between_cases": getattr(args, "reset_between_cases", False) or getattr(args, "verify_session_reuse", False),
         "case_overrides_sha256": sha256(CHROME_OVERRIDES) if domain == "chrome" else None,
+        "calculator_artifact_manifest_sha256": sha256(args.calculator_artifact / "manifest.json") if domain == "windows_calc" and getattr(args, "calculator_artifact", None) else None,
         "cases": [],
     }
     (directory / "compatibility.ps1").write_text(COMPATIBILITY, encoding="utf-8")
@@ -217,6 +231,9 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
             session.share(args.waa_repo / "src/win-arena-container/client/desktop_env/assets", r"C:\waa_reference_assets")
         session.share(FSQ_ROOT, r"C:\fsq_source")
         session.share(EVAL_ROOT, r"C:\waa_eval")
+        if domain == "windows_calc" and getattr(args, "calculator_artifact", None):
+            if share_calculator_artifact(session, args.calculator_artifact) != request["calculator_artifact_manifest_sha256"]:
+                raise ValueError("Calculator artifact changed before sharing")
         session.share(args.python_base, r"C:\waa_python")
         if args.fsq_config_snapshot:
             session.share(args.fsq_config_snapshot, r"C:\fsq_config")
@@ -295,7 +312,7 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
         result.update({"cleanup": "stopped_owned_sandbox" if close_on_exit else "retained_owned_sandbox", "session_mode": session_mode})
         result["app_session"] = terminal
         if terminal.get("reason") == "process_cleanup_failed":
-            result.update({"status": "blocked_reset", "score": None, "cleanup_error": "guest_process_cleanup_failed"})
+            result.update({"status": "blocked_reset" if request["reset_between_cases"] else "blocked_guest", "score": None, "cleanup_error": "guest_process_cleanup_failed"})
         if applications:
             result["applications"] = result.get("applications", []) + applications
         write_json(path, result)
@@ -519,6 +536,12 @@ def validate_execution(args, inventory, report):
         report["notepad_artifact"] = load_artifact(args.notepad_artifact)
     if args.chrome_artifact:
         report["chrome_artifact"] = load_chrome_artifact(args.chrome_artifact)
+    if getattr(args, "download_calculator", False) or getattr(args, "calculator_artifact", None):
+        if args.diagnose_applications or {case["domain"] for case in report["selected"]} != {"windows_calc"}:
+            raise ValueError("Calculator provisioning options require Calculator-only execution, not inventory diagnostics")
+        if getattr(args, "download_calculator", False):
+            args.calculator_artifact = download_calculator_artifact(accept_package_agreements=getattr(args, "accept_calculator_package_agreements", False))
+        report["calculator_artifact"] = load_calculator_artifact(args.calculator_artifact)
     if args.asset_cache:
         auxiliary_directory(EVAL_ROOT, args.asset_cache, ".cache")
     report["runtime"] = {

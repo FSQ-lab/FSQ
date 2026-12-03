@@ -55,7 +55,8 @@ def test_debug_cleanup_stops_verified_helpers_but_not_target_app(monkeypatch):
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_debug_controller_closes_app_but_preserves_profile_and_final_fsq_home(tmp_path, monkeypatch, failed):
+@pytest.mark.parametrize("domain", ["notepad", "windows_calc"])
+def test_debug_controller_closes_app_but_preserves_profile_and_final_fsq_home(tmp_path, monkeypatch, failed, domain):
     import guest_runner as guest
 
     home = tmp_path / "guest"
@@ -103,9 +104,12 @@ def test_debug_controller_closes_app_but_preserves_profile_and_final_fsq_home(tm
     monkeypatch.setattr(guest, "check_guest_readiness", lambda _: {})
     monkeypatch.setattr(guest, "validate_case_entry", lambda entry, _, **kwargs: {})
     monkeypatch.setattr(guest, "require_case_reset", lambda _: pytest.fail("No reset contract applies to debug tasks"))
+    monkeypatch.setattr(guest, "reset_contract", lambda _: pytest.fail("Debug execution must not require baseline support"))
+    monkeypatch.setattr(guest, "retained_application", lambda app: {"application": app, "program_files": []})
+    monkeypatch.setattr(guest, "prepare_calculator", lambda *args: {"status": "ready"})
     monkeypatch.setitem(sys.modules, "fsq_agent", SimpleNamespace(__file__=r"C:\fsq_source\fsq_agent\__init__.py"))
     terminal = guest.run_app_session(
-        {"domain": "notepad", "cases": entries, "sandbox_id": "owned", "fsq_sources": {}},
+        {"domain": domain, "cases": entries, "sandbox_id": "owned", "fsq_sources": {}},
         exchange,
         baseline_factory=no_baseline,
         processes_factory=Processes,
@@ -275,7 +279,7 @@ def test_unconfirmed_controller_shutdown_requests_safe_close(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("outcome", ["passed", "failed", "exception", "cleanup_failure"])
-@pytest.mark.parametrize("domain", ["chrome", "libreoffice_calc"])
+@pytest.mark.parametrize("domain", ["chrome", "libreoffice_calc", "windows_calc"])
 def test_retained_case_closes_apps_after_case_evidence_and_keeps_profile(tmp_path, monkeypatch, outcome, domain):
     import guest_runner as guest
 
@@ -292,7 +296,7 @@ def test_retained_case_closes_apps_after_case_evidence_and_keeps_profile(tmp_pat
 
     class Processes:
         def __init__(self, domain):
-            assert domain in {"chrome", "libreoffice_calc"}
+            assert domain in {"chrome", "libreoffice_calc", "windows_calc"}
 
         def close(self, *, preserve_apps=False):
             assert preserve_apps is False
@@ -318,6 +322,7 @@ def test_retained_case_closes_apps_after_case_evidence_and_keeps_profile(tmp_pat
     monkeypatch.setattr(guest, "require_guest", lambda: None)
     monkeypatch.setattr(guest, "configure_runtime", lambda _: None)
     monkeypatch.setattr(guest, "validate_case_entry", lambda *args, **kwargs: {})
+    monkeypatch.setattr(guest, "prepare_calculator", lambda *args: {"status": "ready"})
     spec = {"domain": domain, "case_id": "one", "case_sha256": "expected", "sandbox_id": "owned", "fsq_sources": {}}
     result = guest.run_retained_case(spec, exchange, case_runner=run_case, processes_factory=Processes, application_probe=lambda _: {"application": domain, "version": "fixture"})
     assert calls == ["execute", "score_and_export", "close_app_and_helpers"]

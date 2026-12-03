@@ -33,7 +33,16 @@
   对外 case 目录只发布声明且路径/哈希核验过的评分/HTML/截图包，
   不复制 guest-private runtime 或凭据。
 
-当前三种模式均仅覆盖已有 Notepad/Chrome/Edge 域，不扩展其他应用支持。
+调试执行与有限基线恢复独立：Notepad/Chrome/Edge 保持原有三种模式；
+`windows_calc` 支持不恢复基线的调试及每 case 新 Sandbox，不支持
+`--reset-between-cases` 或 `--verify-session-reuse`，这两个开关仍在启动前明确阻塞。
+未知 domain 继续拒绝执行，不把所有应用都当作可安全运行。
+Windows 计算器及所需文本编辑器的身份和清理边界见 README 的执行能力说明；
+已有计算器或 Notepad 必须保留，不能把其进程收入本次任务的清理权限。
+Windows 计算器在普通及 retained 入口均先执行自动准备：官方包复用/当前用户注册/
+显式离线制品安装 → 真实 UIA 窗口探测 → 身份核验清理探测进程 → 原始 case。
+缺包、缺权限或窗口探测失败会在模型调用前阻塞；`calc.exe` 存在不构成就绪。
+显式下载开关、离线制品和 retained 只读映射见 README 的自动准备说明。
 
 App 和 Sandbox 生命周期独立：所有 case 收尾均标记
 `application_lifecycle=close_after_case/v1`，实际 App 清理结果为

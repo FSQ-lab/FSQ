@@ -72,6 +72,86 @@ Quick Test 通过重复的 `--launch-arg=参数` 接收完整 token 列表，包
 未满分 0、未评分 0，均值 1.0。它基于各 case 最新的独立记录，不代表单次同快照 batch。
 未开始的应用只列进度，不生成虚假的已完成报告；未评分不会当作零分或通过。
 
+## 执行能力与基线恢复能力
+
+这两项能力独立检查，不以“支持恢复基线”作为所有调试执行的前提：
+
+| 原始 domain | 调试 / 每 case 新 Sandbox | retained 单 case | 有限基线恢复 |
+|---|---|---|---|
+| `notepad` / `chrome` / `msedge` | 支持 | 支持 | 支持 |
+| `windows_calc` | 支持 | 支持 | 不支持，明确阻塞 |
+| `libreoffice_calc` | 不支持 | 支持 | 不支持 |
+| 其他 domain | 未适配，明确阻塞 | 未适配，明确阻塞 | 不支持 |
+
+`--reset-between-cases` 和 `--verify-session-reuse` 仍要求有限基线契约。
+执行能力不足标记 `blocked_execution`，基线能力不足标记 `blocked_reset`；
+两者都在 host 创建 Sandbox 前阻塞，不通过增加空白基线契约绕过保护。
+
+Windows 计算器仅核验 guest 的 `%SystemRoot%\System32\calc.exe`，
+及当前用户注册的 `Microsoft.WindowsCalculator_8wekyb3d8bbwe` 包中清单声明的
+`Calculator.exe` / `CalculatorApp.exe`；包必须位于 `%ProgramFiles%\WindowsApps`，
+拒绝不明路径、重解析路径、歧义注册、缺失文件或查询失败，不自动安装或猜路径。
+启动前若已有计算器或 Notepad，直接阻塞且不关闭旧窗口；
+原 case 需要把结果保存为文本，因此仅允许额外清理本次新建的 System32 Notepad。
+收尾仍逐 PID 核验路径、创建时间和 WDAG 用户，不终止共享的 ApplicationFrameHost。
+程序版本和文件哈希进入应用诊断。能力支持不代表模型任务或原评分通过；
+本次验证包含 mock 回归和当前 guest 程序文件的只读检查，已核实 `calc.exe` 文件，
+但没有启动计算器 GUI、运行真实 case 或关闭保留的 Sandbox。
+
+### Windows 计算器自动准备
+
+`windows_calc` 在原始 setup 和任何模型调用前，都会经过
+[calculator_setup.py](calculator_setup.py)：
+
+1. 拒绝已有计算器、Notepad 或自动化进程，不关闭旧窗口。
+2. 检查当前用户的官方 Calculator 包及 `ms-calculator:` 协议。包已注册则复用；
+   有已安装的官方包但未注册时，用 `Add-AppxPackage -Register` 为 guest 当前用户注册。
+3. 无可用包时，只使用明确提供、哈希固定的微软官方 Appx/MSIX 主包及其声明依赖。
+   缺包、权限不足、签名/版本不符均明确阻塞，不用 `calc.exe` 文件存在冒充应用就绪。
+4. 实际打开一次计算器，按 FSQ 使用的标题/Window/可见/可用条件验证唯一 UIA 窗口；
+   窗口允许由 UWP frame host 承载，不以窗口 PID 等于启动器 PID 为前提。
+5. 按路径、创建时间、用户和 PID 再核验后关闭探测进程，再执行不变的原始 case。
+   准备失败不启动 case、不调用模型、不伪造评分。清理不能确认时明确报告失败。
+
+准备结果写入 `calculator-preparation.json`，并随最终结果和紧凑报告保留
+`calculator_preparation`。安装/注册只在 Sandbox 的 WDAG 登录用户下进行，
+不以 System 用户代替注册，不强制关闭其他应用或覆盖不同的已装版本。
+
+**普通运行**：在已有完整的 `run.py --execute --domain windows_calc ...` 命令后，
+追加 `--download-calculator`，显式允许宿主机通过 WinGet 从微软 Store 下载
+产品 `9WZDNCRFHVN5`（x64），但不在宿主机安装。也可用
+`--calculator-artifact <缓存目录>` 复用已核验制品；两个选项互斥。
+制品包含实际版本、所有选中包的 SHA256、发布者和递归依赖清单，
+存放在忽略的 `.cache/calculator/`，只读共享给 guest。
+
+**只准备离线制品，不运行 case**：
+
+```powershell
+$E = 'C:\Users\toyu\code\FSQ\eval\windows-eval'
+& "$E\.venv\Scripts\python.exe" "$E\calculator_artifact.py" --download
+```
+
+该命令只下载和验证签名，不安装任何宿主应用。微软 Store 要求登录、接受条款或
+组织离线许可授权时，命令会明确阻塞；不会自动接受协议、跳过许可、切换第三方源或重试。
+明确阅读并同意应用包条款后，可为离线下载命令追加 `--accept-package-agreements`，
+或为普通运行追加 `--accept-calculator-package-agreements`（必须同时选择
+`--download-calculator`）。默认不接受条款；这些参数不接受新的源条款，
+也不代替账户登录、提权或组织许可授权。
+若微软离线许可接口拒绝当前 Entra 账号权限，明确返回
+`offline_license_privilege_required` 并停止；不会把许可失败留下的下载文件
+发布成可安装制品，也不跳过许可继续安装。
+主包及依赖先复制到 guest 私有临时目录，再次核验 Microsoft 签名和哈希后安装。
+
+**retained 单 case** 使用相同准备器：host 在既有 owned session 上调用
+`calculator_artifact.share_calculator_artifact(session, artifact_directory)`，
+将返回值放入新请求的 `calculator_artifact_manifest_sha256`，再保存请求。
+该 helper 自动完成固定只读映射及 manifest 哈希绑定，不需要手工指定包名或依赖；
+无制品时仍可尝试注册已安装包，否则明确阻塞，不改变原 case 或评分。
+本功能的 mock 回归不是实际微软包下载、安装、窗口或评分成功的证据。
+现有 guest 的缺包前置阻塞已实测：当前用户和 AllUsers 查询均无 Calculator 包时，
+准备器返回 `calculator_install_artifact_required`，不启动原 case、模型或 GUI，
+也不下载、安装或重新注册。该负向验证不代表实际安装已经通过。
+
 ## 目录说明
 
 | 位置 | 用途 |

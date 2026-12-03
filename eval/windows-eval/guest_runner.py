@@ -17,6 +17,7 @@ import time
 import uuid
 from pathlib import Path
 
+from calculator_setup import prepare_calculator
 from case_progress import CaseProgress
 from cli_evidence import project as project_cli
 from fsq_evidence import export_run_evidence
@@ -33,10 +34,12 @@ from session_reset import (
     GuestProcesses,
     ResetFailure,
     calc_program_files,
+    calculator_program_files,
     check_ancestors,
     checked_tree,
     is_reparse,
     require_case_reset,
+    require_execution_support,
     reset_contract,
     reset_os_details,
 )
@@ -374,13 +377,19 @@ def retained_application(domain):
     require_guest()
     import win32api
 
-    if domain == "libreoffice_calc":
+    if domain in {"libreoffice_calc", "windows_calc"}:
         files = []
-        for path in calc_program_files():
+        for path in calc_program_files() if domain == "libreoffice_calc" else calculator_program_files():
             info = win32api.GetFileVersionInfo(str(path), "\\")
             ms, ls = info["FileVersionMS"], info["FileVersionLS"]
             files.append({"executable": str(path), "version": f"{ms >> 16}.{ms & 65535}.{ls >> 16}.{ls & 65535}", "exe_sha256": sha256(path)})
-        return {"application": domain, **files[0], "program_files": files, "source": "retained_guest_live_version_probe"}
+        primary = files[0]
+        if domain == "windows_calc":
+            actual = [item for item in files if Path(item["executable"]).name.casefold() in {"calculator.exe", "calculatorapp.exe"}]
+            if len(actual) != 1:
+                raise ResetFailure("calculator_registered_application_file_ambiguous")
+            primary = actual[0]
+        return {"application": domain, **primary, "program_files": files, "source": "retained_guest_live_version_probe"}
     executable = {
         "chrome": Path(os.environ["ProgramFiles"]) / "Google" / "Chrome" / "Application" / "chrome.exe",
         "msedge": Path(os.environ["ProgramFiles(x86)"]) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
@@ -401,8 +410,7 @@ def run_retained_case(spec, exchange, *, case_runner=run_case, processes_factory
     """Run one prepared-guest case with the same mandatory app cleanup as a batch."""
     global EXCHANGE, SCRATCH, _CASE_PROGRESS
     require_guest()
-    if spec["domain"] != "libreoffice_calc":
-        reset_contract(spec["domain"])
+    require_execution_support(spec["domain"], retained=True)
     if spec.get("reset_between_cases") or spec.get("verify_session_reuse"):
         raise ValueError("A retained single case does not capture or restore an application baseline")
     EXCHANGE = exchange
@@ -430,6 +438,8 @@ def run_retained_case(spec, exchange, *, case_runner=run_case, processes_factory
         catalogue = Path(r"C:\fsq_source\fsq_agent\config\applications.windows.yaml")
         if spec.get("application_catalogue_sha256") and sha256(catalogue) != spec["application_catalogue_sha256"]:
             raise ValueError("Application catalogue changed")
+        if spec["domain"] == "windows_calc":
+            result["calculator_preparation"] = prepare_calculator(spec, exchange)
         processes = processes_factory(spec["domain"])
         applications = [application_probe(spec["domain"])]
         fsq_home = HOME / ".fsq"
@@ -446,6 +456,10 @@ def run_retained_case(spec, exchange, *, case_runner=run_case, processes_factory
         )
         if isinstance(error, ResetFailure):
             result["errors"][0].update(reason=str(error), details=error.details)
+        if spec["domain"] == "windows_calc" and (exchange / "calculator-preparation.json").is_file():
+            result["calculator_preparation"] = json.loads((exchange / "calculator-preparation.json").read_bytes())
+            if result["calculator_preparation"].get("cleanup") == "failed":
+                result["application_cleanup"] = "failed"
     finally:
         progress.record("cleanup", "running")
         try:
@@ -488,6 +502,12 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
     require_guest()
     reset_enabled = spec.get("reset_between_cases", False) or spec.get("verify_session_reuse", False)
     session_mode = spec.get("session_mode", RESET_MODE if reset_enabled else DEBUG_MODE)
+    failure_status = "blocked_reset" if reset_enabled else "blocked_guest"
+    failure_stage = "app_reset" if reset_enabled else "app_execution"
+    if not spec.get("diagnose_applications"):
+        require_execution_support(spec["domain"])
+        if reset_enabled:
+            reset_contract(spec["domain"])
     session_root = HOME / "waa_session"
     session_root.mkdir(exist_ok=False)
     runtime = session_root / "runtime"
@@ -503,7 +523,7 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
             raise ValueError("FSQ checkout changed")
     if len({c["case_id"] for c in spec["cases"]}) != len(spec["cases"]):
         raise ValueError("Duplicate case IDs")
-    processes = processes_factory(spec["domain"])
+    processes = None
     applications = []
     baseline = None
     active_entry = None
@@ -518,11 +538,15 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
             child = exchange / entry["case_id"]
             if is_reparse(child) or json.loads((child / "request.json").read_bytes()) != entry:
                 raise ValueError("Case exchange/request identity mismatch")
+        if spec["domain"] == "windows_calc" and not spec.get("diagnose_applications"):
+            prepare_calculator(spec, exchange)
+        processes = processes_factory(spec["domain"])
         if not spec.get("diagnose_applications"):
-            reset_contract(spec["domain"])
             if os.path.lexists(HOME / ".fsq"):
                 raise ResetFailure("preexisting_fsq_home")
             check_guest_readiness(exchange / "session-readiness.png")
+            if spec["domain"] == "windows_calc":
+                applications.append(retained_application(spec["domain"]))
             if spec.get("bootstrap"):
                 bootstrap = subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", spec["bootstrap"]], cwd=runtime)
                 if bootstrap.wait(timeout=600) != 0:
@@ -557,9 +581,11 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
             os.chdir(SCRATCH)
             result = {
                 "score": None,
-                "status": "blocked_reset",
+                "status": failure_status,
                 "reset": {"status": "failed" if reset_enabled else "not_requested", "baseline_id": baseline.identity if baseline else None, "mode": session_mode},
             }
+            if spec["domain"] == "windows_calc" and (exchange / "calculator-preparation.json").is_file():
+                result["calculator_preparation"] = json.loads((exchange / "calculator-preparation.json").read_bytes())
             stopped = False
             previous_progress = _CASE_PROGRESS
             progress = _CASE_PROGRESS = CaseProgress(EXCHANGE, dict(spec, **entry))
@@ -572,8 +598,9 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
                 # This ordering is deliberate: close -> restore -> original case setup.
                 stopped_pids = processes.close() if reset_enabled else []
                 for app in applications:
-                    if sha256(Path(app["executable"])) != app["exe_sha256"]:
-                        raise ResetFailure("application_executable_drift")
+                    for executable in app.get("program_files", [app]):
+                        if sha256(Path(executable["executable"])) != executable["exe_sha256"]:
+                            raise ResetFailure("application_executable_drift")
                 if baseline:
                     result["reset"] = baseline.restore()
                 if spec.get("verify_session_reuse"):
@@ -589,12 +616,12 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
                     stopped = True
                     result["session_stop_reason"] = "guest_operation_timeout"
             except Exception as error:
-                progress.record(progress.data.get("phase", "preparing"), "failed", failure_stage="app_reset", error_type=type(error).__name__)
+                progress.record(progress.data.get("phase", "preparing"), "failed", failure_stage=failure_stage, error_type=type(error).__name__)
                 result.update(
                     {
-                        "status": "blocked_reset",
+                        "status": failure_status,
                         "score": None,
-                        "errors": [{"stage": "app_reset", "exception": type(error).__name__, "reason": str(error) if isinstance(error, ResetFailure) else "reset_or_cleanup_failed"}],
+                        "errors": [{"stage": failure_stage, "exception": type(error).__name__, "reason": str(error) if isinstance(error, ResetFailure) else "preparation_or_cleanup_failed"}],
                     }
                 )
                 if isinstance(error, ResetFailure):
@@ -623,7 +650,7 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
                     progress.record("cleanup", "completed", cleanup_status=result["application_cleanup"])
                 except Exception as error:
                     progress.record("cleanup", "failed", error_type=type(error).__name__)
-                    result.update({"status": "blocked_reset", "score": None, "cleanup_error": str(error) if isinstance(error, ResetFailure) else type(error).__name__})
+                    result.update({"status": failure_status, "score": None, "cleanup_error": str(error) if isinstance(error, ResetFailure) else type(error).__name__})
                     result["application_cleanup"] = "failed"
                     if isinstance(error, ResetFailure):
                         result["cleanup_details"] = error.details
@@ -658,32 +685,41 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
                 break
     except Exception as error:
         # No retry or restart: fail the app before any task if capture/bootstrap fails.
-        terminal.update({"status": "stopped", "reason": "blocked_reset", "exception": type(error).__name__})
+        terminal.update({"status": "stopped", "reason": failure_status, "exception": type(error).__name__})
         failed = active_entry or spec["cases"][0]
         failure_details = error.details if isinstance(error, ResetFailure) else reset_os_details(error) if isinstance(error, OSError) else {}
+        if spec["domain"] == "windows_calc" and (exchange / "calculator-preparation.json").is_file():
+            if json.loads((exchange / "calculator-preparation.json").read_bytes()).get("cleanup") == "failed":
+                terminal["reason"] = "process_cleanup_failed"
         atomic_result(
             exchange / failed["case_id"] / "result.json",
             {
-                "status": "blocked_reset",
+                "status": failure_status,
                 "score": None,
-                "reset": {"status": "session_failed" if baseline else "baseline_capture_failed", "baseline_id": baseline.identity if baseline else None},
+                "reset": {"status": ("session_failed" if baseline else "baseline_capture_failed") if reset_enabled else "not_requested", "baseline_id": baseline.identity if baseline else None},
                 "case_sha256": failed["case_sha256"],
                 "sandbox_id": spec["sandbox_id"],
                 "session_mode": session_mode,
                 "errors": [
                     {
-                        "stage": "app_baseline",
+                        "stage": "app_baseline" if reset_enabled else "app_preparation",
                         "exception": type(error).__name__,
-                        "reason": str(error) if isinstance(error, ResetFailure) else "baseline_preparation_failed",
+                        "reason": str(error) if isinstance(error, ResetFailure) else "session_preparation_failed",
                         "details": failure_details,
                     }
                 ],
+                **(
+                    {"calculator_preparation": json.loads((exchange / "calculator-preparation.json").read_bytes())}
+                    if spec["domain"] == "windows_calc" and (exchange / "calculator-preparation.json").is_file()
+                    else {}
+                ),
             },
         )
     finally:
         # Failure here is explicit; the host will stop the VM, never run another case.
         try:
-            processes.close()
+            if processes is not None:
+                processes.close()
         except Exception as error:
             terminal.update({"status": "stopped", "reason": "process_cleanup_failed", "exception": type(error).__name__})
         os.chdir(original_cwd)

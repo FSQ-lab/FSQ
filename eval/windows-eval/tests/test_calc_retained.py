@@ -350,9 +350,10 @@ def test_office_preflight_failure_blocks_retained_preparation_and_cleanup(tmp_pa
 
 
 @pytest.mark.parametrize("flag", ["reset_between_cases", "verify_session_reuse"])
-def test_retained_calc_never_captures_or_restores_reset_baseline(tmp_path, flag):
+@pytest.mark.parametrize("domain", ["libreoffice_calc", "windows_calc"])
+def test_retained_calc_never_captures_or_restores_reset_baseline(tmp_path, flag, domain):
     with pytest.raises(ValueError, match="does not capture or restore"):
-        guest.run_retained_case({"domain": "libreoffice_calc", flag: True}, tmp_path)
+        guest.run_retained_case({"domain": domain, flag: True}, tmp_path)
 
 
 def test_calc_standalone_runner_blocks_before_preparation(tmp_path, monkeypatch):

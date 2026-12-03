@@ -255,7 +255,8 @@ def test_attached_finalization_reports_only_safe_primary_and_secondary_facts(tmp
             fail_io(secondary=True)
 
     def scandir(path):
-        if fault == "nested_scan" and running and copy_started and Path(path) == (mirror / evidence).parent:
+        # Match the copy's Path directly; POSIX rmtree also calls scandir with an fd.
+        if fault == "nested_scan" and running and copy_started and path == (mirror / evidence).parent:
             fail_io()
         return original_scandir(path)
 

@@ -7,13 +7,16 @@ import os
 import subprocess
 import sys
 import time
+import warnings
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import cache
 from math import ceil, hypot
 from pathlib import Path
+from types import FrameType
 from typing import Any, TypeVar
+from urllib.parse import quote
 from xml.etree import ElementTree
 
 from pydantic import BaseModel
@@ -132,6 +135,47 @@ class _PopupWindowDisappearedError(RuntimeError):
     """A popup vanished during the Win32 owner lookup without a native error code."""
 
 
+def _probe_foreground_diagnostic(probe: Callable[..., _T], *args: Any) -> _T | None:
+    with suppress(Exception):
+        return probe(*args)
+    return None
+
+
+def _focus_request_outcome(set_focus: Callable[[], object]) -> str:
+    if getattr(set_focus, "__module__", None) != "pywinauto.controls.uiawrapper":
+        set_focus()
+        return "not_raised"
+
+    focus_code = getattr(set_focus, "__code__", None)
+    if focus_code is None or sys.getprofile() is not None:
+        set_focus()
+        return "not_observed"
+
+    # Pinned UIA set_focus turns COMError into a direct warnings.warn call. Observe
+    # that call on this thread without reading its text or changing global warning policy.
+    warned = False
+
+    def _observe_warning(frame: FrameType, event: str, arg: object) -> None:
+        nonlocal warned
+        if event == "c_call" and arg is warnings.warn and frame.f_code is focus_code:
+            warned = True
+
+    try:
+        sys.setprofile(_observe_warning)
+    except Exception:  # noqa: BLE001 - a runtime audit hook can deny profiling; still request focus.
+        set_focus()
+        return "not_observed"
+    try:
+        set_focus()
+    finally:
+        # Always disarm the observer, including when a runtime audit hook denies removal.
+        focus_code = None
+        if sys.getprofile() is _observe_warning:
+            with suppress(Exception):
+                sys.setprofile(None)
+    return "warning" if warned else "not_raised"
+
+
 def _normalize_windows_executable_path(raw_path: str) -> str:
     expanded = ntpath.expandvars(raw_path.strip().strip('"'))
     if os.name == "nt":
@@ -187,6 +231,8 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         self._launched_pid: int | None = None
         self._launched_at: float | None = None
         self._bound_handle: int | None = None
+        self._set_focus_error = "not_called"
+        self._observed_foreground_hwnd: int | None = None
         self._pre_existing_handles: set[int] = set()
         self._pre_existing_visible_non_iconic_handles: set[int] = set()
         self._pre_existing_pids: set[int] = set()
@@ -758,7 +804,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         control.click_input()
         if hwnd is not None:
             self._require_foreground(hwnd)
-            control.set_focus()
+            self._set_focus_error = _focus_request_outcome(control.set_focus)
         if params.clear:
             self._require_foreground(hwnd)
             control.type_keys("^a{BACKSPACE}", with_spaces=True, set_foreground=hwnd is None)
@@ -1409,13 +1455,13 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             if minimized and callable(restore):
                 restore()
         set_focus = getattr(window, "set_focus", None)
-        if callable(set_focus):
-            set_focus()
+        self._set_focus_error = _focus_request_outcome(set_focus) if callable(set_focus) else "not_called"
         if hwnd is not None:
             self._wait_for_foreground(hwnd)
         return window, hwnd
 
     def _wait_for_foreground(self, hwnd: int) -> None:
+        self._observed_foreground_hwnd = None
         deadline = time.monotonic() + _FOREGROUND_WAIT_SECONDS
         while time.monotonic() < deadline:
             # A popup may close between its PID and owner queries. Retry only during activation.
@@ -1433,20 +1479,56 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             if verified:
                 return
             time.sleep(min(remaining, _FOREGROUND_POLL_SECONDS))
-        raise RuntimeError(_FOREGROUND_ERROR.format(hwnd=hwnd))
+        raise self._foreground_error(hwnd, phase="activation_wait")
 
     def _require_foreground(self, hwnd: int | None) -> None:
         if hwnd is not None and not self._is_target_foreground(hwnd):
-            raise RuntimeError(_FOREGROUND_ERROR.format(hwnd=hwnd))
+            raise self._foreground_error(hwnd, phase="pre_dispatch")
 
     def _is_target_foreground(self, hwnd: int) -> bool:
+        self._observed_foreground_hwnd = None
         if self._bound_handle in (None, hwnd) and not self._is_window_iconic(hwnd):
             foreground = self._foreground_window_handle()
+            self._observed_foreground_hwnd = foreground
             if foreground == hwnd:
                 return True
             target_pid = self._window_process_id(hwnd)
-            return target_pid is not None and self._is_owned_popup(foreground, hwnd, target_pid) and self._foreground_window_handle() == foreground
+            if target_pid is not None and self._is_owned_popup(foreground, hwnd, target_pid):
+                self._observed_foreground_hwnd = self._foreground_window_handle()
+                return self._observed_foreground_hwnd == foreground
         return False
+
+    def _foreground_error(self, hwnd: int, *, phase: str) -> RuntimeError:
+        # Preserve the gate's observation; only sample anew if the gate never read the foreground.
+        fg_hwnd = self._observed_foreground_hwnd
+        fg_source = "gate"
+        if fg_hwnd is None:
+            fg_source = "diagnostic"
+            fg_hwnd = _probe_foreground_diagnostic(self._foreground_window_handle)
+        target_pid = _probe_foreground_diagnostic(self._window_process_id, hwnd)
+        target_iconic = _probe_foreground_diagnostic(self._is_window_iconic, hwnd)
+        fg_pid = _probe_foreground_diagnostic(self._window_process_id, fg_hwnd) if fg_hwnd else None
+        fg_owner = _probe_foreground_diagnostic(self._window_owner_handle, fg_hwnd) if fg_hwnd else None
+        fg_class = _probe_foreground_diagnostic(self._window_class_name, fg_hwnd) if fg_hwnd else None
+        process_path = _probe_foreground_diagnostic(self._process_executable_path, fg_pid) if fg_pid else None
+        fg_process = self._foreground_diagnostic_token(ntpath.basename(process_path)) if process_path else None
+        return RuntimeError(
+            f"{_FOREGROUND_ERROR.format(hwnd=hwnd)} phase={phase} target_pid={target_pid} target_iconic={target_iconic}"
+            f" fg_hwnd={fg_hwnd} fg_source={fg_source} fg_pid={fg_pid} fg_process={fg_process} fg_class={self._foreground_diagnostic_token(fg_class)}"
+            f" fg_owner_hwnd={fg_owner} set_focus_error={self._set_focus_error}"
+        )
+
+    def _foreground_diagnostic_token(self, value: str | None) -> str | None:
+        if not value or len(value) > 255 or any(ord(char) < 32 or char in "/\\:" for char in value):
+            return None
+        if any(secret and secret in value for secret in self._snapshot_secret_values):
+            return None
+        return quote(value, safe="#", errors="surrogatepass")
+
+    def _window_class_name(self, hwnd: int) -> str:
+        from win32gui import GetClassName
+
+        return GetClassName(hwnd)
 
     def _is_win32_window(self, hwnd: int) -> bool:
         if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:

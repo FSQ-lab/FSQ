@@ -887,7 +887,11 @@ class WindowsLocator(BaseModel):
     title: str | None = Field(default=None, description="Exact literal control title. Mutually exclusive with title_re.")
     title_re: str | None = Field(
         default=None,
-        description="Python regex searched within the control title. For dynamic text (counts, timestamps, progress, sizes, or memory usage), prefer title_re and anchor the stable portion. Use instead of title.",
+        description=(
+            "Python regex searched within the control title. Mutually exclusive with title. "
+            "For dynamic text (counts, timestamps, progress, sizes, or memory usage), prefer title_re and anchor it on the stable core text. "
+            "If a dynamic suffix or decorative label may be absent or appear later, match only the stable core text or make the whole decoration optional, including its separator."
+        ),
     )
     control_type: str | None = Field(default=None, description="Windows control type to match.")
     automation_id: str | None = Field(default=None, description="Automation id to match.")

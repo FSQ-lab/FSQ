@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import os
+import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,15 +21,12 @@ from fsq_agent.application.contracts import (
     DoctorRequest,
     DoctorResult,
     DoctorStatusDetail,
-    DoctorWorkspaceSummary,
     PlatformDiagnosticContext,
-    RegisteredPlatformDoctorRequest,
     SandboxBackend,
 )
-from fsq_agent.config import inspect_registered_workspace, list_workspace_registry, load_workspace_platform_settings, validate_strict_core_settings
+from fsq_agent.config import load_platform_settings, validate_strict_core_settings
 from fsq_agent.core import CapabilityDefinitionFactory, CapabilityRegistry, CommonPlatformTools
 from fsq_agent.environments import PlatformRuntimeService
-from fsq_agent.models import ConfigurationError
 from fsq_agent.providers import check_provider_readiness
 
 _PLATFORMS = ("android", "web", "windows", "macos", "ios")
@@ -40,114 +38,72 @@ _COMMAND_DEPENDENCIES = {
 }
 
 
-def diagnose_workspace(request: DoctorRequest) -> DoctorResult:
-    root = request.current_directory.expanduser().resolve()
+def _default_host_platforms() -> tuple[str, ...]:
+    if sys.platform == "win32":
+        applicable = {"android", "web", "windows"}
+    elif sys.platform == "darwin":
+        applicable = {"android", "web", "macos", "ios"}
+    else:
+        applicable = {"android", "web"}
+    return tuple(platform for platform in _PLATFORMS if platform in applicable)
+
+
+def _diagnose_host_platform(
+    platform: str,
+    *,
+    user_config_root: Path | None = None,
+    sandbox: SandboxBackend | None = None,
+) -> DoctorPlatformResult:
+    context = PlatformDiagnosticContext(
+        platform=platform,  # type: ignore[arg-type]
+        application_pending=True,
+        require_explicit_selection=True,
+        sandbox=sandbox,
+    )
     try:
-        entry = next((item for item in list_workspace_registry() if item.root_path.resolve() == root), None)
-    except ConfigurationError as exc:
-        raise _workspace_configuration_error("workspace_registry", exc) from None
-    except Exception as exc:  # noqa: BLE001 - trust-boundary defects become a redacted internal error.
-        raise _workspace_internal_error("workspace_registry", exc) from None
-    if entry is None:
-        raise ApplicationError(
-            code=ApplicationErrorCode.WORKSPACE_NOT_INITIALIZED,
-            category=ApplicationErrorCategory.WORKSPACE_CONFIGURATION,
-            message="The current directory is not an initialized FSQ Workspace.",
-            action="Run 'fsq init' here or change to an initialized FSQ Workspace.",
-        )
-    try:
-        workspace_status = inspect_registered_workspace(entry.name, validate_target_paths=False)
-        inventory_root = workspace_status.root_path.resolve()
-        inventory_platforms = workspace_status.platforms
-        status_by_platform = {item.platform: item for item in inventory_platforms}
-    except ConfigurationError as exc:
-        raise _workspace_configuration_error("workspace_inventory", exc) from None
-    except Exception as exc:  # noqa: BLE001 - trust-boundary defects become a redacted internal error.
-        raise _workspace_internal_error("workspace_inventory", exc) from None
-    if inventory_root != root:
-        raise _workspace_postcondition_error("workspace_root_mismatch")
-    if not inventory_platforms:
-        raise _workspace_postcondition_error("workspace_inventory_empty")
-    if request.sandbox is not None:
+        settings = load_platform_settings(platform, user_config_root=user_config_root, initialize_missing=False)
+    except Exception:  # noqa: BLE001 - diagnostic isolation returns a safe check result.
+        settings = None
+    return diagnose_platform_settings(settings, context=context, sandbox=sandbox)
+
+
+def diagnose_host(request: DoctorRequest) -> DoctorResult:
+    """Report host and Provider health without selecting a project target."""
+    if request.sandbox is not None and request.platform is not None:
         owning_platform = SANDBOX_BACKEND_PLATFORMS[request.sandbox]
-        if owning_platform not in status_by_platform:
+        if request.platform != owning_platform:
             raise ApplicationError(
-                code=ApplicationErrorCode.CONFIGURATION_INVALID,
-                category=ApplicationErrorCategory.WORKSPACE_CONFIGURATION,
-                message=f"Platform '{owning_platform}' is not configured in this Workspace for --sandbox {request.sandbox} diagnostics.",
-                action=f"Initialize '{owning_platform}' in this Workspace (`fsq init --platform {owning_platform} ...`) or omit --sandbox {request.sandbox}.",
-                details={"stage": "workspace_inventory", "reason": f"{owning_platform}_platform_missing", "sandbox": request.sandbox},
+                code=ApplicationErrorCode.CASE_INVALID,
+                category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                message=f"--sandbox {request.sandbox} is supported only with --platform {owning_platform}.",
+                action=f"Use --platform {owning_platform} with --sandbox {request.sandbox}, or omit --sandbox.",
+                details={"platform": request.platform, "sandbox": request.sandbox},
             )
+    if request.platform is not None:
+        target_platforms: tuple[str, ...] = (request.platform,)
+    elif request.sandbox is not None:
+        target_platforms = (SANDBOX_BACKEND_PLATFORMS[request.sandbox],)
+    else:
+        target_platforms = _default_host_platforms()
 
     platforms = tuple(
-        _diagnose_platform(
+        _diagnose_host_platform(
             platform,
-            root,
-            status_by_platform[platform],
+            user_config_root=request.user_config_root,
             sandbox=(request.sandbox if request.sandbox is not None and SANDBOX_BACKEND_PLATFORMS[request.sandbox] == platform else None),
         )
         for platform in _PLATFORMS
-        if platform in status_by_platform
+        if platform in target_platforms
     )
     result_status = _summary_status([command.status for item in platforms for command in (item.commands.case_test, item.commands.case_test_suggest, item.commands.case_create)])
     actions = tuple(dict.fromkeys(detail.action for item in platforms for detail in _details(item) if detail.action))
     warnings = _detect_fsq_path_shadowing_warnings()
     return DoctorResult(
         status=result_status,
-        workspace=DoctorWorkspaceSummary(name=entry.name, root=root),
         platforms=platforms,
         actions=actions,
         warnings=warnings,
     )
-
-
-def diagnose_registered_platform(request: RegisteredPlatformDoctorRequest) -> DoctorResult:
-    try:
-        status = inspect_registered_workspace(request.workspace_name, request.user_config_root, validate_target_paths=False)
-        selected = next((item for item in status.platforms if item.platform == request.platform), None)
-    except ConfigurationError as exc:
-        raise _workspace_configuration_error("workspace_inventory", exc) from None
-    except Exception as exc:  # noqa: BLE001 - trust-boundary defects become a redacted internal error.
-        raise _workspace_internal_error("workspace_inventory", exc) from None
-    if selected is None:
-        raise _workspace_postcondition_error("registered_platform_missing")
-    result = _diagnose_platform(request.platform, status.root_path, selected, request.user_config_root, target_id=request.target_id)
-    return DoctorResult(
-        status=result.status,
-        workspace=DoctorWorkspaceSummary(name=status.name, root=status.root_path),
-        platforms=(result,),
-        actions=tuple(dict.fromkeys(item.action for item in _details(result) if item.action)),
-    )
-
-
-def _diagnose_platform(
-    platform: str,
-    root: Path,
-    workspace_platform,
-    user_config_root: Path | None = None,
-    *,
-    target_id: str | None = None,
-    sandbox: SandboxBackend | None = None,
-) -> DoctorPlatformResult:
-    unavailable = DoctorStatusDetail(status="error", code="doctor.configuration_invalid", message=workspace_platform.message, action=workspace_platform.action)
-    if workspace_platform.status != "available":
-        checks = DoctorChecks(configuration=unavailable, **{name: _blocked("configuration") for name in _CHECK_ORDER[1:]})
-        commands = _commands(checks)
-        return DoctorPlatformResult(platform=platform, status="unavailable", checks=checks, commands=commands)
-    try:
-        settings = load_workspace_platform_settings(root, platform, user_config_root) if user_config_root is not None else load_workspace_platform_settings(root, platform)
-    except Exception:  # noqa: BLE001 - diagnostic isolation returns a safe check result.
-        checks = DoctorChecks(configuration=unavailable, **{name: _blocked("configuration") for name in _CHECK_ORDER[1:]})
-        commands = _commands(checks)
-        return DoctorPlatformResult(platform=platform, status="unavailable", checks=checks, commands=commands)
-
-    if platform == "android" and target_id is not None:
-        settings = settings.model_copy(deep=True)
-        settings.harness.android.serial = target_id
-    elif platform == "ios" and target_id is not None:
-        settings = settings.model_copy(deep=True)
-        settings.harness.ios.udid = target_id
-    return diagnose_platform_settings(settings, sandbox=sandbox) if sandbox is not None else diagnose_platform_settings(settings)
 
 
 def diagnose_platform_settings(
@@ -182,9 +138,9 @@ def diagnose_platform_settings(
     prerequisite_facts = _safe_prerequisites(environment, settings, context, sandbox=effective_sandbox) if effective_sandbox is not None else _safe_prerequisites(environment, settings, context)
     prerequisites = tuple(DoctorPrerequisite.model_validate(item.model_dump(exclude={"target_id"})) for item in prerequisite_facts)
     runtime_check = _safe_check("runtime", lambda: _runtime(environment, platform))
-    configuration = _pending("workspace") if context is not None and context.workspace_pending else _ready("Platform configuration is ready.")
-    unresolved_native = context is not None and context.application_pending and platform != "web"
-    if unresolved_native:
+    configuration = _ready("Platform configuration is ready.")
+    target_pending = context is not None and context.application_pending and (platform != "web" or settings.harness.web.browser_executable_path is None)
+    if target_pending:
         target_configuration = _pending("application")
         failed = next(
             (item for item in prerequisite_facts if item.status in {"unavailable", "error"} or (item.status == "not_applicable" and item.code == "windows.dependency_unavailable")),
@@ -208,7 +164,7 @@ def diagnose_platform_settings(
             target_availability = _safe_check("target_availability", lambda: environment.check_target_availability(settings, prerequisite_facts))
     foundation = (runtime_check, target_configuration, target_availability)
     strict_core = _dependent_check("strict_core", (configuration, *foundation), lambda: _strict(settings))
-    if provider_checks or platform not in {"android", "ios", "macos"}:
+    if provider_checks:
         provider = _safe_check("provider", lambda: _provider_readiness(settings))
         suggestion = _safe_check("suggestion_analyzer", lambda: check_case_suggestion_readiness(settings))
         dynamic = _dependent_check("dynamic_agent", (*foundation, strict_core, provider), lambda: check_dynamic_agent_readiness(settings))
@@ -391,39 +347,6 @@ def _details(platform: DoctorPlatformResult):
     ]
 
 
-def _workspace_configuration_error(stage: str, error: ConfigurationError) -> ApplicationError:
-    message = str(error)
-    if not message or "\n" in message or "\r" in message:
-        message = "The registered FSQ Workspace configuration is invalid."
-    return ApplicationError(
-        code=ApplicationErrorCode.CONFIGURATION_INVALID,
-        category=ApplicationErrorCategory.WORKSPACE_CONFIGURATION,
-        message=message,
-        action="Repair the Workspace registry and root configuration.",
-        details={"stage": stage},
-    )
-
-
-def _workspace_postcondition_error(reason: str) -> ApplicationError:
-    return ApplicationError(
-        code=ApplicationErrorCode.CONFIGURATION_INVALID,
-        category=ApplicationErrorCategory.WORKSPACE_CONFIGURATION,
-        message="The registered FSQ Workspace cannot be diagnosed reliably.",
-        action="Repair the Workspace registry and root configuration.",
-        details={"stage": "workspace_inventory", "reason": reason},
-    )
-
-
-def _workspace_internal_error(stage: str, error: Exception) -> ApplicationError:
-    return ApplicationError(
-        code=ApplicationErrorCode.INTERNAL_ERROR,
-        category=ApplicationErrorCategory.INTERNAL,
-        message="FSQ could not complete Workspace diagnostics safely.",
-        action="Inspect local diagnostics and retry Workspace diagnostics.",
-        details={"stage": stage, "exception_type": type(error).__name__},
-    )
-
-
 def _windows_pathext_entries(pathext: str | None) -> tuple[str, ...]:
     raw = pathext if pathext is not None else ".COM;.EXE;.BAT;.CMD"
     entries: list[str] = []
@@ -533,4 +456,4 @@ def _detect_fsq_path_shadowing_warnings(
     )
 
 
-__all__ = ["diagnose_platform_settings", "diagnose_registered_platform", "diagnose_workspace"]
+__all__ = ["diagnose_host", "diagnose_platform_settings"]

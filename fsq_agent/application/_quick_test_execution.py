@@ -9,14 +9,17 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from fsq_agent.application._quick_test import prepare_quick_test
+from fsq_agent.ai_services import build_quick_test_case_naming_analyzer
+from fsq_agent.application._quick_test import prepare_quick_test, resolve_explicit_save_destination
+from fsq_agent.application._quick_test_diagnosis import build_quick_test_run_diagnosis
 from fsq_agent.application._result_summary import _safe_encoded_values, _safe_text, primary_summary
+from fsq_agent.application.contracts.quick_test import QuickTestPrepareRequest, QuickTestPrepareResult, QuickTestRunResult
 from fsq_agent.application.contracts.shared import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
-from fsq_agent.application.contracts.workspace import QuickTestPrepareRequest, QuickTestPrepareResult, QuickTestRunResult
 from fsq_agent.application.doctor import diagnose_platform_settings
-from fsq_agent.config import validate_runtime_settings
-from fsq_agent.execution import DynamicExecutionRequest, DynamicExecutionService, RunLifecycleService
-from fsq_agent.models import Task, VerificationResult
+from fsq_agent.case_dsl import FsqCaseLoader
+from fsq_agent.config import resolve_run_store_root, validate_runtime_settings
+from fsq_agent.execution import DynamicExecutionRequest, DynamicExecutionService, RunLifecycleService, publish_recorded_case
+from fsq_agent.models import ConfigurationError, Task, VerificationResult
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -33,8 +36,6 @@ async def run_quick_test(request: QuickTestPrepareRequest, *, agent_factory, eve
             ApplicationErrorCode.QUICK_TEST_PREREQUISITES: ApplicationErrorCategory.UNAVAILABLE,
             ApplicationErrorCode.QUICK_TEST_INFERENCE_FAILED: ApplicationErrorCategory.UNAVAILABLE,
             ApplicationErrorCode.QUICK_TEST_DISCOVERY_FAILED: ApplicationErrorCategory.UNAVAILABLE,
-            ApplicationErrorCode.QUICK_TEST_WORKSPACE_CONFLICT: ApplicationErrorCategory.WORKSPACE_CONFIGURATION,
-            ApplicationErrorCode.QUICK_TEST_PERSISTENCE_FAILED: ApplicationErrorCategory.INTERNAL,
         }
         raise ApplicationError(code=error.code, category=categories.get(error.code, error.category), message=error.message, action=error.action, details=error.details) from None
     return await execute_prepared_quick_test(prepared, request.goal, agent_factory=agent_factory, event_sink=event_sink, check_cancelled=check_cancelled)
@@ -84,10 +85,7 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
 
     task = Task(id=re.sub(r"[^a-z0-9]+", "-", goal.casefold()).strip("-")[:80] or "quick-test", name=goal, description=goal, planning_reference_kind="goal", planning_reference_text=goal)
     base = {
-        "workspace_name": prepared.workspace_name,
-        "root_path": prepared.root_path.resolve(),
         "platform": settings.harness.platform,
-        "platform_revision": prepared.platform_revision,
         "target_id": prepared.target_id,
         "target": prepared.target,
         "application": safe(prepared.application),
@@ -108,6 +106,7 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
                 requires_web_search_evidence=prepared.requires_web_search_evidence,
                 quick_test_target_id=prepared.target_id,
                 quick_test_application=prepared.application,
+                windows_preset_id=prepared.windows_preset_id,
             )
         )
     except (asyncio.CancelledError, KeyboardInterrupt, Exception) as error:
@@ -133,15 +132,30 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
         verification = None
         if frozen and frozen.verification.get("status") in {"success", "failed", "inconclusive", "cancelled", "error"}:
             verification = VerificationResult.model_validate(_safe_encoded_values(RunLifecycleService.safe_value(frozen.verification, secrets), secrets))
+        recovered_status = frozen.outcome if frozen else ("cancelled" if cancelled else "error")
+        recovered_summary = safe(frozen.summary) if frozen else ("Quick Test cancelled." if cancelled else "Quick Test execution stopped.")
+        recovered_warnings = [*preparation_warnings, "quick_test.execution_processing_stopped"]
+        recovered_diagnosis = build_quick_test_run_diagnosis(
+            status=recovered_status,
+            summary=recovered_summary,
+            verification_status=verification.status if verification else None,
+            execution_result_path=paths["execution_result_path"],
+            evidence_manifest_path=paths["evidence_manifest_path"],
+            repro_case_path=paths["candidate_case_path"],
+            report_path=paths["report_path"],
+            warnings=recovered_warnings,
+            secrets=secrets,
+        )
         recovered = QuickTestRunResult(
             **base,
             run_id=run_id,
-            status=frozen.outcome if frozen else ("cancelled" if cancelled else "error"),
-            summary=safe(frozen.summary) if frozen else ("Quick Test cancelled." if cancelled else "Quick Test execution stopped."),
+            status=recovered_status,
+            summary=recovered_summary,
             **paths,
             verification=verification,
             duration_ms=frozen.duration_ms if frozen else None,
-            warnings=[*preparation_warnings, "quick_test.execution_processing_stopped"],
+            diagnosis=recovered_diagnosis,
+            warnings=recovered_warnings,
         )
         if cancelled or (frozen and frozen.outcome == "error"):
             return recovered
@@ -154,7 +168,7 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
     result = execution.task_result
     await _emit(event_sink, {"phase": "finalizing", "message": "Collecting completed execution and artifact facts.", "run_id": result.report.run_id})
     recording = execution.recording
-    paths = _paths(settings.output.runs_dir, result.report.run_id, report=result.report.path, candidate=recording.recorded_case_path if recording else None)
+    paths = _paths(settings.output.runs_dir, result.report.run_id, report=result.report.path, candidate=recording.recorded_case_path if recording and recording.status == "recorded" else None)
     verification = VerificationResult.model_validate(_safe_encoded_values(RunLifecycleService.safe_value(result.verification.model_dump(), secrets), secrets))
     warnings = [*preparation_warnings, *(safe(item) for item in recording.warnings)] if recording else [*preparation_warnings, "case.recording_unavailable"]
     if recording and recording.status != "recorded":
@@ -164,18 +178,213 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
         warnings.append("quick_test.rich_report_unavailable")
     if paths["evidence_manifest_path"] is None:
         warnings.append("quick_test.evidence_manifest_unavailable")
+    saved_case_path: Path | None = None
+    save_case_outcome: str | None = None
+    if prepared.save_case is not None and prepared.save_case is not False:
+        saved_case_path, save_case_outcome, save_warnings = _promote_quick_test_case(
+            prepared=prepared,
+            settings=settings,
+            goal=goal,
+            status=result.status,
+            candidate_path=paths["candidate_case_path"],
+            recording=recording,
+        )
+        warnings.extend(safe(item) for item in save_warnings)
+    final_summary = safe(primary_summary(result))
+    run_diagnosis = build_quick_test_run_diagnosis(
+        status=result.status,
+        summary=final_summary,
+        save_case_outcome=save_case_outcome,
+        verification_status=verification.status if verification else None,
+        execution_result_path=paths["execution_result_path"],
+        evidence_manifest_path=paths["evidence_manifest_path"],
+        repro_case_path=paths["candidate_case_path"],
+        report_path=paths["report_path"],
+        warnings=warnings,
+        secrets=secrets,
+    )
     return QuickTestRunResult(
         **base,
         run_id=result.report.run_id,
         status=result.status,
-        summary=safe(primary_summary(result)),
+        summary=final_summary,
         verification=verification,
         duration_ms=result.duration_ms,
         **paths,
         case_name=safe(recording.case_name) if recording and recording.case_name else None,
         recording_draft=recording.draft if recording else None,
+        saved_case_path=saved_case_path,
+        save_case_outcome=save_case_outcome,  # type: ignore[arg-type]
+        diagnosis=run_diagnosis,
         warnings=warnings,
     )
+
+
+def _candidate_step_summaries(candidate_path: Path) -> list[str]:
+    try:
+        parsed = FsqCaseLoader().load_case(candidate_path)
+    except Exception:  # noqa: BLE001 -- best-effort safe summaries only.
+        return []
+    summaries: list[str] = []
+    for command in parsed.commands[:24]:
+        if isinstance(command, str):
+            summaries.append(command[:120])
+        elif isinstance(command, dict) and command:
+            name = next(iter(command.keys()))
+            summaries.append(str(name)[:120])
+    return summaries
+
+
+def _promote_quick_test_case(
+    *,
+    prepared: QuickTestPrepareResult,
+    settings,
+    goal: str,
+    status: str,
+    candidate_path: Path | None,
+    recording,
+) -> tuple[Path | None, str, list[str]]:
+    if status != "success":
+        return None, "skipped", ["quick_test.save_skipped_non_passing"]
+    if recording is None or recording.status != "recorded" or recording.draft or candidate_path is None or not candidate_path.is_file():
+        extra_warnings: list[str] = []
+        if recording is not None:
+            for item in getattr(recording, "warnings", ()) or ():
+                if isinstance(item, str) and item and item not in extra_warnings:
+                    extra_warnings.append(item)
+        return None, "skipped", ["quick_test.save_skipped_invalid_recording", *extra_warnings]
+    project_root = (prepared.project_root or Path.cwd()).resolve()
+    save_spec = prepared.save_case
+    if save_spec is True:
+        try:
+            suggestion = build_quick_test_case_naming_analyzer(settings).suggest(
+                platform=settings.harness.platform,
+                goal=goal,
+                step_summaries=_candidate_step_summaries(candidate_path),
+            )
+        except Exception:  # noqa: BLE001 -- preserve Run and candidate on naming failure.
+            return (
+                None,
+                "naming_failed",
+                [
+                    ApplicationErrorCode.QUICK_TEST_CASE_NAMING_FAILED.value,
+                    f"Run-local recorded candidate preserved at {candidate_path}. Retry with --save <module>/<slug>.",
+                ],
+            )
+        destination_dir = (project_root / "fsq-tests" / settings.harness.platform / suggestion.module).resolve(strict=False)
+        if not destination_dir.is_relative_to(project_root):
+            return None, "naming_failed", [ApplicationErrorCode.QUICK_TEST_CASE_NAMING_FAILED.value]
+        case_slug = suggestion.slug
+    else:
+        try:
+            destination_dir, case_slug = resolve_explicit_save_destination(
+                save_spec=str(save_spec),
+                project_root=project_root,
+                platform=settings.harness.platform,
+            )
+        except (ConfigurationError, ValueError):
+            return None, "failed", ["quick_test.save_invalid_destination"]
+    try:
+        published_path, outcome = publish_recorded_case(
+            candidate_path=candidate_path,
+            destination_directory=destination_dir,
+            platform=settings.harness.platform,
+            case_name=case_slug,
+        )
+    except ConfigurationError as exc:
+        code = (exc.context or {}).get("code") if isinstance(getattr(exc, "context", None), dict) else None
+        if isinstance(code, str) and code:
+            return None, "failed", [code, str(exc)]
+        return None, "failed", ["case.publication_failed"]
+    except OSError:
+        return None, "failed", ["case.publication_failed"]
+    if outcome == "conflict":
+        return None, "conflict", ["case.publication_conflict"]
+    if published_path is None:
+        return None, "failed", ["case.publication_failed"]
+    return published_path, outcome, []
+
+
+def promote_recorded_quick_test_candidate(
+    *,
+    platform: str,
+    goal: str,
+    status: str,
+    candidate_path: Path | None,
+    recording_draft: bool | None,
+    save_case: str | bool,
+    project_root: Path,
+    user_config_root: Path | None = None,
+    publication_bytes: bytes | None = None,
+    expected_candidate_sha256: str | None = None,
+) -> tuple[Path | None, str, list[str]]:
+    """Host-side --save promotion gate for an already recorded candidate (e.g. recovered from Windows Sandbox)."""
+    from fsq_agent.config import load_platform_settings
+
+    if status != "success":
+        return None, "skipped", ["quick_test.save_skipped_non_passing"]
+    if recording_draft is True or candidate_path is None or not candidate_path.is_file():
+        return None, "skipped", ["quick_test.save_skipped_invalid_recording"]
+    if publication_bytes is not None:
+        try:
+            platform_runs_dir = resolve_run_store_root(user_config_root) / ".fsq" / "runs" / platform
+        except ConfigurationError:
+            return None, "failed", ["case.publication_failed"]
+        if candidate_path.parent.parent != platform_runs_dir:
+            return None, "failed", ["case.publication_failed"]
+
+    resolved_project_root = project_root.expanduser().resolve()
+    if save_case is True:
+        try:
+            settings = load_platform_settings(platform, user_config_root=user_config_root)
+            suggestion = build_quick_test_case_naming_analyzer(settings).suggest(
+                platform=platform,
+                goal=goal,
+                step_summaries=_candidate_step_summaries(candidate_path),
+            )
+        except Exception:  # noqa: BLE001 -- preserve Run and candidate on naming failure.
+            return (
+                None,
+                "naming_failed",
+                [
+                    ApplicationErrorCode.QUICK_TEST_CASE_NAMING_FAILED.value,
+                    f"Run-local recorded candidate preserved at {candidate_path}. Retry with --save <module>/<slug>.",
+                ],
+            )
+        destination_dir = (resolved_project_root / "fsq-tests" / platform / suggestion.module).resolve(strict=False)
+        if not destination_dir.is_relative_to(resolved_project_root):
+            return None, "naming_failed", [ApplicationErrorCode.QUICK_TEST_CASE_NAMING_FAILED.value]
+        case_slug = suggestion.slug
+    else:
+        try:
+            destination_dir, case_slug = resolve_explicit_save_destination(
+                save_spec=str(save_case),
+                project_root=resolved_project_root,
+                platform=platform,
+            )
+        except (ConfigurationError, ValueError):
+            return None, "failed", ["quick_test.save_invalid_destination"]
+    try:
+        published_path, outcome = publish_recorded_case(
+            candidate_path=candidate_path,
+            destination_directory=destination_dir,
+            platform=platform,
+            case_name=case_slug,
+            publication_bytes=publication_bytes,
+            expected_candidate_sha256=expected_candidate_sha256,
+        )
+    except ConfigurationError as exc:
+        code = (exc.context or {}).get("code") if isinstance(getattr(exc, "context", None), dict) else None
+        if isinstance(code, str) and code:
+            return None, "failed", [code, str(exc)]
+        return None, "failed", ["case.publication_failed"]
+    except OSError:
+        return None, "failed", ["case.publication_failed"]
+    if outcome == "conflict":
+        return None, "conflict", ["case.publication_conflict"]
+    if published_path is None:
+        return None, "failed", ["case.publication_failed"]
+    return published_path, outcome, []
 
 
 async def _emit(sink, value) -> None:

@@ -29,7 +29,7 @@ def external_readiness(monkeypatch):
 def context():
     from fsq_agent.application import PlatformDiagnosticContext
 
-    return PlatformDiagnosticContext(platform="macos", application_pending=True, workspace_pending=True, require_explicit_selection=True)
+    return PlatformDiagnosticContext(platform="macos", application_pending=True, require_explicit_selection=True)
 
 
 def pending_facts(*, failing=False):
@@ -74,7 +74,7 @@ def test_shared_doctor_preserves_independent_facts_and_only_defers_dependencies(
     result = diagnose_platform_settings(settings, context=context())
     assert result.checks.runtime.message == "Runtime fact."
     assert result.checks.provider.message == "Provider fact."
-    assert result.checks.configuration.status == "pending"
+    assert result.checks.configuration.status == "ready"
     assert result.checks.target_configuration.status == "pending"
     assert result.commands.case_create.status == "unavailable"
     assert result.preparation.status == "unavailable"
@@ -120,8 +120,8 @@ def test_quick_context_and_http_projection_use_shared_doctor_metadata(external_r
     status, payload, _ = server.handle_get("/api/control-plane/quick-test/context", {"platform": ["macos"]})
     assert status == 200
     diagnostics = payload["diagnostics"]
-    assert diagnostics["workspaceName"] is None
-    assert diagnostics["workspace"]["status"] == "pending"
+    assert "workspaceName" not in diagnostics
+    assert "workspace" not in diagnostics
     assert diagnostics["prerequisites"] == [item.model_dump(mode="json") for item in observed[-1].prerequisites]
     assert diagnostics["commands"]["caseCreate"]["status"] == "pending"
     assert diagnostics["commands"]["caseTestSuggest"]["status"] == "pending"
@@ -182,10 +182,10 @@ def failed_android_settings(monkeypatch, tmp_path):
         raise ConfigurationError("PRIVATE invalid configuration at /private/not-for-response")
 
     def forbidden(*args, **kwargs):
-        pytest.fail("Configuration-error diagnosis must not infer, inspect a device, construct a Driver or mutate a Workspace")
+        pytest.fail("Configuration-error diagnosis must not infer, inspect a device, construct a Driver or write Run storage")
 
     monkeypatch.setattr("fsq_agent.application._quick_test.load_platform_settings", load_failure)
-    for name in ("build_quick_test_intent_analyzer", "load_quick_test_workspace_settings"):
+    for name in ("build_quick_test_intent_analyzer", "resolve_run_store_root"):
         monkeypatch.setattr(f"fsq_agent.application._quick_test.{name}", forbidden)
     monkeypatch.setattr("fsq_agent.application.doctor.check_provider_readiness", forbidden)
     monkeypatch.setattr("fsq_agent.environments.AndroidDeviceDiscovery.discover", forbidden)

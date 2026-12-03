@@ -25,7 +25,7 @@ from fsq_agent.case_dsl import FsqCaseLoader, FsqCaseSerializer
 from fsq_agent.core import CapabilityDefinitionFactory, CapabilityRegistry, CommonPlatformTools
 
 _MANIFEST = ("SKILL.md", "assets/getting-started.web.fsq.yaml")
-_DESCRIPTION = "Guide FSQ Quick Test UI verification from a natural-language goal, with readiness discovery, evidence, and explicit Case creation or replay when requested."
+_DESCRIPTION = "Guide FSQ UI testing from a natural-language goal using Case creation, strict replay, readiness checks, and persisted evidence."
 
 
 @dataclass(frozen=True)
@@ -46,14 +46,13 @@ class _PreparedFile:
 def install_coding_skill(request: CodingAgentInstallRequest) -> CodingAgentInstallResult:
     try:
         project = _resolve_project(request.project_directory)
-        workspace = request.workspace_root.expanduser().resolve(strict=False)
         resources = _load_and_validate_resources()
         skill_root = project / ".agents" / "skills" / "fsq"
         _validate_tree(project)
         prepared = _prepare_files(skill_root, resources, request.no_overwrite)
         _ensure_tree(project)
         results = tuple(_install_file(item) for item in prepared)
-        return CodingAgentInstallResult(agent="skill", project_directory=project, workspace_root=workspace, files=results)
+        return CodingAgentInstallResult(agent="skill", project_directory=project, files=results)
     except ApplicationError:
         raise
     except (OSError, UnicodeError, ValueError, yaml.YAMLError) as exc:

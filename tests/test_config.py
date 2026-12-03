@@ -13,7 +13,6 @@ from fsq_agent.config import (
     _loader,
     activate_github_copilot_provider,
     load_settings,
-    load_workspace_platform_settings,
     save_azure_openai_provider,
     validate_provider_settings,
     validate_runtime_settings,
@@ -98,38 +97,10 @@ def test_reasoning_effort_is_explicit_platform_policy(tmp_path: Path, platform: 
     assert load_platform_settings(platform, user_config_root=tmp_path / "user").agent_runtime.reasoning_effort == effort
 
 
-def test_load_workspace_platform_settings_composes_workspace_without_creating_content(tmp_path: Path) -> None:
-    workspace = tmp_path / "checkout-android"
-    config_dir = workspace / ".fsq" / "config"
-    config_dir.mkdir(parents=True)
-    (config_dir / "config.android.yaml").write_text(
-        f"""
-version: 2
-name: checkout-android
-root_path: {workspace.as_posix()}
-platform: android
-target:
-    app_id: com.example.checkout
-env:
-    TEST_ACCOUNT_PASSWORD: local-secret
-""",
-        encoding="utf-8",
-    )
-
-    settings = load_workspace_platform_settings(workspace, "android")
-
-    assert settings.workspace.root_dir == workspace
-    assert settings.workspace.config_path == config_dir / "config.android.yaml"
-    assert settings.harness.platform == "android"
-    assert settings.harness.android.app_id == "com.example.checkout"
-    assert settings.runtime_secrets.allowed_names == ["TEST_ACCOUNT_PASSWORD"]
-    assert settings.runtime_secrets.resolve("TEST_ACCOUNT_PASSWORD") == "local-secret"
-    assert settings.cases.dir == workspace / "cases" / "android"
-    assert settings.output.root_dir == workspace / ".fsq" / "runs" / "android"
-    assert settings.output.runs_dir == workspace / ".fsq" / "runs" / "android"
-    assert settings.agent_context.knowledge.root_dir == workspace / "knowledge" / "android"
-    assert not (workspace / "cases").exists()
-    assert not (workspace / "knowledge").exists()
+def test_android_run_settings_copy_preserves_explicit_target_and_private_secrets(tmp_path: Path) -> None:
+    settings = load_platform_settings("android", workspace=tmp_path / "runtime", user_config_root=tmp_path / "user")
+    settings.harness.android.app_id = "com.example.checkout"
+    settings.runtime_secrets.set_values({"TEST_ACCOUNT_PASSWORD": "local-secret"})
 
     settings.harness.android.serial = "isolated-protocol-device"
     before = settings.model_dump()
@@ -148,95 +119,24 @@ env:
     assert run_settings.runtime_secrets.resolve("TEST_ACCOUNT_PASSWORD") == "local-secret"
 
 
-def test_load_workspace_platform_settings_uses_committed_preset_outside_repository_cwd(tmp_path: Path) -> None:
-    workspace = tmp_path / "registered-android"
-    config_dir = workspace / ".fsq" / "config"
-    config_dir.mkdir(parents=True)
-    (config_dir / "config.android.yaml").write_text(
-        f"""
-version: 2
-name: registered-android
-root_path: {workspace.as_posix()}
-platform: android
-target:
-    app_id: com.example.registered
-env: {{}}
-""",
-        encoding="utf-8",
-    )
-
-    settings = load_workspace_platform_settings(workspace, "android")
-
-    assert settings.harness.platform == "android"
-    assert settings.harness.android.backend == "appium_connect_agent"
-    assert settings.harness.android.app_id == "com.example.registered"
-    assert settings.agent_runtime.max_turns == 100
-    assert settings.agent_context.knowledge.skills.dir == Path(_loader.__file__).resolve().parents[1] / "resources" / "skills"
-
-
 def test_ios_preset_uses_shorter_platform_settle_delay(tmp_path: Path) -> None:
     settings = load_platform_settings("ios", workspace=tmp_path / "workspace", user_config_root=tmp_path / "user")
     assert settings.execution.post_action_delay_seconds.platform == 0.2
     assert settings.execution.post_action_delay_seconds.common == 0.0
 
 
-def _macos_workspace(tmp_path: Path, name: str) -> Path:
-    workspace = tmp_path / name
-    config_dir = workspace / ".fsq" / "config"
-    config_dir.mkdir(parents=True)
-    (config_dir / "config.macos.yaml").write_text(
-        f"""
-version: 2
-name: {name}
-root_path: {workspace.as_posix()}
-platform: macos
-target:
-    bundle_id: com.example.app
-env: {{}}
-""",
-        encoding="utf-8",
-    )
-    return workspace
-
-
-def test_load_workspace_platform_settings_macos_uses_appium_connect_agent_preset_and_ignores_url_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = _macos_workspace(tmp_path, "macos-preset")
+def test_macos_preset_uses_appium_connect_agent_and_ignores_url_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FSQ_MACOS_APPIUM_SERVER_URL", "http://appium.example:4777")
 
-    settings = load_workspace_platform_settings(workspace, "macos")
+    settings = load_platform_settings("macos", workspace=tmp_path / "runtime", user_config_root=tmp_path / "user")
 
     assert settings.harness.macos.backend == "appium_connect_agent"
     assert not hasattr(settings.harness.macos, "appium_server_url")
 
 
-def test_validate_runtime_settings_rejects_workspace_macos_path_that_is_not_bundle_or_executable(
-    tmp_path: Path,
-) -> None:
-    workspace = tmp_path / "checkout-macos"
-    config_dir = workspace / ".fsq" / "config"
-    config_dir.mkdir(parents=True)
+def test_validate_runtime_settings_rejects_macos_path_that_is_not_bundle_or_executable(tmp_path: Path) -> None:
     invalid_app_path = tmp_path / "ordinary-directory"
     invalid_app_path.mkdir()
-    (tmp_path / "config.macos.yaml").write_text(
-        """
-harness:
- platform: macos
- macos: {backend: appium_connect_agent}
-""",
-        encoding="utf-8",
-    )
-    (config_dir / "config.macos.yaml").write_text(
-        f"""
-version: 2
-name: checkout-macos
-root_path: {workspace.as_posix()}
-platform: macos
-target:
-  app_path: {invalid_app_path.as_posix()}
-env: {{}}
-""",
-        encoding="utf-8",
-    )
     user_root = tmp_path / "user"
     save_azure_openai_provider(
         base_url="https://example.openai.azure.com",
@@ -244,7 +144,8 @@ env: {{}}
         api_key="test-key",
         user_config_root=user_root,
     )
-    settings = load_workspace_platform_settings(workspace, "macos", user_config_root=user_root)
+    settings = load_platform_settings("macos", workspace=tmp_path / "runtime", user_config_root=user_root)
+    settings.harness.macos.app_path = invalid_app_path
 
     with pytest.raises(ConfigurationError, match="application bundle or executable"):
         validate_runtime_settings(settings)
@@ -458,16 +359,7 @@ def test_load_platform_settings_rejects_missing_platform_preset(tmp_path: Path, 
 
 def test_load_platform_settings_rejects_platform_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config_path = tmp_path / "config.web.yaml"
-    config_path.write_text(
-        _base_config(
-            tmp_path,
-            """
-harness:
-  platform: android
-""",
-        ),
-        encoding="utf-8",
-    )
+    config_path.write_text("harness:\n  platform: android\n", encoding="utf-8")
     monkeypatch.setitem(PLATFORM_CONFIG_PATHS, "web", config_path)
 
     with pytest.raises(ConfigurationError, match="does not match requested platform") as exc_info:
@@ -1499,25 +1391,13 @@ def test_validate_runtime_settings_rejects_placeholder_api_key(tmp_path: Path, m
         )
 
 
-def test_macos_workspace_and_settings_accept_bundle_id_auto_and_omit_recording_app_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from fsq_agent.config import create_workspace, load_registered_workspace, load_workspace_platform_settings
+def test_macos_settings_accept_bundle_id_auto_and_omit_recording_app_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from fsq_agent.environments.providers._macos import _macos_prerequisites
     from fsq_agent.execution.recording import _metadata_doc
-    from fsq_agent.models import Task, WorkspacePlatformCreateInput
+    from fsq_agent.models import MacOSTarget, Task
 
-    user_root = tmp_path / "user"
-    ws_dir = tmp_path / "ws"
-    ws_dir.mkdir()
-    create_workspace(
-        selected_path=ws_dir,
-        name="mac-auto",
-        platforms=[WorkspacePlatformCreateInput(platform="macos", target={"bundle_id": "Auto"}, env={})],
-        user_config_root=user_root,
-    )
-    loaded_ws = load_registered_workspace("mac-auto", "macos", user_root)
-    assert loaded_ws.target.bundle_id == "auto"
-
-    settings = load_workspace_platform_settings(ws_dir, "macos", user_config_root=user_root)
+    settings = load_platform_settings("macos", workspace=tmp_path / "runtime", user_config_root=tmp_path / "user")
+    settings.harness.macos.bundle_id = MacOSTarget(bundle_id="Auto").bundle_id
     assert settings.harness.macos.bundle_id == "auto"
     assert settings.harness.macos.skip_app_kill is True
 

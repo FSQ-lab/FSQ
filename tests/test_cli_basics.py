@@ -29,7 +29,6 @@ def _walk_commands(command: click.Command, path: tuple[str, ...] = ()) -> Iterat
 @pytest.mark.parametrize("prog_name", ["fsq", "fsq-agent"])
 def test_version_human_output(monkeypatch: pytest.MonkeyPatch, flag: str, prog_name: str) -> None:
     monkeypatch.setattr("fsq_agent.adapters.cli._main._distribution_version", lambda: "0.4.2")
-    monkeypatch.setattr("fsq_agent.adapters.cli._main.require_initialized_workspace", lambda *a: pytest.fail("No Workspace required"))
 
     result = CliRunner().invoke(main, [flag], prog_name=prog_name)
 
@@ -48,7 +47,6 @@ def test_version_human_output(monkeypatch: pytest.MonkeyPatch, flag: str, prog_n
 )
 def test_version_machine_output(monkeypatch: pytest.MonkeyPatch, output_mode: str, argv_factory) -> None:
     monkeypatch.setattr("fsq_agent.adapters.cli._main._distribution_version", lambda: "0.4.2")
-    monkeypatch.setattr("fsq_agent.adapters.cli._main.require_initialized_workspace", lambda *a: pytest.fail("No Workspace required"))
 
     result = CliRunner().invoke(main, argv_factory(output_mode), prog_name="fsq")
 

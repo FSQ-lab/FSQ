@@ -12,7 +12,7 @@ from click.testing import CliRunner
 
 from fsq_agent.adapters.cli import main
 from fsq_agent.application import GenerateRunHtmlRequest, ListRunsRequest, ReadRunLogsRequest, ShowRunRequest, generate_run_html, list_runs, read_run_logs, show_run
-from fsq_agent.config import load_workspace_platform_settings, refresh_provider_settings, validate_provider_settings
+from fsq_agent.config import load_platform_settings, refresh_provider_settings, validate_provider_settings
 from fsq_agent.providers import check_provider_readiness
 from fsq_agent.report import resolve_report_path
 from fsq_agent.tools import ToolArtifactStore
@@ -33,7 +33,7 @@ def _reject_network(*_args: object, **_kwargs: object) -> None:
 
 
 @pytest.fixture(params=("azure_openai", "github_copilot"))
-def released_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> Path:
+def released_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> Path:
     home = tmp_path / "home"
     user_root = home / ".fsq"
     workspace = tmp_path / "workspace"
@@ -69,13 +69,13 @@ def released_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request:
     monkeypatch.setattr(Path, "home", lambda: home)
     monkeypatch.setattr(httpx.Client, "send", _reject_network)
     monkeypatch.setattr(httpx.AsyncClient, "send", _reject_network)
-    return workspace
+    return user_root / "quick-test"
 
 
-def test_released_workspace_and_provider_load_without_data_migration(released_workspace: Path, tmp_path: Path) -> None:
+def test_released_store_and_provider_load_without_data_migration(released_store: Path, tmp_path: Path) -> None:
     before = _snapshot(tmp_path)
 
-    settings = load_workspace_platform_settings(released_workspace, "android")
+    settings = load_platform_settings("android", workspace=released_store)
     validate_provider_settings(settings)
     assert check_provider_readiness(settings).ready is True
     refreshed = refresh_provider_settings(settings)
@@ -83,9 +83,9 @@ def test_released_workspace_and_provider_load_without_data_migration(released_wo
     assert settings.agent_runtime.model == refreshed.agent_runtime.model == "fixture-model"
     assert settings.agent_runtime.provider == refreshed.agent_runtime.provider
     assert settings.agent_runtime.max_turns == 100
-    assert settings.harness.android.app_id == "com.example.demo"
-    assert settings.runtime_secrets.resolve("ACCOUNT_PASSWORD") == "fixture-secret"
-    assert settings.output.runs_dir == released_workspace / ".fsq" / "runs" / "android"
+    assert settings.harness.android.app_id is None
+    assert not settings.runtime_secrets.private_values()
+    assert not released_store.exists()
     assert _snapshot(tmp_path) == before
 
 
@@ -111,9 +111,9 @@ def _write_run(workspace: Path, run_id: str, status: str, *, historical: bool) -
     _write_json(
         run_dir / "run.json",
         {
-            "schema_version": "fsq.run/v1",
+            "schema_version": "fsq.run/v1" if historical else "fsq.run/v2",
             "run_id": run_id,
-            "workspace": {"name": "demo"},
+            "workspace": {"name": "demo" if historical else "quick-test"},
             "platform": "android",
             "mode": "explore",
             "status": status,
@@ -170,22 +170,22 @@ def _write_run(workspace: Path, run_id: str, status: str, *, historical: bool) -
 
 
 @pytest.mark.parametrize("status", ["success", "failed", "inconclusive"])
-def test_released_and_new_runs_coexist_without_rewriting_history(released_workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str) -> None:
-    old_run = _write_run(released_workspace, f"historical-{status}", status, historical=True)
-    new_run = _write_run(released_workspace, f"current-{status}", status, historical=False)
+def test_released_and_new_runs_coexist_without_rewriting_history(released_store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+    old_run = _write_run(released_store, f"historical-{status}", status, historical=True)
+    new_run = _write_run(released_store, f"current-{status}", status, historical=False)
     before = _snapshot(tmp_path)
 
-    listed = list_runs(ListRunsRequest(current_directory=released_workspace))
+    listed = list_runs(ListRunsRequest())
     assert {run.run_id for run in listed.runs} == {old_run.name, new_run.name}
-    settings = load_workspace_platform_settings(released_workspace, "android")
+    settings = load_platform_settings("android", workspace=released_store)
     for run_dir in (old_run, new_run):
-        shown = show_run(ShowRunRequest(current_directory=released_workspace, run_id=run_dir.name))
+        shown = show_run(ShowRunRequest(run_id=run_dir.name))
         assert shown.run.status == status
         assert shown.run.runtime.model == "saved-model"
         assert shown.run.result.summary == f"Recorded {status} result."
         assert shown.run.artifacts.report == "report.json"
         assert resolve_report_path(run_dir.parent, run_dir.name, "json") == run_dir / "report.json"
-        logs = read_run_logs(ReadRunLogsRequest(current_directory=released_workspace, run_id=run_dir.name))
+        logs = read_run_logs(ReadRunLogsRequest(run_id=run_dir.name))
         expected_prefix = "openai_agents" if run_dir == old_run else "agent_runtime"
         assert logs.events[0].message == f"{expected_prefix}.runner: Recorded {status} result."
 
@@ -194,14 +194,14 @@ def test_released_and_new_runs_coexist_without_rewriting_history(released_worksp
     assert json.loads(store.read_text(saved_path))["tool_name"] == "sdk_tool"
     assert store.search(saved_path, "saved context", case_sensitive=True, max_matches=5, context_chars=20)["matches"]
     assert store.read_slice(saved_path, 0, 40)["content"] == store.read_text(saved_path)[:40]
-    monkeypatch.chdir(released_workspace)
+    monkeypatch.chdir(tmp_path / "workspace")
     command = CliRunner().invoke(main, ["--output", "json", "runs", "show", old_run.name])
     assert command.exit_code == 0, command.output
     assert old_run.name in command.output
     assert _snapshot(tmp_path) == before
 
-    generated = generate_run_html(GenerateRunHtmlRequest(current_directory=released_workspace, run_id=old_run.name))
-    html_path = released_workspace / generated.html_path
+    generated = generate_run_html(GenerateRunHtmlRequest(run_id=old_run.name))
+    html_path = released_store / generated.html_path
     document = html_path.read_text(encoding="utf-8")
     assert "openai_agents.runner" in document
     assert "artifacts/screenshots/before.png" in document

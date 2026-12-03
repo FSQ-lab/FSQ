@@ -6,7 +6,7 @@ from pathlib import Path
 import yaml
 from pydantic import TypeAdapter
 
-from fsq_agent.config._workspace import _UniqueKeyLoader
+from fsq_agent.config._yaml import _UniqueKeyLoader
 from fsq_agent.models import ConfigurationError, WindowsApplicationConfig
 
 

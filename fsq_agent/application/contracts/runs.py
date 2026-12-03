@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from fsq_agent.models import PublicRunReport, RunArtifactIndex, RunMetadata, RunResultSummary, RunRuntime, RunSource, RunStepCounts
 
@@ -31,20 +31,11 @@ class RunSummary(BaseModel):
 
 class _RunScope(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    current_directory: Path | None = None
-    workspace_name: str | None = None
     user_config_root: Path | None = None
-
-    @model_validator(mode="after")
-    def validate_scope(self):
-        if (self.current_directory is None) == (self.workspace_name is None):
-            raise ValueError("Supply exactly one current_directory or workspace_name.")
-        return self
 
 
 class ListRunsRequest(_RunScope):
     platform: Platform | None = None
-    allowed_platforms: tuple[Platform, ...] | None = None
     statuses: tuple[RunStatus, ...] = ()
     mode: RunMode | None = None
     since: str | None = None
@@ -54,7 +45,6 @@ class ListRunsRequest(_RunScope):
 
 class ListRunsResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    workspace: str
     platforms: tuple[Platform, ...]
     filters: dict[str, Any]
     matched_count: int
@@ -84,7 +74,6 @@ class RunDetail(RunMetadata):
 
 class ShowRunResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    workspace: str
     run: RunDetail
     html_path: str | None = None
     warnings: tuple[str, ...] = ()
@@ -133,6 +122,7 @@ class GenerateRunHtmlResult(BaseModel):
     run_id: str
     platform: Platform
     html_path: str
+    root_path: Path | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class GetRunReportRequest(ShowRunRequest):
@@ -142,7 +132,6 @@ class GetRunReportRequest(ShowRunRequest):
 
 class GetRunReportResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    workspace: str
     run_id: str
     platform: Platform
     report: PublicRunReport
@@ -150,6 +139,7 @@ class GetRunReportResult(BaseModel):
 
 
 class ExportRunReportRequest(GetRunReportRequest):
+    current_directory: Path | None = None
     format: Literal["json", "junit", "html", "bundle"]
     output_path: Path | None = None
     share_profile: Path | None = None

@@ -16,7 +16,7 @@ adb start-server
 
 3. Connect your device, unlock it, enable Developer options and USB debugging manually, and accept the computer's authorization prompt. An `unauthorized` device needs authorization; an `offline` device needs its connection inspected. FSQ never revokes authorizations or restarts devices automatically.
 4. Select the intended online device in Control Plane. When multiple devices are online, CLI Doctor reports selection required; it does not offer a persisted serial setting. With one online authorized device, CLI Doctor can diagnose that device.
-5. Install the intended application manually on that device, or correct the App ID through Workspace configuration. A failed or timed-out package query is not proof of a missing app.
+5. Install the intended application manually, or correct its app ID in the test input or `fsq.yaml`. A failed or timed-out package query is not evidence that the app is missing.
 6. Select **Recheck environment**. Goal and Case drafts are preserved. Start checks the selected device and effective application again.
 
 ## ADB side effects and endpoint scope

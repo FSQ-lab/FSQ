@@ -30,6 +30,7 @@ from fsq_agent.models import (
     HarnessContext,
     SampleColorParams,
     VisualImageBounds,
+    WindowsAssertNotVisibleParams,
     WindowsAssertVisibleParams,
     WindowsAssertWithAIParams,
     WindowsClickOnParams,
@@ -125,6 +126,10 @@ class FakeWindowsDriver(AIAssertionBackendToolMixin):
     def assert_visible(self, params: WindowsAssertVisibleParams) -> dict[str, object]:
         return self._record("assert_visible", params)
 
+    @_windows_driver_tool("assertNotVisible", description="Assert that a Windows control is absent or not visible.")
+    def assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]:
+        return self._record("assert_not_visible", params)
+
     @_windows_driver_tool("assertWithAI", description="Evaluate an explicit Windows visual assertion with AI.")
     def assert_with_ai(self, params: WindowsAssertWithAIParams) -> dict[str, object]:
         return self._run_ai_assertion_tool(params)
@@ -182,6 +187,7 @@ def test_windows_harness_dispatches_fsq_action_names_to_driver() -> None:
             "drag_to",
         ),
         ("assertVisible", {"target": "Verify Save is visible", "locator": {"title": "Save"}}, "assert_visible"),
+        ("assertNotVisible", {"target": "Verify deleted item is absent", "locator": {"title": "Google", "parent_title": "Favorites bar"}}, "assert_not_visible"),
         ("uiSnapshot", {}, "ui_snapshot"),
         ("killApp", {}, "kill_app"),
     ]
@@ -209,6 +215,7 @@ def test_windows_harness_action_space_returns_catalog_backed_schemas() -> None:
 
     assert "click_on" in schemas
     assert "ui_snapshot" in schemas
+    assert "assert_not_visible" in schemas
     assert "inspect_with_ai" in schemas
     assert "sample_color" in schemas
     assert "assert_with_ai" in schemas
@@ -2774,3 +2781,189 @@ def test_windows_harness_records_not_applicable_when_app_not_launched_or_killed(
     after_kill_ref = harness.capture_artifact(kind=kind, reason="after killApp", context=context, step_id="step-3", phase="finalize")
     assert after_kill_ref.availability == "not_applicable"
     assert after_kill_ref.unavailable_reason == "windows_app_not_launched"
+
+
+def test_windows_assert_not_visible_params_rejects_index_and_empty_locator() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="index is invalid for assert_not_visible"):
+        WindowsAssertNotVisibleParams(locator={"title": "Google", "index": 1})
+
+    with pytest.raises(ValidationError, match="requires non-empty locator"):
+        WindowsAssertNotVisibleParams(locator={"parent_title": "Favorites bar"})
+
+    valid = WindowsAssertNotVisibleParams(
+        target="Google favorite absent",
+        locator={"title": "Google", "control_type": "ListItem", "parent_title": "Favorites bar", "parent_control_type": "ToolBar"},
+    )
+    assert valid.locator.parent_title == "Favorites bar"
+    assert valid.locator.index is None
+
+
+def test_pywinauto_driver_assert_not_visible_and_parent_scope_semantics(monkeypatch) -> None:
+    from fsq_agent.drivers.windows._pywinauto import PywinautoWindowsDriver
+
+    supported_descendant_kwargs = frozenset({"title", "control_type", "class_name"})
+
+    class FakeNode:
+        def __init__(
+            self,
+            *,
+            title: str = "",
+            control_type: str = "",
+            automation_id: str = "",
+            class_name: str = "",
+            visible: bool = True,
+            children: list["FakeNode"] | None = None,
+        ) -> None:
+            self.title = title
+            self.control_type = control_type
+            self.class_name = class_name
+            self.element_info = SimpleNamespace(
+                automation_id=automation_id,
+                control_type=control_type,
+                class_name=class_name,
+            )
+            self._visible = visible
+            self._children = list(children or [])
+
+        def is_visible(self) -> bool:
+            return self._visible
+
+        def descendants(self, **kwargs: Any) -> list["FakeNode"]:
+            # Mirror pywinauto UIA build_condition: reject unsupported kwargs such as auto_id.
+            unexpected = set(kwargs) - supported_descendant_kwargs
+            if unexpected:
+                raise TypeError(f"descendants() got unexpected keyword arguments: {sorted(unexpected)}")
+            results: list[FakeNode] = []
+
+            def walk(node: FakeNode) -> None:
+                for child in node._children:
+                    if (
+                        ("title" not in kwargs or child.title == kwargs["title"])
+                        and ("control_type" not in kwargs or child.control_type == kwargs["control_type"])
+                        and ("class_name" not in kwargs or child.class_name == kwargs["class_name"])
+                    ):
+                        results.append(child)
+                    walk(child)
+
+            walk(self)
+            return results
+
+    class FakeWindowSpec:
+        def __init__(self, wrapped: FakeNode) -> None:
+            self._wrapped = wrapped
+
+        def wrapper_object(self) -> FakeNode:
+            return self._wrapped
+
+    tab_google = FakeNode(title="Google", control_type="TabItem", automation_id="tab_google", visible=True)
+    hidden_bookmark = FakeNode(
+        title="Google",
+        control_type="ListItem",
+        automation_id="view_1044",
+        class_name="BookmarkButton",
+        visible=False,
+    )
+    favorites_bar = FakeNode(
+        title="Favorites bar",
+        control_type="ToolBar",
+        automation_id="view_1041",
+        visible=True,
+        children=[hidden_bookmark],
+    )
+    hidden_toolbar = FakeNode(
+        title="Hidden bar",
+        control_type="ToolBar",
+        automation_id="view_9999",
+        visible=False,
+        children=[FakeNode(title="Google", control_type="ListItem", automation_id="view_1044", visible=True)],
+    )
+    root = FakeNode(
+        title="Google - Microsoft Edge",
+        control_type="Window",
+        children=[tab_google, favorites_bar, hidden_toolbar],
+    )
+
+    driver = PywinautoWindowsDriver()
+    monkeypatch.setattr(driver, "_require_window", lambda: FakeWindowSpec(root))
+
+    # 1. Absent/invisible inside Favorites bar (matched via parent_automation_id + automation_id) passes
+    # even though a visible Google tab exists elsewhere in the window.
+    scoped_pass = driver.assert_not_visible(
+        WindowsAssertNotVisibleParams(
+            locator={
+                "title": "Google",
+                "control_type": "ListItem",
+                "automation_id": "view_1044",
+                "parent_title": "Favorites bar",
+                "parent_control_type": "ToolBar",
+                "parent_automation_id": "view_1041",
+            }
+        )
+    )
+    assert scoped_pass["status"] == "passed"
+
+    # 2. Absent parent scope passes immediately.
+    absent_parent = driver.assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Google", "parent_title": "Nonexistent bar", "parent_control_type": "ToolBar"}))
+    assert absent_parent["status"] == "passed"
+
+    # 3. Invisible-only parent scope passes immediately (no matching visible parent scope).
+    invisible_parent = driver.assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Google", "parent_automation_id": "view_9999", "parent_control_type": "ToolBar"}))
+    assert invisible_parent["status"] == "passed"
+
+    # 4. Visible match inside resolved scope fails with assertion_error and accurate match counts.
+    visible_bookmark = FakeNode(
+        title="Google",
+        control_type="ListItem",
+        automation_id="view_1044",
+        class_name="BookmarkButton",
+        visible=True,
+    )
+    other_bookmark = FakeNode(
+        title="Google",
+        control_type="ListItem",
+        automation_id="view_other",
+        class_name="BookmarkButton",
+        visible=True,
+    )
+    favorites_bar._children.extend([visible_bookmark, other_bookmark])
+    scoped_fail = driver.assert_not_visible(
+        WindowsAssertNotVisibleParams(
+            locator={
+                "title": "Google",
+                "control_type": "ListItem",
+                "automation_id": "view_1044",
+                "parent_automation_id": "view_1041",
+            }
+        )
+    )
+    assert scoped_fail["status"] == "failed"
+    assert scoped_fail["failure_category"] == "assertion_error"
+    assert scoped_fail["metadata"]["match_count"] == 2
+    assert scoped_fail["metadata"]["visible_match_count"] == 1
+
+    # 5. Multiple visible parent scopes fail with target_resolution_error (ambiguity).
+    duplicate_bar = FakeNode(title="Favorites bar", control_type="ToolBar", automation_id="view_1041", visible=True)
+    root._children.append(duplicate_bar)
+    ambiguous_parent = driver.assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Google", "parent_title": "Favorites bar", "parent_control_type": "ToolBar"}))
+    assert ambiguous_parent["status"] == "failed"
+    assert ambiguous_parent["failure_category"] == "target_resolution_error"
+    assert ambiguous_parent["metadata"]["visible_parent_match_count"] == 2
+
+    # 6. Backend lookup failure inside descendants() propagates as an error, never treated as absence.
+    class BrokenLookupNode(FakeNode):
+        def descendants(self, **kwargs: Any) -> list[FakeNode]:
+            raise RuntimeError("UIA COM call failed.")
+
+    monkeypatch.setattr(driver, "_require_window", lambda: BrokenLookupNode(title="Edge", control_type="Window"))
+    with pytest.raises(RuntimeError, match="UIA COM call failed"):
+        driver.assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Google"}))
+
+    # 7. Window resolution failure propagates as an error, never treated as absence.
+    def _missing_window() -> Any:
+        raise RuntimeError("No active Windows target window.")
+
+    monkeypatch.setattr(driver, "_require_window", _missing_window)
+    with pytest.raises(RuntimeError, match="No active Windows target window"):
+        driver.assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Google"}))

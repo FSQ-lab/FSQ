@@ -5,7 +5,7 @@ export function quickDiagnostics(platform: QuickTestPlatformId = 'macos', target
   const pending: DiagnosticDetail = { status: 'pending', code: 'context.pending', message: 'Application identification is pending.', action: 'Describe the application and goal, then start Quick Test.' };
   const notApplicable: DiagnosticDetail = { status: 'not_applicable', code: null, message: 'Not needed for this context.', action: '' };
   return {
-    workspaceName: null, platformId: platform, workspace: pending, platform: pending, provider: ready, target: platform === 'web' ? ready : pending, strict: pending,
+    platformId: platform, platform: pending, provider: ready, target: platform === 'web' ? ready : pending, strict: pending,
     prerequisites: platform === 'android' || platform === 'macos' ? [
       { identifier: platform === 'android' ? 'adb_cli' : 'xcode_installation', ...ready, commands: [] },
       { identifier: 'application_installation', ...pending, commands: [] },

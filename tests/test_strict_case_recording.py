@@ -17,6 +17,82 @@ def _write_event(path: Path, event: RunEvent) -> None:
         handle.write(event.model_dump_json() + "\n")
 
 
+@pytest.mark.parametrize("defect", [None, "digest", "command", "header", "manifest", "link", "unsanitized"])
+def test_recovered_publication_binds_saved_bytes_to_original_run(tmp_path, defect):
+    import hashlib
+
+    from fsq_agent.execution import RunLifecycleService, RunSource, allocate_run, publish_recorded_case
+    from fsq_agent.models import EvidenceBundle, RunnerStepResult
+
+    root = tmp_path / "quick-test"
+    run = allocate_run(workspace=root, workspace_name="quick-test", platform="windows", source_id="fixture", mode="explore", source=RunSource(kind="goal", goal_summary="Verify the fixture"))
+    run_dir = root / ".fsq/runs/windows" / run.run_id
+    candidate = run_dir / "recorded.fsq.yaml"
+    common_header = b"schemaVersion: fsq.ai-test/v1\nname: original\nplatform: windows\n"
+    commands = b"---\n- waitMs:\n    duration_ms: 1\n"
+    original = common_header + b"appId: 'C:\\fsq_app\\fixture.exe'\n" + commands
+    candidate.write_bytes(original)
+    mapping = [{"command_index": 0, "source_step_id": "source-step", "step_execution_id": "execution-step", "invocation_path": ["root", "0"]}]
+    recording = run_dir / "recording.json"
+    recording.write_text(
+        json.dumps(
+            {
+                "status": "recorded",
+                "validation_status": "failed" if defect == "manifest" else "passed",
+                "draft": False,
+                "source_run_id": run.run_id,
+                "source_status": "success",
+                "command_mapping": mapping,
+            }
+        ),
+        encoding="utf-8",
+    )
+    lifecycle = RunLifecycleService()
+    step = RunnerStepResult(
+        step_id="execution-step", source_step_id="other-step" if defect == "link" else "source-step", step_execution_id="execution-step", invocation_path=("root", "0"), status="passed"
+    )
+    frozen = lifecycle.freeze(
+        run_dir,
+        run,
+        bundle=EvidenceBundle(bundle_id="fixture", run_id=run.run_id, completeness="complete", steps=[step]),
+        verification=VerificationResult(status="success", summary="Passed"),
+    )
+    lifecycle.finalize(run_dir, run, execution_result=frozen)
+    output = tmp_path / "project" / "fsq-tests" / "windows"
+    source_digest = hashlib.sha256(original).hexdigest()
+    sanitized = common_header + commands
+    if defect == "command":
+        sanitized = sanitized.replace(b"duration_ms: 1", b"duration_ms: 2")
+    elif defect == "header":
+        sanitized = sanitized.replace(b"name: original", b"name: changed")
+    elif defect == "unsanitized":
+        sanitized = original
+    kwargs = {
+        "platform": "windows",
+        "case_name": "published",
+        "candidate_path": candidate,
+        "destination_directory": output,
+        "publication_bytes": sanitized,
+        "expected_candidate_sha256": ("0" * 64 if defect == "digest" else source_digest),
+    }
+    if defect is not None:
+        with pytest.raises(ConfigurationError):
+            publish_recorded_case(**kwargs)
+        assert not output.exists()
+        assert not (run_dir / "saved-cases").exists()
+    else:
+        path, outcome = publish_recorded_case(**kwargs)
+        assert outcome == "created"
+        content = path.read_bytes()
+        assert b"fsq_app" not in content
+        relation = json.loads((run_dir / "lineage.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        assert relation["candidate_digest"] == source_digest
+        assert relation["case_digest"] == hashlib.sha256(content).hexdigest()
+        assert relation["command_mapping"] == mapping
+        assert (run_dir / relation["saved_snapshot_path"]).read_bytes() == content
+    assert candidate.read_bytes() == original
+
+
 def test_renamed_save_retains_both_digests_outside_candidate_yaml(tmp_path):
     import hashlib
 
@@ -457,11 +533,11 @@ def test_record_dynamic_run_skips_observation_capabilities(tmp_path: Path, platf
     assert manifest["skipped_tool_calls"] == [{"tool_name": observation, "reason": "observation tool is not recorded"}]
 
 
-def test_record_dynamic_android_tap_at_includes_reference_screen_size(tmp_path: Path) -> None:
+def test_record_dynamic_android_tap_at_rejects_absolute_coordinates_without_publishing(tmp_path: Path) -> None:
     run_dir = tmp_path / "runs" / "recorded-tap-at-run"
     run_dir.mkdir(parents=True)
     events_path = run_dir / "events.jsonl"
-    task = Task(id="task-1", name="Tap coordinate", description="Tap a coordinate")
+    task = Task(id="task-1", name="Tap coordinate", description="Tap a coordinate", planning_reference_kind="goal", planning_reference_text="Tap a coordinate")
     result = TaskResult(
         task_id="task-1",
         status="success",
@@ -510,26 +586,24 @@ def test_record_dynamic_android_tap_at_includes_reference_screen_size(tmp_path: 
         ),
     )
 
-    recording = _record_with_service(run_dir=run_dir, task=task, result=result, settings=settings)
+    recording = _record_with_service(run_dir=run_dir, task=task, result=result, settings=settings, publication_directory=tmp_path / "cases")
 
-    assert recording.status == "recorded"
-    assert recording.validation_status == "passed"
-    docs = list(yaml.safe_load_all((run_dir / "recorded.fsq.yaml").read_text(encoding="utf-8")))
-    assert docs[1] == [
-        {
-            "tapAt": {
-                "point": {"x": 100, "y": 200},
-                "reference_screen_size": {"width": 1080, "height": 2400},
-            }
-        }
-    ]
+    assert recording.status == "failed"
+    assert recording.validation_status == "failed"
+    assert recording.recorded_case_path is None
+    assert recording.published_case_path is None
+    assert recording.publication_outcome == "failed"
+    assert not (run_dir / "recorded.fsq.yaml").exists()
+    assert not (tmp_path / "cases").exists()
+    assert "recording.absolute_coordinates_unsupported" in recording.warnings
+    assert result.status == "success"
 
 
-def test_record_dynamic_android_point_swipe_includes_reference_screen_size(tmp_path: Path) -> None:
+def test_record_dynamic_android_point_swipe_rejects_absolute_coordinates_without_publishing(tmp_path: Path) -> None:
     run_dir = tmp_path / "runs" / "recorded-swipe-run"
     run_dir.mkdir(parents=True)
     events_path = run_dir / "events.jsonl"
-    task = Task(id="task-1", name="Swipe coordinate", description="Swipe by coordinates")
+    task = Task(id="task-1", name="Swipe coordinate", description="Swipe by coordinates", planning_reference_kind="goal", planning_reference_text="Swipe by coordinates")
     result = TaskResult(
         task_id="task-1",
         status="success",
@@ -580,21 +654,161 @@ def test_record_dynamic_android_point_swipe_includes_reference_screen_size(tmp_p
         ),
     )
 
-    recording = _record_with_service(run_dir=run_dir, task=task, result=result, settings=settings)
+    recording = _record_with_service(run_dir=run_dir, task=task, result=result, settings=settings, publication_directory=tmp_path / "cases")
 
-    assert recording.status == "recorded"
-    assert recording.validation_status == "passed"
-    docs = list(yaml.safe_load_all((run_dir / "recorded.fsq.yaml").read_text(encoding="utf-8")))
-    assert docs[1] == [
-        {
-            "swipe": {
-                "start": {"x": 800, "y": 1900},
-                "end": {"x": 200, "y": 1900},
-                "duration": 1000,
-                "reference_screen_size": {"width": 1080, "height": 2400},
-            }
-        }
+    assert recording.status == "failed"
+    assert recording.recorded_case_path is None
+    assert recording.published_case_path is None
+    assert not (run_dir / "recorded.fsq.yaml").exists()
+    assert "recording.absolute_coordinates_unsupported" in recording.warnings
+    manifest = json.loads((run_dir / "recording.json").read_text(encoding="utf-8"))
+    assert manifest["coordinate_violations"]
+
+
+@pytest.mark.parametrize(
+    ("platform", "alias", "params"),
+    [
+        ("windows", "clickOn", {"target": "Settings", "point": {"x": 1383, "y": 773}, "button": "left", "double": False}),
+        ("windows", "dragTo", {"source": {"point": {"x": 10, "y": 20}}, "destination": {"locator": {"title": "Drop"}}}),
+        ("windows", "dragTo", {"source": {"locator": {"title": "Item"}}, "destination": {"point": {"x": 300, "y": 400}}}),
+        ("macos", "clickOn", {"locator": {"title": "Settings", "point": {"x": 42, "y": 88}}}),
+        ("macos", "typeText", {"text": "hello", "point": {"x": 50, "y": 60}}),
+        ("ios", "tapAt", {"point": {"x": 120, "y": 240}}),
+        ("ios", "swipe", {"start": {"x": 100, "y": 500}, "end": {"x": 100, "y": 100}}),
+        ("web", "assertWithAI", {"prompt": "Check badge", "region": {"kind": "image_rect", "rect": {"left": 10, "top": 20, "right": 110, "bottom": 120}}}),
+    ],
+)
+def test_record_dynamic_rejects_absolute_coordinates_across_all_platforms(tmp_path: Path, platform: str, alias: str, params: dict) -> None:
+    run_dir = tmp_path / "runs" / f"coord-{platform}-{alias}"
+    run_dir.mkdir(parents=True)
+    events_path = run_dir / "events.jsonl"
+    task = Task(id="task-1", name="Coord goal", description="Coord goal", planning_reference_kind="goal", planning_reference_text="Coord goal")
+    result = TaskResult(
+        task_id="task-1",
+        status="success",
+        steps=[],
+        verification=VerificationResult(status="success", summary="ok"),
+        report=ReportArtifact(run_id=run_dir.name, path=run_dir / "report.md"),
+    )
+    output_settings = OutputSettings()
+    output_settings.runs_dir = tmp_path / "runs"
+    settings = Settings(output=output_settings, harness=HarnessSettings(platform=platform))
+
+    _write_event(
+        events_path,
+        RunEvent(
+            run_id=run_dir.name,
+            task_id="task-1",
+            type="tool_call_started",
+            title="Tool call started",
+            tool_name=alias,
+            tool_call_id="call-1",
+            tool_arguments=params,
+            payload={"tool_origin": "platform", "capability_name": alias, "replay": {"kind": "fsq_command", "alias": alias}},
+        ),
+    )
+    _write_event(
+        events_path,
+        RunEvent(
+            run_id=run_dir.name,
+            task_id="task-1",
+            type="tool_call_completed",
+            title="Tool call completed",
+            tool_name=alias,
+            tool_call_id="call-1",
+            payload={
+                "tool_origin": "platform",
+                "capability_name": alias,
+                "replay": {"kind": "fsq_command", "alias": alias},
+                "status": "passed",
+                "safe_replay_params": params,
+            },
+        ),
+    )
+
+    recording = _record_with_service(run_dir=run_dir, task=task, result=result, settings=settings, publication_directory=tmp_path / "cases")
+    assert recording.status == "failed"
+    assert recording.recorded_case_path is None
+    assert recording.published_case_path is None
+    assert not (run_dir / "recorded.fsq.yaml").exists()
+    assert "recording.absolute_coordinates_unsupported" in recording.warnings
+
+
+def test_record_dynamic_windows_locator_and_whole_frame_assert_with_ai_still_publish(tmp_path: Path) -> None:
+    run_dir = tmp_path / "runs" / "win-locator-ok"
+    run_dir.mkdir(parents=True)
+    events_path = run_dir / "events.jsonl"
+    task = Task(id="task-1", name="Edge about", description="Open Edge about", planning_reference_kind="goal", planning_reference_text="Open Edge about")
+    result = TaskResult(
+        task_id="task-1",
+        status="success",
+        steps=[],
+        verification=VerificationResult(status="success", summary="ok"),
+        report=ReportArtifact(run_id=run_dir.name, path=run_dir / "report.md"),
+    )
+    output_settings = OutputSettings()
+    output_settings.runs_dir = tmp_path / "runs"
+    settings = Settings(output=output_settings, harness=HarnessSettings(platform="windows"))
+    events = [
+        ("call-1", "click_on", "clickOn", {"target": "Settings", "locator": {"title": "Settings", "control_type": "MenuItem"}}),
+        (
+            "call-2",
+            "assert_with_ai",
+            "assertWithAI",
+            {"assertion": "Verify About Microsoft Edge version is visible", "surface": "appearance", "full_screen_reason": "Verify whole-window About section"},
+        ),
     ]
+    for call_id, tool_name, alias, params in events:
+        _write_event(
+            events_path,
+            RunEvent(
+                run_id=run_dir.name,
+                task_id="task-1",
+                type="tool_call_started",
+                title="Tool call started",
+                tool_name=tool_name,
+                tool_call_id=call_id,
+                tool_arguments=params,
+                payload={"tool_origin": "platform", "capability_name": tool_name, "replay": {"kind": "fsq_command", "alias": alias}},
+            ),
+        )
+        _write_event(
+            events_path,
+            RunEvent(
+                run_id=run_dir.name,
+                task_id="task-1",
+                type="tool_call_completed",
+                title="Tool call completed",
+                tool_name=tool_name,
+                tool_call_id=call_id,
+                payload={
+                    "tool_origin": "platform",
+                    "capability_name": tool_name,
+                    "replay": {"kind": "fsq_command", "alias": alias},
+                    "status": "passed",
+                    "safe_replay_params": params,
+                },
+            ),
+        )
+    pub_dir = tmp_path / "published"
+    recording = _record_with_service(run_dir=run_dir, task=task, result=result, settings=settings, publication_directory=pub_dir, windows_preset_id="edge")
+    assert recording.status == "recorded"
+    assert recording.published_case_path is not None
+    assert recording.published_case_path.is_file()
+
+
+def test_publish_recorded_case_rejects_candidate_containing_absolute_point(tmp_path: Path) -> None:
+    from fsq_agent.execution import publish_recorded_case
+    from fsq_agent.models import ConfigurationError
+
+    candidate = tmp_path / "recorded.fsq.yaml"
+    candidate.write_text(
+        "schemaVersion: fsq.ai-test/v1\nname: bad-point\ndescription: bad\nplatform: windows\n---\n- clickOn:\n    target: Settings\n    point:\n      x: 1383\n      y: 773\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError) as exc:
+        publish_recorded_case(candidate_path=candidate, destination_directory=tmp_path / "out", platform="windows", case_name="edge-about")
+    assert (exc.value.context or {}).get("code") == "recording.absolute_coordinates_unsupported"
 
 
 def test_record_dynamic_goal_publishes_validated_case_to_platform_cases_dir(tmp_path: Path) -> None:

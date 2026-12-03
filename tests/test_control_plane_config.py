@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from fsq_agent.config import Settings, activate_github_copilot_provider
+from fsq_agent.config import activate_github_copilot_provider
 from fsq_agent.control_plane import ControlPlaneServer, ControlPlaneServerOptions
 from fsq_agent.models import ConfigurationError
 from fsq_agent.providers import (
@@ -183,7 +183,7 @@ def test_config_rejects_nonloopback_bind_peer_and_cross_origin_write(tmp_path: P
 
 def test_device_flow_is_independent_from_run_state_and_cancels_idempotently(tmp_path: Path) -> None:
     server = _server(tmp_path)
-    server.state.reserve(workspace_name="checkout", platform="web", target_id="chrome", mode="explore", source={"goal": "active"})
+    server.state.reserve(platform="web", target_id="chrome", mode="explore", source={"goal": "active"})
     worker_started = Event()
 
     def complete(_device_code, *, cancel_requested):
@@ -412,32 +412,6 @@ def test_connection_endpoint_accepts_no_fields_and_returns_saved_result(tmp_path
     assert invalid_status == 400
     assert invalid["code"] == "invalid_request"
     test_connection.assert_called_once_with(user_config_root=tmp_path / "user")
-
-
-def test_control_plane_run_start_loads_latest_provider_from_configured_user_root(tmp_path: Path, monkeypatch) -> None:
-    server = _server(tmp_path)
-    settings = Settings(harness={"platform": "web"})
-    captured: dict[str, object] = {}
-
-    def load(workspace_name, platform, user_config_root=None):
-        captured.update(workspace_name=workspace_name, platform=platform, user_config_root=user_config_root)
-        return settings
-
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._server.load_control_plane_settings", load)
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._server.prepare_run", lambda **kwargs: kwargs)
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._server.start_execution", lambda prepared, state: object())
-
-    status, _ = server.handle_post(
-        "/api/control-plane/runs",
-        {"mode": "explore", "workspaceName": "checkout", "platform": "web", "targetId": "chrome", "goal": "Do it"},
-    )
-
-    assert status == 202
-    assert captured == {
-        "workspace_name": "checkout",
-        "platform": "web",
-        "user_config_root": tmp_path / "user",
-    }
 
 
 def test_actual_http_config_transport_supports_put_and_rejects_cross_origin(tmp_path: Path) -> None:

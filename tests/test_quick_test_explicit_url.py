@@ -165,7 +165,7 @@ def test_preparation_freezes_complete_url_without_search_or_goal_substitution(we
     assert result.application == url
     assert result.settings.harness.web.base_url == url
     assert not result.requires_web_search_evidence
-    assert result.root_path == web / "quick-test"
+    assert not (web / "quick-test").exists()
     assert len(session.requests) == 1
 
 
@@ -244,7 +244,7 @@ def test_invalid_explicit_url_never_infers_or_persists(web, monkeypatch, url):
     assert not (web / "quick-test").exists()
 
 
-def test_invalid_url_and_insufficient_goal_preserve_existing_workspace(web, monkeypatch):
+def test_invalid_url_and_insufficient_goal_leave_configuration_unchanged(web, monkeypatch):
     install_session(monkeypatch, Session())
     prepare_quick_test(request(web, URLS[0]))
     before = {path.relative_to(web): path.read_bytes() for path in web.rglob("*") if path.is_file()}
@@ -296,7 +296,7 @@ async def test_shared_execution_receives_exact_url_and_unchanged_goal(web, monke
     monkeypatch.setattr("fsq_agent.application._quick_test_execution.DynamicExecutionService.execute", execute)
     result = await run_quick_test(request(web, url, goal=goal), agent_factory=lambda settings: object())
     assert len(seen) == 1
-    assert result.root_path == web / "quick-test"
+    assert seen[0].settings.output.runs_dir == web / "quick-test/.fsq/runs/web"
     assert result.run_id == "exact-run"
     assert result.application == url
     assert "sk-unit-secret" not in result.model_dump_json()

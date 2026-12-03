@@ -9,46 +9,35 @@ import pytest
 
 from fsq_agent.agent_engine import EngineError
 from fsq_agent.ai_services import CaseSuggestionAnalysis
-from fsq_agent.application import ApplicationError, ApplicationErrorCode, CaseTestRequest
-from fsq_agent.application import _case_test as case_test_module
+from fsq_agent.application import ApplicationError, ApplicationErrorCode, QuickTestReplayRequest, QuickTestSuiteReplayRequest, replay_quick_test
+from fsq_agent.application import _case_suggestion as case_test_module
+from fsq_agent.application import _quick_test_replay as replay_module
+from fsq_agent.application import _strict_replay_core as core_module
+from fsq_agent.application import test_case as run_case_test
+from fsq_agent.case_dsl import FsqCaseLoader
 from fsq_agent.config import Settings
+from fsq_agent.core import HarnessFactory
 
 
-@pytest.mark.parametrize("platform", ["android", "web", "windows", "macos"])
-def test_case_test_request_supports_all_public_platforms(platform: str, tmp_path: Path) -> None:
-    request = CaseTestRequest(current_directory=tmp_path, platform=platform, case_path=Path("case.fsq.yaml"))
-    assert request.platform == platform
+@pytest.fixture(autouse=True)
+def isolated_runtime_readiness(monkeypatch):
+    ready = SimpleNamespace(status="ready")
+    monkeypatch.setattr(replay_module, "diagnose_platform_settings", lambda *a, **k: SimpleNamespace(commands=SimpleNamespace(case_test=ready)))
+    monkeypatch.setattr(case_test_module, "build_case_suggestion_analyzer", lambda _: pytest.fail("ordinary Strict replay must not analyze"))
 
 
-def test_case_test_rejects_missing_case_with_stable_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(case_test_module, "require_initialized_workspace", lambda _request: type("Workspace", (), {"workspace": tmp_path.resolve()})())
-    settings = SimpleNamespace(cases=SimpleNamespace(dir=tmp_path / "cases"))
-    monkeypatch.setattr(case_test_module, "load_workspace_platform_settings", lambda *_args: settings)
-
+def test_case_test_rejects_missing_case_with_stable_error(tmp_path: Path) -> None:
     with pytest.raises(ApplicationError) as error:
-        case_test_module.execute_case_test(
-            CaseTestRequest(current_directory=tmp_path, platform="web", case_path=Path("missing.fsq.yaml")),
-            suggestion_analyzer_factory=None,
-        )
-
+        replay_quick_test(QuickTestReplayRequest(current_directory=tmp_path, case_path=Path("missing.fsq.yaml"), user_config_root=tmp_path))
     assert error.value.code == ApplicationErrorCode.CASE_NOT_FOUND
 
 
-def test_case_test_rejects_invalid_case_with_stable_request_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(case_test_module, "require_initialized_workspace", lambda _request: type("Workspace", (), {"workspace": tmp_path.resolve()})())
-    cases_dir = tmp_path / "cases"
-    cases_dir.mkdir()
-    invalid_case = cases_dir / "invalid.fsq.yaml"
+def test_case_test_rejects_invalid_case_with_stable_request_error(tmp_path: Path) -> None:
+    invalid_case = tmp_path / "invalid.fsq.yaml"
     invalid_case.write_text("schemaVersion: unsupported/v1\nname: Invalid schema\nplatform: web\n", encoding="utf-8")
-    settings = SimpleNamespace(cases=SimpleNamespace(dir=cases_dir))
-    monkeypatch.setattr(case_test_module, "load_workspace_platform_settings", lambda *_args: settings)
 
     with pytest.raises(ApplicationError) as error:
-        case_test_module.execute_case_test(
-            CaseTestRequest(current_directory=tmp_path, platform="web", case_path=invalid_case),
-            suggestion_analyzer_factory=None,
-        )
-
+        replay_quick_test(QuickTestReplayRequest(current_directory=tmp_path, case_path=invalid_case, user_config_root=tmp_path))
     assert error.value.code == ApplicationErrorCode.CASE_INVALID
     assert error.value.category.value == "request_validation"
     assert error.value.details["field_path"] == ["schemaVersion"]
@@ -66,7 +55,7 @@ def test_suggestion_artifacts_are_run_local_and_source_immutable(tmp_path: Path)
     suggestion, candidate_path = case_test_module._write_analysis_artifacts(
         run_dir=run_dir,
         source_case=source,
-        source_platform="web",
+        parsed_source=FsqCaseLoader().load_case(source),
         execution_status="failed",
         execution_summary="Case failed with 1 failed step.",
         analysis=CaseSuggestionAnalysis(
@@ -82,8 +71,6 @@ def test_suggestion_artifacts_are_run_local_and_source_immutable(tmp_path: Path)
     assert payload["analysis_summary"] == "Improve the target."
     assert candidate_path == run_dir / "candidate.fsq.yaml"
     assert payload["candidate_case_status"] == "available"
-    from fsq_agent.case_dsl import FsqCaseLoader
-
     assert FsqCaseLoader().load_case(candidate_path).config.name == "Search"
     assert source.read_text(encoding="utf-8") == original
     assert not (tmp_path / "candidate.fsq.yaml").exists()
@@ -105,7 +92,7 @@ def test_suggestion_omits_invalid_candidate_but_preserves_valid_analysis(tmp_pat
     suggestion_path, candidate_path = case_test_module._write_analysis_artifacts(
         run_dir=run_dir,
         source_case=source,
-        source_platform="web",
+        parsed_source=FsqCaseLoader().load_case(source),
         execution_status="passed",
         execution_summary="Case passed.",
         analysis=CaseSuggestionAnalysis(
@@ -121,25 +108,6 @@ def test_suggestion_omits_invalid_candidate_but_preserves_valid_analysis(tmp_pat
     assert payload["candidate_case_path"] is None
     assert payload["candidate_case_status"] == "invalid"
     assert not (run_dir / "candidate.fsq.yaml").exists()
-
-
-def test_deprecated_suffix_warning_is_machine_visible() -> None:
-    from fsq_agent.application import CaseTestResult
-
-    result = CaseTestResult(
-        run_id="run-1",
-        status="success",
-        summary="passed",
-        report_path=Path("report.md"),
-        warnings=["case.suffix_deprecated: rename this Case to *.fsq.yaml"],
-    )
-    assert result.model_dump(mode="json")["warnings"][0].startswith("case.suffix_deprecated")
-
-
-def test_registered_workspace_name_is_not_directory_basename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    entry = SimpleNamespace(name="registered-shop", root_path=tmp_path)
-    monkeypatch.setattr(case_test_module, "list_workspace_registry", lambda: [entry])
-    assert case_test_module._registered_workspace_name(tmp_path) == "registered-shop"
 
 
 def test_bounded_execution_facts_limit_items_strings_and_total_size() -> None:
@@ -166,7 +134,7 @@ def test_suggest_runs_case_once_then_analyzes_and_returns_no_candidate(
     case_path = tmp_path / "search.fsq.yaml"
     source = "schemaVersion: fsq.ai-test/v1\nname: Search\nplatform: web\n"
     case_path.write_text(source, encoding="utf-8")
-    run_dir = tmp_path / "runs" / "search-2026-01-01_00-00-00"
+    run_dir = tmp_path / "quick-test/.fsq/runs/web/run-1"
     run_dir.mkdir(parents=True)
     report_path = run_dir / "core-report.md"
     report_path.write_text("report", encoding="utf-8")
@@ -174,43 +142,26 @@ def test_suggest_runs_case_once_then_analyzes_and_returns_no_candidate(
         json.dumps({"run_id": "run-1", "summary": {"status": execution_status, "failed_steps": 0 if execution_status == "passed" else 1, "total_steps": 1}, "steps": [], "events": []}),
         encoding="utf-8",
     )
-    settings = Settings(harness={"platform": "web"})
-    settings.cases.dir = tmp_path
-    settings.output.runs_dir = tmp_path / "runs"
     order: list[str] = []
-    transitions: list[tuple[str, dict]] = []
-    monkeypatch.setattr(case_test_module, "require_initialized_workspace", lambda _request: SimpleNamespace(workspace=tmp_path))
-    monkeypatch.setattr(case_test_module, "list_workspace_registry", lambda: [SimpleNamespace(name="test-workspace", root_path=tmp_path)])
-    monkeypatch.setattr(case_test_module, "load_workspace_platform_settings", lambda *_args: settings)
+    expected_status = "success" if execution_status == "passed" else "failed"
+    monkeypatch.setattr(replay_module, "_resolve_web_channel_and_executable", lambda _: ("chrome", tmp_path / "chrome"))
 
-    class Registry:
-        def snapshot(self):
-            return object()
-
-    monkeypatch.setattr(case_test_module, "build_capability_registry", lambda **_kwargs: Registry())
-    monkeypatch.setattr(case_test_module, "collect_strict_lifecycle_cases", lambda **kwargs: [(case_path, kwargs["case"])])
-    monkeypatch.setattr(case_test_module.FsqExecutableStepAdapter, "to_executable_steps", lambda *_args: [])
-    monkeypatch.setattr(case_test_module, "steps_require_provider", lambda *_args: False)
-    monkeypatch.setattr(case_test_module, "validate_strict_core_settings", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(case_test_module.HarnessFactory, "create_harness", lambda *_args, **_kwargs: object())
-    monkeypatch.setattr(case_test_module.RuntimeSecretStore, "from_settings", lambda *_args: object())
-
-    def run_once(**_kwargs):
+    def run_once(**kwargs):
         order.append("execute")
-        return SimpleNamespace(path=report_path, evidence_manifest_path=run_dir / "manifest.json")
+        return SimpleNamespace(
+            run_id="run-1",
+            run_dir=run_dir,
+            status=expected_status,
+            summary="Completed execution.",
+            artifact=SimpleNamespace(path=report_path),
+            report_html_path=report_path,
+            execution_result_path=None,
+            evidence_manifest_path=None,
+            duration_ms=1,
+            warnings=[],
+        )
 
-    monkeypatch.setattr(case_test_module, "run_strict_lifecycle_case", run_once)
-    monkeypatch.setattr(
-        case_test_module,
-        "allocate_run",
-        lambda **_kwargs: SimpleNamespace(run_id=run_dir.name, status="preparing"),
-    )
-
-    def transition(_run_dir, metadata, status, **updates):
-        transitions.append((status, updates))
-        return SimpleNamespace(run_id=metadata.run_id, status=status)
-
-    monkeypatch.setattr(case_test_module, "transition_run", transition)
+    monkeypatch.setattr(replay_module, "execute_strict_replay_core", run_once)
 
     class Analyzer:
         def analyze(self, *, parsed_case, execution_report):
@@ -219,13 +170,12 @@ def test_suggest_runs_case_once_then_analyzes_and_returns_no_candidate(
             assert execution_report["summary"]["status"] == execution_status
             return CaseSuggestionAnalysis(summary="No change needed.", suggestions=())
 
-    result = case_test_module.execute_case_test(
-        CaseTestRequest(current_directory=tmp_path, platform="web", case_path=case_path, suggest=True),
-        suggestion_analyzer_factory=lambda _settings: Analyzer(),
-    )
-
+    monkeypatch.setattr(case_test_module, "build_case_suggestion_analyzer", lambda _: Analyzer())
+    request = QuickTestSuiteReplayRequest(current_directory=tmp_path, platform="web", case_paths=[case_path], suggest=True, user_config_root=tmp_path)
+    suite = run_case_test(request)
+    [result] = suite.cases
+    assert suite.status == expected_status
     assert order == ["execute", "analyze"]
-    expected_status = "success" if execution_status == "passed" else "failed"
     assert result.status == expected_status
     assert result.suggestion_path == run_dir / "case-suggestions.json"
     assert result.candidate_case_path is None
@@ -244,26 +194,22 @@ def test_suggest_runs_case_once_then_analyzes_and_returns_no_candidate(
         def analyze(self, *, parsed_case, execution_report):
             raise analysis_error
 
-    completed = case_test_module.execute_case_test(
-        CaseTestRequest(current_directory=tmp_path, platform="web", case_path=case_path, suggest=True),
-        suggestion_analyzer_factory=lambda _settings: FailingAnalyzer(),
-    )
+    monkeypatch.setattr(case_test_module, "build_case_suggestion_analyzer", lambda _: FailingAnalyzer())
+    [completed] = run_case_test(request).cases
     assert completed.status == expected_status
-    assert completed.processing["suggestion"]["status"] == "failed"
     assert completed.report_path == report_path
     assert any("case.suggestion_failed" in warning for warning in completed.warnings)
     assert report_path.read_text(encoding="utf-8") == "report"
     assert case_path.read_text(encoding="utf-8") == source
     assert len(list(run_dir.glob("*.fsq.yaml"))) == 0
     assert order == ["execute", "analyze", "execute"]
-    assert [status for status, _ in transitions] == ["running", "running"]
     if processing_write_fails:
-        assert completed.processing["suggestion"]["persistence"] == "unavailable"
+        assert any("analysis status could not be persisted" in warning for warning in completed.warnings)
+    else:
+        assert json.loads((run_dir / "suggestion-processing.json").read_text())["suggestion"]["status"] == "failed"
 
 
 def test_suggestion_cannot_introduce_run_metadata(tmp_path: Path) -> None:
-    from fsq_agent.case_dsl import FsqCaseLoader
-
     source = tmp_path / "source.fsq.yaml"
     source.write_text("schemaVersion: fsq.ai-test/v1\nname: stable\nplatform: web\nproperties: {owner: team}\n")
     run_dir = tmp_path / "run"
@@ -271,7 +217,7 @@ def test_suggestion_cannot_introduce_run_metadata(tmp_path: Path) -> None:
     _, candidate = case_test_module._write_analysis_artifacts(
         run_dir=run_dir,
         source_case=source,
-        source_platform="web",
+        parsed_source=FsqCaseLoader().load_case(source),
         execution_status="passed",
         execution_summary="ok",
         analysis=CaseSuggestionAnalysis(
@@ -286,8 +232,6 @@ def test_suggestion_cannot_introduce_run_metadata(tmp_path: Path) -> None:
 
 
 def test_suggestion_uses_executed_metadata_after_external_edit(tmp_path: Path) -> None:
-    from fsq_agent.case_dsl import FsqCaseLoader
-
     source = tmp_path / "source.fsq.yaml"
     source.write_text("schemaVersion: fsq.ai-test/v1\nname: executed\nplatform: web\n")
     parsed = FsqCaseLoader().load_case(source)
@@ -298,7 +242,6 @@ def test_suggestion_uses_executed_metadata_after_external_edit(tmp_path: Path) -
         run_dir=run_dir,
         source_case=source,
         parsed_source=parsed,
-        source_platform="web",
         execution_status="passed",
         execution_summary="ok",
         analysis=CaseSuggestionAnalysis(summary="suggestion", suggestions=(), candidate_case_yaml=source.read_text()),
@@ -307,119 +250,19 @@ def test_suggestion_uses_executed_metadata_after_external_edit(tmp_path: Path) -
     assert FsqCaseLoader().load_case(source).config.name == "externally-edited"
 
 
-def test_suggestion_status_disk_failure_preserves_completed_result(tmp_path, monkeypatch):
-    from fsq_agent.application import _case_test
-    from fsq_agent.execution import RunResultSummary
-    from fsq_agent.models import ReportArtifact
-
-    source = tmp_path / "case.fsq.yaml"
-    source.write_text("schemaVersion: fsq.ai-test/v1\nname: demo\nplatform: web\n")
-    settings = Settings(harness={"platform": "web"})
-    settings.cases.dir = tmp_path
-    settings.output.runs_dir = tmp_path
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    (run_dir / "run.json").write_text("{}")
-    (run_dir / "execution-result.json").write_text('{"outcome":"success"}')
-    metadata = SimpleNamespace(run_id="run")
-    monkeypatch.setattr(_case_test, "require_initialized_workspace", lambda request: SimpleNamespace(workspace=tmp_path))
-    monkeypatch.setattr(_case_test, "load_workspace_platform_settings", lambda *args: settings)
-    monkeypatch.setattr(_case_test, "_registered_workspace_name", lambda root: "demo")
-    monkeypatch.setattr(_case_test, "build_capability_registry", lambda **kwargs: SimpleNamespace(snapshot=lambda: None))
-    monkeypatch.setattr(_case_test, "collect_strict_lifecycle_cases", lambda **kwargs: [])
-    monkeypatch.setattr(_case_test, "validate_strict_core_settings", lambda *args, **kwargs: None)
-    monkeypatch.setattr(_case_test, "allocate_run", lambda **kwargs: metadata)
-    monkeypatch.setattr(_case_test, "transition_run", lambda *args, **kwargs: metadata)
-    monkeypatch.setattr(_case_test.HarnessFactory, "create_harness", lambda *args, **kwargs: object())
-    monkeypatch.setattr(_case_test.RuntimeSecretStore, "from_settings", lambda *args: object())
-    monkeypatch.setattr(_case_test, "run_strict_lifecycle_case", lambda **kwargs: ReportArtifact(run_id="run", path=run_dir / "execution-result.json"))
-    monkeypatch.setattr(_case_test, "load_run_metadata", lambda path: SimpleNamespace(execution_result="execution-result.json", status="success", result=RunResultSummary(summary="Completed.")))
-    monkeypatch.setattr(_case_test, "_atomic_write", lambda *args: (_ for _ in ()).throw(OSError("disk full")))
-    result = _case_test.execute_case_test(CaseTestRequest(current_directory=tmp_path, platform="web", case_path=source, suggest=True), suggestion_analyzer_factory=None)
-    assert result.status == "success"
-    assert result.processing["suggestion"]["persistence"] == "unavailable"
-    assert result.run_id == "run"
-
-
-def test_android_case_test_resolves_sole_online_serial_and_closes_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from fsq_agent.config import Settings
-    from fsq_agent.execution import RunResultSummary
-    from fsq_agent.models import AndroidDevice, AndroidDeviceDiscoveryResult, ConfigurationError, ReportArtifact
-
-    source = tmp_path / "case.fsq.yaml"
-    source.write_text("schemaVersion: fsq.ai-test/v1\nname: demo\nplatform: android\nappId: com.example.app\n---\n- waitMs:\n    duration_ms: 1\n", encoding="utf-8")
-    settings = Settings(harness={"platform": "android"})
-    settings.cases.dir = tmp_path
-    settings.output.runs_dir = tmp_path
-    settings.harness.android.app_id = "com.example.app"
-    settings.harness.android.serial = None
-    settings.execution.post_action_delay_seconds = 0
-    run_dir = tmp_path / "run-android"
-    run_dir.mkdir()
-    (run_dir / "execution-result.json").write_text('{"summary":{"status":"passed"}}', encoding="utf-8")
-    metadata = SimpleNamespace(run_id="run-android", status="preparing")
-
-    events: list[tuple[str, object]] = []
-
-    class ClosableHarness:
-        def close(self) -> None:
-            events.append(("harness.close", None))
-
-    monkeypatch.setattr(case_test_module, "require_initialized_workspace", lambda _req: SimpleNamespace(workspace=tmp_path))
-    monkeypatch.setattr(case_test_module, "load_workspace_platform_settings", lambda *_args: settings)
-    monkeypatch.setattr(case_test_module, "_registered_workspace_name", lambda _root: "demo")
-    monkeypatch.setattr(case_test_module, "build_capability_registry", lambda **_kwargs: SimpleNamespace(snapshot=lambda: None))
-    monkeypatch.setattr(case_test_module, "collect_strict_lifecycle_cases", lambda **_kwargs: [])
-    monkeypatch.setattr(case_test_module, "validate_strict_core_settings", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(case_test_module, "allocate_run", lambda **_kwargs: metadata)
-    monkeypatch.setattr(case_test_module, "transition_run", lambda *_args, **_kwargs: metadata)
-    monkeypatch.setattr(case_test_module.RuntimeSecretStore, "from_settings", lambda *_args: object())
-    monkeypatch.setattr(
-        case_test_module.AndroidDeviceDiscovery,
-        "discover",
-        lambda _self: AndroidDeviceDiscoveryResult(devices=[AndroidDevice(serial="sole-online", state="device"), AndroidDevice(serial="other", state="offline")]),
-    )
-    monkeypatch.setattr(
-        case_test_module.HarnessFactory,
-        "create_harness",
-        lambda _self, **kwargs: events.append(("create_harness", kwargs.get("serial"))) or ClosableHarness(),
-    )
-    monkeypatch.setattr(
-        case_test_module,
-        "run_strict_lifecycle_case",
-        lambda **_kwargs: events.append(("execute", None)) or ReportArtifact(run_id="run-android", path=run_dir / "execution-result.json"),
-    )
-    monkeypatch.setattr(
-        case_test_module,
-        "load_run_metadata",
-        lambda _path: SimpleNamespace(execution_result="execution-result.json", status="success", result=RunResultSummary(summary="Completed.")),
-    )
-
-    result = case_test_module.execute_case_test(
-        CaseTestRequest(current_directory=tmp_path, platform="android", case_path=source),
-        suggestion_analyzer_factory=None,
-    )
-    assert result.status == "success"
-    assert events == [("create_harness", "sole-online"), ("execute", None), ("harness.close", None)]
-
-    monkeypatch.setattr(
-        case_test_module.AndroidDeviceDiscovery,
-        "discover",
-        lambda _self: AndroidDeviceDiscoveryResult(devices=[AndroidDevice(serial="one", state="device"), AndroidDevice(serial="two", state="device")]),
-    )
-    with pytest.raises(case_test_module.ApplicationError) as exc_info:
-        case_test_module.execute_case_test(
-            CaseTestRequest(current_directory=tmp_path, platform="android", case_path=source),
-            suggestion_analyzer_factory=None,
-        )
-    assert exc_info.value.category == ConfigurationError.__name__ or exc_info.value.code is not None
+@pytest.mark.parametrize("paths", [[Path()], [Path("one.fsq.yaml"), Path("two.fsq.yaml")]])
+def test_suggestion_rejects_directory_or_multiple_sources_before_execution(tmp_path, monkeypatch, paths):
+    monkeypatch.setattr(replay_module, "execute_strict_replay_core", lambda **kwargs: pytest.fail("must reject before replay"))
+    with pytest.raises(ApplicationError) as error:
+        run_case_test(QuickTestSuiteReplayRequest(current_directory=tmp_path, case_paths=paths, suggest=True, user_config_root=tmp_path))
+    assert error.value.code == ApplicationErrorCode.CASE_INVALID
 
 
 @pytest.mark.parametrize("status", ["inconclusive", "incomplete", "cancelled", "error"])
 def test_legacy_report_projection_retains_unresolved_and_terminal_status(tmp_path, status):
     report = tmp_path / "report.md"
     report.with_suffix(".json").write_text(json.dumps({"summary": {"status": status, "failed_steps": 0}}))
-    actual, summary = case_test_module._report_status(report)
+    actual, summary = core_module._legacy_report_status(report)
     assert actual == status
     assert "failed with 0" not in summary
 
@@ -458,6 +301,7 @@ def test_provider_free_android_case_runs_real_assertion_path_to_inconclusive(tmp
         "schemaVersion: fsq.ai-test/v1\nname: Visual\nplatform: android\nappId: com.example\n---\n- assertWithAI:\n    assertion: The logo is blue\n    surface: appearance\n    full_screen_reason: Logo fills the screen\n"
     )
     settings = Settings()
+    settings.agent_runtime.user_config_root = tmp_path
     settings.workspace.root_dir = tmp_path
     settings.cases.dir = tmp_path
     settings.output.runs_dir = tmp_path / ".fsq" / "runs" / "android"
@@ -476,14 +320,12 @@ def test_provider_free_android_case_runs_real_assertion_path_to_inconclusive(tmp
         def screenshot(self, params=None):
             pytest.fail("Unavailable provider must refuse before screenshot capture")
 
-    monkeypatch.setattr(case_test_module, "require_initialized_workspace", lambda _request: SimpleNamespace(workspace=tmp_path))
-    monkeypatch.setattr(case_test_module, "load_workspace_platform_settings", lambda *_args: settings)
-    monkeypatch.setattr(case_test_module, "_registered_workspace_name", lambda _root: "offline")
+    monkeypatch.setattr(replay_module, "load_platform_settings", lambda *a, **k: settings)
     monkeypatch.setattr("fsq_agent.ai_services._factory.build_model_provider_session", lambda *_args: pytest.fail("Unavailable provider must not be built"))
-    monkeypatch.setattr(case_test_module.HarnessFactory, "create_harness", lambda _self, **kwargs: AndroidHarness(driver=OfflineDriver(app_id="com.example"), artifact_store=kwargs["artifact_store"]))
-    result = case_test_module.execute_case_test(CaseTestRequest(current_directory=tmp_path, platform="android", case_path=source), suggestion_analyzer_factory=None)
+    monkeypatch.setattr(HarnessFactory, "create_harness", lambda _self, **kwargs: AndroidHarness(driver=OfflineDriver(app_id="com.example"), artifact_store=kwargs["artifact_store"]))
+    result = replay_quick_test(QuickTestReplayRequest(current_directory=tmp_path, case_path=source, user_config_root=tmp_path))
     assert result.status == "inconclusive"
-    run = settings.output.runs_dir / result.run_id
+    run = result.execution_result_path.parent
     frozen = json.loads((run / "execution-result.json").read_text())
     assert frozen["outcome"] == frozen["verification"]["status"] == "inconclusive"
     assert frozen["counts"]["incomplete"] == 1
@@ -501,9 +343,12 @@ def test_unready_provider_macos_case_runs_real_assertion_path_to_inconclusive(tm
     source.write_text(
         "schemaVersion: fsq.ai-test/v1\nname: VisualMacOS\nplatform: macos\n---\n- assertWithAI:\n    assertion: The window header is visible\n    surface: appearance\n    full_screen_reason: Header spans window\n"
     )
+
     settings = Settings(harness={"platform": "macos"})
     settings.agent_runtime.provider = "openai"
     settings.agent_runtime.model = "gpt-5"
+    settings.agent_runtime.user_config_root = tmp_path
+    (tmp_path / "config.yaml").write_text("version: 3\nprovider: {type: openai, model: gpt-5}\n", encoding="utf-8")
     settings.workspace.root_dir = tmp_path
     settings.cases.dir = tmp_path
     settings.output.runs_dir = tmp_path / ".fsq" / "runs" / "macos"
@@ -521,12 +366,10 @@ def test_unready_provider_macos_case_runs_real_assertion_path_to_inconclusive(tm
         def screenshot(self, params=None):
             pytest.fail("Unready/unauthorized provider must refuse before screenshot capture")
 
-    monkeypatch.setattr(case_test_module, "require_initialized_workspace", lambda _request: SimpleNamespace(workspace=tmp_path))
-    monkeypatch.setattr(case_test_module, "load_workspace_platform_settings", lambda *_args: settings)
-    monkeypatch.setattr(case_test_module, "_registered_workspace_name", lambda _root: "offline")
+    monkeypatch.setattr(replay_module, "load_platform_settings", lambda *a, **k: settings)
     monkeypatch.setattr("fsq_agent.ai_services._factory.build_model_provider_session", lambda *_args: pytest.fail("Strict mobile/macOS must not construct evaluator eagerly"))
     monkeypatch.setattr(
-        case_test_module.HarnessFactory,
+        HarnessFactory,
         "create_harness",
         lambda _self, **kwargs: MacOSHarness(
             driver=OfflineMacDriver(bundle_id="com.apple.TextEdit"),
@@ -534,9 +377,9 @@ def test_unready_provider_macos_case_runs_real_assertion_path_to_inconclusive(tm
             visual_assertion_provider_available=kwargs["harness_settings"].macos.visual_assertion_policy.provider_available,
         ),
     )
-    result = case_test_module.execute_case_test(CaseTestRequest(current_directory=tmp_path, platform="macos", case_path=source), suggestion_analyzer_factory=None)
+    result = replay_quick_test(QuickTestReplayRequest(current_directory=tmp_path, case_path=source, app="com.apple.TextEdit", user_config_root=tmp_path))
     assert result.status == "inconclusive"
-    run = settings.output.runs_dir / result.run_id
+    run = result.execution_result_path.parent
     frozen = json.loads((run / "execution-result.json").read_text())
     assert frozen["outcome"] == frozen["verification"]["status"] == "inconclusive"
     assert frozen["counts"]["incomplete"] == 1
@@ -548,7 +391,6 @@ def test_web_strict_distinguishes_provider_readiness_and_frame_authorization(tmp
     from test_web_harness import FakeWebDriver
 
     from fsq_agent import _strict_visual
-    from fsq_agent.application import test_case
     from fsq_agent.models import AIAssertionResult, AndroidVisualAssertionPolicy, HarnessContext
 
     browser = tmp_path / "Google Chrome" / "chrome.exe"
@@ -596,11 +438,11 @@ def test_web_strict_distinguishes_provider_readiness_and_frame_authorization(tmp
 
     monkeypatch.setattr(_strict_visual, "build_ai_assertion_evaluator", build)
     monkeypatch.setattr("fsq_agent.core.interfaces.DriverFactory.create_web_driver", lambda *_: driver)
-    monkeypatch.setattr(case_test_module, "require_initialized_workspace", lambda *_: SimpleNamespace(workspace=tmp_path))
-    monkeypatch.setattr(case_test_module, "load_workspace_platform_settings", lambda *_: settings)
-    monkeypatch.setattr(case_test_module, "_registered_workspace_name", lambda *_: "offline")
-    result = test_case(CaseTestRequest(current_directory=tmp_path, platform="web", case_path=source), visual_assertion_policy_resolver=authorize)
-    run = settings.output.runs_dir / result.run_id
+    monkeypatch.setattr(replay_module, "load_platform_settings", lambda *a, **k: settings)
+    monkeypatch.setattr(core_module, "refresh_provider_settings", lambda settings, *a, **k: settings)
+    monkeypatch.setattr(replay_module, "_resolve_web_channel_and_executable", lambda _: ("chrome", browser))
+    result = replay_quick_test(QuickTestReplayRequest(current_directory=tmp_path, case_path=source, user_config_root=tmp_path), visual_assertion_policy_resolver=authorize)
+    run = result.execution_result_path.parent
     assert result.status == ("success" if outcome == "passed" else "inconclusive")
     assert len([entry for entry in driver.calls if entry[0] == "screenshot"]) == int(outcome == "passed")
     if outcome == "passed":
@@ -614,7 +456,7 @@ def test_web_strict_distinguishes_provider_readiness_and_frame_authorization(tmp
         assert outcome in (run / "core-report.md").read_text()
 
 
-def test_macos_case_test_falls_back_to_case_app_id_when_workspace_bundle_id_unset(tmp_path, monkeypatch):
+def test_macos_case_test_uses_case_app_id_without_project_override(tmp_path, monkeypatch):
     from fsq_agent.config import Settings
     from fsq_agent.drivers.macos._appium_connect import AppiumConnectMacOSDriver
 
@@ -629,7 +471,7 @@ def test_macos_case_test_falls_back_to_case_app_id_when_workspace_bundle_id_unse
     settings.execution.post_action_delay_seconds.common = 0.0
 
     captured_bundle_ids: list[str | None] = []
-    orig_create = case_test_module.HarnessFactory.create_harness
+    orig_create = HarnessFactory.create_harness
 
     def spy_create_harness(self, **kwargs):
         captured_bundle_ids.append(kwargs.get("bundle_id"))
@@ -638,11 +480,9 @@ def test_macos_case_test_falls_back_to_case_app_id_when_workspace_bundle_id_unse
         assert harness.driver.bundle_id == "com.apple.Calculator"
         return harness
 
-    monkeypatch.setattr(case_test_module, "require_initialized_workspace", lambda _request: SimpleNamespace(workspace=tmp_path))
-    monkeypatch.setattr(case_test_module, "load_workspace_platform_settings", lambda *_args: settings)
-    monkeypatch.setattr(case_test_module, "_registered_workspace_name", lambda _root: "offline")
-    monkeypatch.setattr(case_test_module.HarnessFactory, "create_harness", spy_create_harness)
+    monkeypatch.setattr(replay_module, "load_platform_settings", lambda *a, **k: settings)
+    monkeypatch.setattr(HarnessFactory, "create_harness", spy_create_harness)
 
-    result = case_test_module.execute_case_test(CaseTestRequest(current_directory=tmp_path, platform="macos", case_path=source), suggestion_analyzer_factory=None)
+    result = replay_quick_test(QuickTestReplayRequest(current_directory=tmp_path, case_path=source, user_config_root=tmp_path))
     assert result.status == "success"
     assert captured_bundle_ids == ["com.apple.Calculator"]

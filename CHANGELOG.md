@@ -4,9 +4,13 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-03
+
 - Add Workspace-independent `fsq sandbox start`, `mount`, `status`, and `stop` for an interactive, FSQ-owned Windows Sandbox with reusable mappings, one-time guest setup, and an expiring idle lease. Windows `quick-test run`, `case create`, and `case test` selecting WSB can reuse a healthy owned instance; `quick-test replay` and Control Plane do not attach.
 - Use `fsq case create` to record and save a passing Case without project initialization, and `fsq case test` to replay files or directories with optional JUnit and Markdown reports. Use `fsq.yaml` for target defaults and `fsq init --agent skill` to install the updated Skill.
 - Remove `fsq init --platform` and Workspace registration. `fsq ui` opens directly to Create / Run, with Cases, Runs, and Settings in the same shell. Existing Provider configuration, credentials, and Quick Test Run reports remain readable without migration.
+- Add `WindowsLocator.title_re` for regex matching of control titles, keep `title` strictly literal, and fail safely on Win32 property-read errors or incomplete titles (#131).
+- Use bounded retries for Windows Sandbox host artifact installation on transient WinError 5/32/33 (#132) and mirror cleanup on 32/33, with safe host I/O diagnostics (#127). Report safe Windows foreground-verification diagnostics during activation and before input dispatch, without relaxing input checks (#133).
 
 ## [0.4.7] - 2026-11-30
 
@@ -244,7 +248,8 @@ Release preparation; this entry does not establish a published package, tag, or 
 
 - This is an alpha release. Public APIs and Case authoring details may evolve before 1.0.
 
-[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.4.7...HEAD
+[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.4.8...HEAD
+[0.4.8]: https://github.com/FSQ-lab/FSQ/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/FSQ-lab/FSQ/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/FSQ-lab/FSQ/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/FSQ-lab/FSQ/compare/v0.4.3...v0.4.5

@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EntryApp } from '../../app/EntryApp';
 
@@ -279,7 +279,8 @@ describe('Quick Test Slice 4 UI', () => {
     expect(navButtons[0].getAttribute('aria-current')).toBe('page');
 
     // Select Windows platform -> Windows target preset & WSB checkbox appear
-    const platformSelect = await screen.findByLabelText('Platform');
+    await screen.findByRole('option', { name: 'Windows' });
+    const platformSelect = screen.getByLabelText('Platform');
     fireEvent.change(platformSelect, { target: { value: 'windows' } });
 
     const presetSelect = await screen.findByLabelText('Target preset');
@@ -439,6 +440,7 @@ describe('Quick Test Slice 4 UI', () => {
     });
 
     // Windows preset + WSB
+    await screen.findByRole('option', { name: 'Windows' });
     fireEvent.change(platformSelect, { target: { value: 'windows' } });
     const wsbCheckbox = await screen.findByLabelText(/Run inside Windows Sandbox/i);
     await waitFor(() => expect((wsbCheckbox as HTMLInputElement).disabled).toBe(false));
@@ -555,7 +557,8 @@ describe('Quick Test Slice 4 UI', () => {
 
     const { container } = render(<EntryApp />);
 
-    const platformSelect = await screen.findByLabelText('Platform');
+    await screen.findByRole('option', { name: 'Windows' });
+    const platformSelect = screen.getByLabelText('Platform');
     fireEvent.change(platformSelect, { target: { value: 'windows' } });
     fireEvent.change(screen.getByLabelText('What do you want to test?'), {
       target: { value: 'Open Notepad and type hello' },
@@ -591,8 +594,9 @@ describe('Quick Test Slice 4 UI', () => {
 
     // If WSB prerequisites fail on recheck while host Windows configuration is ready, WSB checkbox stays enabled so user can uncheck it
     fireEvent.click(screen.getByRole('button', { name: 'Recheck environment' }));
-    await waitFor(() => expect(wsbCallCount).toBe(2));
-    await waitFor(() => expect(startBtn.disabled).toBe(true));
+    await screen.findByText('wsb.exe not enabled');
+    expect(wsbCallCount).toBe(2);
+    expect(startBtn.disabled).toBe(true);
     expect(wsbCheckbox.disabled).toBe(false);
     fireEvent.click(wsbCheckbox);
     expect(wsbCheckbox.checked).toBe(false);
@@ -649,7 +653,8 @@ describe('Quick Test Slice 4 UI', () => {
 
     const { container } = render(<EntryApp />);
 
-    fireEvent.change(await screen.findByLabelText('Platform'), { target: { value: 'windows' } });
+    await screen.findByRole('option', { name: 'Windows' });
+    fireEvent.change(screen.getByLabelText('Platform'), { target: { value: 'windows' } });
     fireEvent.change(screen.getByLabelText('What do you want to test?'), {
       target: { value: 'Open Edge and check start page' },
     });
@@ -663,17 +668,24 @@ describe('Quick Test Slice 4 UI', () => {
     });
 
     fireEvent.click(await screen.findByRole('button', { name: 'Save Case' }));
-    await waitFor(() => expect((screen.getByLabelText('Case name') as HTMLInputElement).value).toBe('edge'));
-    fireEvent.click(screen.getAllByRole('button', { name: 'Save Case' })[1]);
+    const dialog = screen.getByRole('dialog', { name: 'Save Case' });
+    const form = within(dialog);
+    await waitFor(() => {
+      expect(form.getByLabelText('Module')).toHaveValue('smoke');
+      expect(form.getByLabelText('Case name')).toHaveValue('edge');
+    });
+    fireEvent.click(form.getByRole('button', { name: 'Save Case' }));
 
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    const banner = container.querySelector('.quick-test-saved-banner');
-    expect(banner).not.toBeNull();
-    expect(banner?.querySelector('code')?.textContent).toBe(savedPath);
-    const occurrences = (banner?.textContent ?? '').split(savedPath).length - 1;
-    expect(occurrences).toBe(1);
-    expect(banner?.textContent).toContain('Updated fsq.yaml defaults.');
-    expect(banner?.querySelector('button')?.textContent).toContain('Replay Case');
+    await waitFor(() => {
+      expect(dialog).not.toBeInTheDocument();
+      const banner = container.querySelector('.quick-test-saved-banner');
+      expect(banner).toBeInTheDocument();
+      expect(banner?.querySelector('code')?.textContent).toBe(savedPath);
+      const occurrences = (banner?.textContent ?? '').split(savedPath).length - 1;
+      expect(occurrences).toBe(1);
+      expect(banner?.textContent).toContain('Updated fsq.yaml defaults.');
+      expect(banner?.querySelector('button')?.textContent).toContain('Replay Case');
+    });
   });
 
   it('Phase 2 Slice 4: supports module select-all, Replay Selected/Filtered, summary table, Stop Batch, and Retry Failed', async () => {

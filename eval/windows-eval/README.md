@@ -81,6 +81,7 @@ Quick Test 通过重复的 `--launch-arg=参数` 接收完整 token 列表，包
 | `notepad` / `chrome` / `msedge` | 支持 | 支持 | 支持 |
 | `windows_calc` | 支持 | 支持 | 不支持，明确阻塞 |
 | `libreoffice_calc` | 不支持 | 支持 | 不支持 |
+| `microsoft_paint` | 不支持 | 仅保存 `circle.png` 原 case | 不支持 |
 | 其他 domain | 未适配，明确阻塞 | 未适配，明确阻塞 | 不支持 |
 
 `--reset-between-cases` 和 `--verify-session-reuse` 仍要求有限基线契约。
@@ -151,6 +152,26 @@ $E = 'C:\Users\toyu\code\FSQ\eval\windows-eval'
 现有 guest 的缺包前置阻塞已实测：当前用户和 AllUsers 查询均无 Calculator 包时，
 准备器返回 `calculator_install_artifact_required`，不启动原 case、模型或 GUI，
 也不下载、安装或重新注册。该负向验证不代表实际安装已经通过。
+
+### Paint 保存图片单 case
+
+`microsoft_paint` 仅通过 retained 入口运行
+`3544ac9a-6aee-4a0b-a203-bc7b59b272b6-WOS`。
+程序必须来自当前用户注册的 `Microsoft.Paint_8wekyb3d8bbwe` 包，
+核验包清单声明的实际 `mspaint.exe` 路径、版本和哈希；
+已有或身份不明的 Paint/自动化进程会阻塞，不关闭旧窗口。
+只清理本次新建、WDAG 所有、路径和创建时间逐 PID 再核验的进程。
+不加入有限基线恢复契约，也不开放普通批次或其他 Paint case；
+其他两条原 postconfig 包含尚未适配的按名称终止命令，不能借此绕过安全边界。
+
+保持原始 `open` 路径、任务及评分规则：将当前画布保存到 Downloads 的 `circle.png`，
+不额外画圆。原评分只检查文件是否存在，不校验图片中是否有圆；
+原 JSON 未提供可恢复的初始画布图片，调试运行不声称还原了 WAA 的原始 VM 快照。
+2026-12-03 的单条实测未完成保存：FSQ 因缺少核心 `window_title_re` 配置而失败，
+原 evaluator 实际返回 0；随后进程清理异常，本轮最终状态被标为 blocked，
+不能确认任务进程已停止的 host controller 兜底关闭了 owned Sandbox。
+原始报告保留 `metric_score=0`，但最终 `score=null`，不改写或重跑本次记录。
+Paint 的安全清理实机路径仍未验证通过；核心应用目录的窗口规则不在 eval-only 修改范围。
 
 ## 目录说明
 
@@ -391,31 +412,48 @@ FSQ exit 非零、执行超时、eval 的 postconfig 阻塞各自记录，未评
 | 不加策略选项 | 调试复用，不恢复磁盘数据；每项评分/导出后关闭 App；`per_app_debug_preserve/v1` |
 | `--reset-between-cases` | 每项前关闭应用并恢复有限基线；`per_app_explicit_baseline/v1` |
 | `--restart-sandbox-per-case` | 每个 case 创建新 Sandbox，前一项结束后关闭；最后一项默认保留 |
-| `--close-sandbox` | 运行结束或异常时也关闭 owned Sandbox，默认不关闭 |
+| `--close-sandbox` | 正常收尾时显式关闭 owned Sandbox，默认不关闭；身份校验失败不据此关闭 |
+| `--retained-sandbox-id <UUID>` | 仅运行一条原 case，使用已准备好的明确 guest；不创建或关闭它 |
 
 恢复基线与逐 case 重启两个开关互斥。保留模式须选择一个 domain
 （如 `--domain chrome` 或 `--smoke`）；跨应用运行需显式 `--close-sandbox`
-释放独占 slot。保留的是本次运行创建的 Sandbox，不会自动接管之前留着的 guest。
+释放独占 slot。默认保留的是本次运行创建的 Sandbox；只有显式选择
+`--retained-sandbox-id` 才会连接此前准备好的 guest。
 终端和应用级 `lifecycle.json` 给出 Sandbox ID 和准确的 `wsb stop --id ... --raw`
 命令；保留时共享目录和 guest-local 凭据也仍存在，应在调试后显式关闭。
-安全例外：host 等待 controller 超时/中断、controller 异常退出或无法确认自动化助手
-已停止时，强制关闭 owned Sandbox，避免模型继续操作；原因记入 `forced_close_reason`。
-这不同于已正常返回结果的 case 失败，后者也关闭 App，但默认保留 Sandbox 和证据。
+关闭不是通用异常处理：ID/nonce/报告不一致、退出码异常、App 清理失败或仅仅“无法确认”
+都不自动授权停止 VM。host 先请求停止绑定到本次请求、路径/用户/创建时间/PID 已核验的
+CLI 及其已知自动化子进程；只有 guest 明确证实某个已尝试停止的本任务进程仍运行，
+且 VM 是本次 host 新建的，才允许紧急关闭，原因记入 `forced_close_reason`。
+缺少证明时保留现场、报告未确认状态并阻塞后续 case，需人工检查，不伪报清理成功。
+retained 模式视为借用：即使停止失败，也绝不自动获得关闭该 VM 的权限。
 
 新结果通过 `application_lifecycle=close_after_case/v1` 和 `application_cleanup`
 记录 App 清理策略及实际结果；旧结果没有该字段，不能仅凭会话模式推断 App 已关闭。
-手动复用已有 guest 的单条测试使用本目录的 canonical 入口，不再复制历史报告中
-使用 `preserve_apps=True` 的旧 helper：
+复用已有 guest 的单条测试统一使用固定 host 入口，不再复制旧请求或临时拼装 controller。
+在已有完整运行命令（包含 runtime、site-packages、Provider snapshot、baseline 参数）后
+追加下面的选项，并只选择一个原 case：
 
 ```text
-C:\waa_python\python.exe C:\waa_eval\guest_runner.py --retained-case --request C:\waa_eval_case_<8位小写十六进制>\request.json
+--execute --retained-sandbox-id <当前 UUID> --domain microsoft_paint --case-id 3544ac9a-6aee-4a0b-a203-bc7b59b272b6-WOS
 ```
 
-先通过明确的 owned Sandbox ID 将独立 case 输出目录映射到上述 guest 路径。
-request 是包含原 case ID/相对路径/SHA256、sandbox_id、原有 guest_sites、
-FSQ 源码哈希和覆盖文件哈希的单条完整请求；不包含凭据内容。
-入口复用现有应用安装、隔离 FSQ 工作区，和批次共用同一个 App 收尾函数；
-无模型调用之外的隐式重试或 VM 重启，不支持通过该单条入口恢复应用基线。
+该入口需要已准备好的 eval guest，已有 `C:\waa_python`、`C:\waa_eval`、
+`C:\fsq_source`、`C:\waa_cases`、site-packages/DLL、Provider snapshot，以及 case 所需的
+只读资产映射；它只新建本次独立 exchange 映射，不安装 runtime 或重映射旧输入。
+当前 Python、FSQ 源码、Provider 配置哈希不匹配会在执行前阻塞，不猜用旧环境。
+`--retained-sandbox-id` 不与 reset、重启、关闭 VM 或 bootstrap 选项组合。
+
+[retained_case.py](retained_case.py) 从当前显式会话、原 case 和当前参数构造新请求；
+[case_control.py](case_control.py) 写入每次唯一的 `request_id` 和
+`request-binding.json`，绑定当前 Sandbox ID 与请求 SHA256。host 启动前及 guest 执行前
+独立校验；不接受从历史结果复制的 ID。guest 内部入口要求独立的 `--sandbox-id`，
+缺少绑定的旧命令会被拒绝。终态在 controller 最终写入后再校验，
+不因读到中间 `result.json` 就提前判定身份错误。
+终止请求也使用独立 nonce 回执；旧回执、复用 PID 或未知 helper 不能授权关闭。
+取消标记在 setup、CLI 和评分前检查，避免停止后继续启动模型或进入评分。
+入口复用现有应用安装、隔离 FSQ 工作区，并沿用相同的 App 收尾函数；
+不隐式重试或重启 VM，不恢复应用基线。底层 Paint 别名 `WinError 1920` 不在本次修复范围。
 
 每项运行不变的原始 setup → FSQ 公共 Quick Test CLI → 独立评分/证据导出。
 不执行 WAA Python scorer/server，不以 FSQ 自判成功代替评分。
@@ -535,5 +573,6 @@ $E = 'C:\Users\toyu\code\FSQ\eval\windows-eval'
 - 没有自动录像。后续运行尝试通过 FSQ 公共 `runs export` 导出 HTML 和证据包，
   保留 Run 内已有的截图/步骤；无 Run ID 或失败时标明原因。旧 Notepad 仅有文本。
   原 CLI 原文仍留在 guest，报告保存其哈希和受限机器字段。
-- Ctrl+C/超时尝试关闭唯一 owned ID。强制杀死宿主进程不保证 finally 执行；
-  cleanup 不确定时应根据 request/lifecycle 中的 ID 核查，不重试或停止其他 ID。
+- Ctrl+C/超时先请求身份绑定的自动化停止；只有证明本次 owned 自动化停止失败时才可能
+  关闭本次新建的 VM。借用或身份不明的 guest 保留并报告 blocker。
+  强制杀死宿主进程不保证 finally 执行；cleanup 不确定时需人工核查，不自动重试。

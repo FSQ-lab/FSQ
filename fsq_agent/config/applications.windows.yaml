@@ -48,3 +48,11 @@
   path_candidates:
     - '%ProgramFiles%\LibreOffice\program\scalc.exe'
   window_title_re: '.*LibreOffice Calc'
+
+- id: paint
+  name: Microsoft Paint
+  description: Windows image editor for editing images, drawing pictures, and saving image files.
+  path_candidates:
+    - '%LOCALAPPDATA%\Microsoft\WindowsApps\Microsoft.Paint_8wekyb3d8bbwe\mspaint.exe'
+    - '%SystemRoot%\System32\mspaint.exe'
+  window_title_re: '.*(?:Paint|画图).*'

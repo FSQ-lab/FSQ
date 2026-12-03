@@ -234,13 +234,16 @@ def test_debug_does_not_claim_full_app_mean():
     assert "调试" in app["session_mode_display"]
 
 
-def test_unconfirmed_controller_shutdown_requests_safe_close(tmp_path, monkeypatch):
+@pytest.mark.parametrize("verified_failure", [False, True])
+def test_controller_failure_closes_only_after_verified_owned_automation_stop_failed(tmp_path, monkeypatch, verified_failure):
     import run as driver
 
     policies = []
 
     class Session:
         sandbox_id = "owned"
+        created = True
+        borrowed = False
 
         def __init__(self, *, keep_open, progress):
             self.keep_open = keep_open
@@ -261,24 +264,34 @@ def test_unconfirmed_controller_shutdown_requests_safe_close(tmp_path, monkeypat
             pass
 
         def launch(self, *args, **kwargs):
-            return SimpleNamespace(poll=lambda: 0)
+            active = [True]
+            return SimpleNamespace(poll=lambda: None if active[0] else 0, terminate=lambda: active.__setitem__(0, False), wait=lambda **kwargs: 0)
 
         def wait(self, *args):
             raise TimeoutError("injected controller timeout")
 
     monkeypatch.setattr(driver, "SandboxSession", Session)
+    monkeypatch.setattr(
+        driver,
+        "recover_automation",
+        lambda *args: {"status": "stop_failed" if verified_failure else "unverified", "identity_verified": verified_failure, "automation_running": True if verified_failure else None},
+    )
     monkeypatch.setattr(sys, "argv", ["run.py"])
     args = driver.arguments()
     args.site_packages = []
     args.python_base = tmp_path
     with pytest.raises(TimeoutError):
         driver.execute_application(args, driver.CaseSuite(driver.DEFAULT_WAA).select(smoke=True), {}, tmp_path / "session")
-    assert policies == [False]
+    assert policies == [not verified_failure]
     lifecycle = json.loads((tmp_path / "session/lifecycle.json").read_bytes())
-    assert lifecycle["forced_close_reason"] == "guest_controller_exit_unconfirmed"
+    if verified_failure:
+        assert lifecycle["forced_close_reason"] == "verified_owned_automation_stop_failed"
+    else:
+        assert "forced_close_reason" not in lifecycle
+        assert lifecycle["preserved_reason"] == "failure_does_not_authorize_sandbox_shutdown"
 
 
-@pytest.mark.parametrize("outcome", ["passed", "failed", "exception", "cleanup_failure"])
+@pytest.mark.parametrize("outcome", ["passed", "failed", "exception", "cleanup_failure", "cleanup_reset_failure"])
 @pytest.mark.parametrize("domain", ["chrome", "libreoffice_calc", "windows_calc"])
 def test_retained_case_closes_apps_after_case_evidence_and_keeps_profile(tmp_path, monkeypatch, outcome, domain):
     import guest_runner as guest
@@ -303,6 +316,8 @@ def test_retained_case_closes_apps_after_case_evidence_and_keeps_profile(tmp_pat
             calls.append("close_app_and_helpers")
             if outcome == "cleanup_failure":
                 raise RuntimeError("injected cleanup failure")
+            if outcome == "cleanup_reset_failure":
+                raise guest.ResetFailure("guest_PID_identity_changed", details={"stage": "identity_revalidation"})
             return [{"pid": 42, "image": "fixture"}]
 
     def run_case(spec, **kwargs):
@@ -332,9 +347,12 @@ def test_retained_case_closes_apps_after_case_evidence_and_keeps_profile(tmp_pat
     assert result["profile_data_preserved"] is True
     assert (guest.Path(result["scratch"]) / "previous-fsq-user-state" / "old-state").read_text() == "previous"
     assert json.loads((exchange / "result.json").read_bytes()) == result
-    if outcome == "cleanup_failure":
+    if outcome in {"cleanup_failure", "cleanup_reset_failure"}:
         assert result["application_cleanup"] == "failed"
         assert result["status"] == "blocked_guest" and result["score"] is None
+        if outcome == "cleanup_reset_failure":
+            assert result["cleanup_error"] == "guest_PID_identity_changed"
+            assert result["cleanup_details"] == {"stage": "identity_revalidation"}
     else:
         assert result["application_cleanup"] == "closed_verified_app_and_helpers"
         assert result["debug_state_preserved"] is False
@@ -353,8 +371,10 @@ def test_retained_cli_dispatches_to_shared_case_runner(monkeypatch):
 
     monkeypatch.setattr(guest, "require_guest", lambda: None)
     monkeypatch.setattr(guest, "Path", RequestPath)
+    monkeypatch.setattr(guest, "CONTROL_EXCHANGE", None)
+    monkeypatch.setattr(guest, "load_bound_request", lambda request, sandbox_id: {"fixture": True})
     monkeypatch.setattr(guest, "run_retained_case", lambda spec, exchange: calls.append((spec, str(exchange))))
-    monkeypatch.setattr(sys, "argv", ["guest_runner.py", "--retained-case", "--request", path])
+    monkeypatch.setattr(sys, "argv", ["guest_runner.py", "--retained-case", "--request", path, "--sandbox-id", "owned"])
     guest.main()
     assert calls == [({"fixture": True}, r"C:\waa_eval_case_deadbeef")]
 
@@ -369,6 +389,6 @@ def test_retained_cli_rejects_non_owned_exchange_before_reading(monkeypatch, pat
 
     monkeypatch.setattr(guest, "require_guest", lambda: None)
     monkeypatch.setattr(guest, "Path", RequestPath)
-    monkeypatch.setattr(sys, "argv", ["guest_runner.py", "--retained-case", "--request", path])
+    monkeypatch.setattr(sys, "argv", ["guest_runner.py", "--retained-case", "--request", path, "--sandbox-id", "owned"])
     with pytest.raises(ValueError, match="mapped retained-case exchange"):
         guest.main()

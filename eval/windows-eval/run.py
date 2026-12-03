@@ -10,16 +10,19 @@ import json
 import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 from application_reports import emit_application_result
 from calculator_artifact import download_calculator_artifact, load_calculator_artifact, share_calculator_artifact
+from case_control import finish_controller, load_bound_request, may_emergency_close, publish_request, recover_automation, validate_terminal
 from chrome_artifact import load_chrome_artifact, provision_chrome
 from diagnostics import SandboxFailure, error_evidence
 from goal_context import CHROME_OVERRIDES, build_goal_context
 from native_rules import case_coverage
 from notepad_artifact import load_artifact, provision_notepad
-from output_layout import auxiliary_directory, create_run_directory, save_report, update_index, write_json
+from output_layout import auxiliary_directory, create_run_directory, read_json, save_report, update_index, write_json
+from retained_case import execute_retained_case
 from session_reset import APP_LIFECYCLE, DEBUG_MODE, ResetFailure, execution_mode, require_execution_support, reset_contract
 from waa_eval import CaseSuite, sha256
 from wsb_driver import EVAL_ROOT, SandboxSession, contained_output
@@ -78,12 +81,26 @@ def arguments():
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument("--reset-between-cases", action="store_true", help="Restore the finite app baseline before each case; opt-in scoring mode")
     policy.add_argument("--restart-sandbox-per-case", action="store_true", help="Use a fresh Sandbox for each case; the final Sandbox is retained unless --close-sandbox")
-    parser.add_argument("--close-sandbox", action="store_true", help="Stop owned Sandbox after execution, including failure; default preserves the debugging session")
+    parser.add_argument("--close-sandbox", action="store_true", help="Close a newly owned Sandbox after verified terminal completion; identity errors remain preserved")
+    parser.add_argument(
+        "--retained-sandbox-id", type=lambda value: str(uuid.UUID(value)), help="Run exactly one case in this explicitly selected, already-prepared Sandbox; never creates or stops that VM"
+    )
     args = parser.parse_args()
     if args.download_calculator and (not args.execute or args.diagnose_applications):
         parser.error("--download-calculator requires --execute without --diagnose-applications")
     if args.accept_calculator_package_agreements and not args.download_calculator:
         parser.error("--accept-calculator-package-agreements requires --download-calculator")
+    if args.retained_sandbox_id and (
+        not args.execute
+        or args.reset_between_cases
+        or args.verify_session_reuse
+        or args.restart_sandbox_per_case
+        or args.close_sandbox
+        or args.guest_bootstrap
+        or args.notepad_artifact
+        or args.chrome_artifact
+    ):
+        parser.error("--retained-sandbox-id requires execution without reset/restart/close or guest bootstrap options")
     return args
 
 
@@ -222,7 +239,10 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
         }
         request["cases"].append(entry)
         write_json(case_dir / "request.json", entry)
-    write_json(directory / "request.json", request)  # Retain owned ID even if start/stop both fail.
+    request = publish_request(directory, request, session.sandbox_id)
+    lifecycle["request_id"] = request["request_id"]
+    progress("request.bound")
+    load_bound_request(directory / "request.json", session.sandbox_id)
     with session:
         # A single app exchange is mounted once. Each case has a distinct child directory.
         session.share(directory, r"C:\waa_exchange", writable=True)
@@ -258,29 +278,36 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
         session.connect()
         if not args.diagnose_applications:
             session.exec("powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\waa_exchange\\compatibility.ps1", working_directory=r"C:\waa_exchange", system=True)
-        command = subprocess.list2cmdline([r"C:\waa_python\python.exe", "-X", "utf8", r"C:\waa_eval\guest_runner.py", "--request", r"C:\waa_exchange\request.json"])
+        command = subprocess.list2cmdline([r"C:\waa_python\python.exe", "-X", "utf8", r"C:\waa_eval\guest_runner.py", "--request", r"C:\waa_exchange\request.json", "--sandbox-id", session.sandbox_id])
         try:
+            load_bound_request(directory / "request.json", session.sandbox_id)
             progress("guest.execute")
             process = session.launch(command, working_directory=r"C:\waa_exchange")
-            session.wait(directory / "session-result.json", process, args.session_timeout * len(cases) + 600)
-            terminal = json.loads((directory / "session-result.json").read_bytes())
-            if terminal.get("sandbox_id") != session.sandbox_id:
-                raise RuntimeError("Guest terminal identity mismatch")
-            # The marker is written just before guest exit; require successful controller exit
-            # before returning so no deferred writes can be lost.
-            if hasattr(process, "wait"):
-                if process.wait(timeout=30) != 0:
-                    raise RuntimeError("Guest controller exited unsuccessfully")
+            terminal = finish_controller(session, directory / "session-result.json", process, args.session_timeout * len(cases) + 600, request)
+            for case in cases:
+                path = directory / case.task_id / "result.json"
+                if path.is_file():
+                    validate_terminal(read_json(path), dict(request, **next(entry for entry in request["cases"] if entry["case_id"] == case.task_id)), case=True)
             if terminal.get("reason") == "process_cleanup_failed":
-                session.keep_open = False
-                close_on_exit = True
-                lifecycle["forced_close_reason"] = "guest_process_cleanup_unconfirmed"
+                stop_result = recover_automation(session, directory, request, r"C:\waa_exchange")
+                lifecycle["automation_stop"] = stop_result
+                close_on_exit = may_emergency_close(session, stop_result)
+                session.keep_open = not close_on_exit
+                if close_on_exit:
+                    lifecycle["forced_close_reason"] = "verified_owned_automation_stop_failed"
                 write_json(directory / "lifecycle.json", lifecycle)
-        except BaseException:
-            # A lost controller can leave model automation running. Preserve normal
-            # case failures, but do not leave an unconfirmed controller active.
-            session.keep_open = False
-            lifecycle["forced_close_reason"] = "guest_controller_exit_unconfirmed"
+        except BaseException as error:
+            stop_result = {"status": "no_running_controller", "identity_verified": False, "automation_running": None}
+            if process is not None and process.poll() is None:
+                stop_result = recover_automation(session, directory, request, r"C:\waa_exchange")
+            lifecycle.update(error_type=type(error).__name__, automation_stop=stop_result)
+            close_on_exit = may_emergency_close(session, stop_result)
+            session.keep_open = not close_on_exit
+            if close_on_exit:
+                lifecycle["forced_close_reason"] = "verified_owned_automation_stop_failed"
+            else:
+                lifecycle["preserved_reason"] = "failure_does_not_authorize_sandbox_shutdown"
+                lifecycle["required_action"] = "Inspect the preserved guest and resolve any unconfirmed automation before another case; metadata errors are not shutdown authority."
             write_json(directory / "lifecycle.json", lifecycle)
             raise
         finally:
@@ -405,7 +432,10 @@ def main():
                     case_dir = case_dir / "sessions" / group[0].task_id
                     results = execute_application(args, group, sources, case_dir, close_on_exit=index < len(groups) - 1 or getattr(args, "close_sandbox", False))
                 else:
-                    results = execute_application(args, group, sources, case_dir)
+                    if getattr(args, "retained_sandbox_id", None):
+                        results = execute_retained_case(args, group[0], sources, case_dir)
+                    else:
+                        results = execute_application(args, group, sources, case_dir)
                 for case, result in zip(group, results, strict=True):
                     result.update({"domain": case.domain, "id": case.task_id})
                     destination = directory / domain / case.task_id
@@ -419,12 +449,16 @@ def main():
                 emit_application_result(output, updated["applications"], domain, len(app_cases))
     except (Exception, KeyboardInterrupt) as exc:
         evidence = error_evidence(exc, "runtime.preparation" if case_dir is None else "execution")
+        expected_session = None
+        expected_request = None
         if case_dir is not None and (case_dir / "lifecycle.json").is_file():
             lifecycle = json.loads((case_dir / "lifecycle.json").read_bytes())
             if not isinstance(exc, SandboxFailure):
                 evidence["stage"] = lifecycle.get("operation_stage", lifecycle["stage"])
                 evidence["cleanup"] = lifecycle["cleanup"]
             evidence["lifecycle"] = str((case_dir / "lifecycle.json").relative_to(directory))
+            expected_session = lifecycle.get("sandbox_id")
+            expected_request = lifecycle.get("request_id")
         report["stopped"] = {"exception": type(exc).__name__, "status": "cancelled" if isinstance(exc, KeyboardInterrupt) else "blocked", **evidence}
         recorded = {(r["domain"], r["id"]) for r in report["results"]}
         for case in selected:
@@ -443,9 +477,18 @@ def main():
             if details.is_file():
                 try:
                     result = json.loads(details.read_bytes())
-                    if not isinstance(result, dict) or result.get("case_sha256") != case.identity()["sha256"] or not request.get("sandbox_id") or result.get("sandbox_id") != request["sandbox_id"]:
+                    if (
+                        not isinstance(result, dict)
+                        or result.get("case_sha256") != case.identity()["sha256"]
+                        or not expected_session
+                        or result.get("sandbox_id") != expected_session
+                        or not expected_request
+                        or result.get("request_id") != expected_request
+                    ):
                         raise ValueError("Invalid partial guest result identity")
                 except (OSError, ValueError) as error:
+                    if not isinstance(error, OSError):
+                        shutil.copyfile(details, details.with_name("untrusted-result.json"))
                     result = {
                         "status": "blocked_guest",
                         "score": None,
@@ -504,6 +547,8 @@ def main():
 
 def validate_execution(args, inventory, report):
     verify = getattr(args, "verify_session_reuse", False)
+    if getattr(args, "retained_sandbox_id", None) and len(report["selected"]) != 1:
+        raise ValueError("Retained execution requires exactly one original case")
     if len({case["domain"] for case in report["selected"]}) > 1 and not getattr(args, "close_sandbox", False):
         raise ValueError("Retained Sandbox mode requires one app domain; select --domain/--smoke, or use --close-sandbox to release the slot between apps")
     if not args.confirm_isolated_desktop or not args.runtime_python or not args.python_base or not args.site_packages or (not args.fsq_config_snapshot and not verify) or not args.baseline_label:

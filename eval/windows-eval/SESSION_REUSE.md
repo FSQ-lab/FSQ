@@ -21,14 +21,15 @@
 - `--close-sandbox`：运行结束或异常时关闭 owned guest，与上面策略独立；
   未指定则保留。未确认成功创建的异常 startup 仍执行 owned-ID 安全清理。
 - 默认须选择一个原始 domain；跨 domain 须显式 `--close-sandbox` 释放独占 slot。
-  不接管已有 Sandbox，不关闭无关 ID；再次运行前需自行关闭保留的 guest。
+  默认不接管已有 Sandbox；显式 retained 单 case 可借用已准备的 guest，
+  不关闭无关 ID，也不把已有 guest 视为本次新建。
 - `lifecycle.json` 记录 `retained_owned_sandbox` 或真实关闭结果，
   并提供准确的 `stop_command`。host CLI/controller 退出不等于 VM 已关闭。
   保留时应用级共享和 guest-local Provider 凭据也保留，调试后应显式关闭。
-- 安全例外：host 超时/中断或 controller 异常退出导致无法确认自动化停止，
-  或 guest 明确报告助手清理失败时，关闭 owned Sandbox 并记录 `forced_close_reason`；
-  不保留可能还在执行模型动作的失联 controller。正常返回结果的 case 失败关闭 App，
-  保留的是 Sandbox 和磁盘证据。
+- 安全例外只接受正向证明：host 先尝试停止带本次请求 nonce、路径/用户/创建时间/PID
+  均核验过的自动化；只有已尝试停止的同一进程仍运行，且 VM 是本次新建时才允许关闭，
+  并记录 `forced_close_reason`。元数据不匹配或状态未知本身不触发关闭，
+  而是保留现场、明确阻塞后续 case 并要求人工检查。借用的 VM 永不自动关闭。
 - 逐 case 重启模式每项有独立的 `sessions/<case ID>/` 生命周期；
   对外 case 目录只发布声明且路径/哈希核验过的评分/HTML/截图包，
   不复制 guest-private runtime 或凭据。
@@ -47,10 +48,15 @@ Windows 计算器在普通及 retained 入口均先执行自动准备：官方�
 App 和 Sandbox 生命周期独立：所有 case 收尾均标记
 `application_lifecycle=close_after_case/v1`，实际 App 清理结果为
 `closed_verified_app_and_helpers` 或明确失败；`--close-sandbox` 只控制 VM。
-历史结果没有该字段时不回填成功。单条 retained guest 测试使用
-`guest_runner.py --retained-case --request C:\waa_eval_case_<8位十六进制>\request.json`，
-与批次共用 App 收尾函数；旧归档 helper 中的 `preserve_apps=True` 仅作历史证据，
-不再用于新测试。App 清理失败会阻塞后续任务，不以保留 VM 为由静默留下评测 App。
+历史结果没有该字段时不回填成功。单条 retained guest 测试使用固定 host 入口
+`run.py --execute --retained-sandbox-id <当前 UUID>`，同时提供原有完整 runtime/provider/
+baseline 参数并只选择一个 case；不再复制旧 request 或临时拼装脚本。
+host 生成当前 Sandbox ID、唯一 request nonce 和请求哈希绑定，guest 在任何执行前复核；
+旧的无绑定 guest 命令不再可用。固定入口只借用已经准备好的映射和应用，
+不支持 reset/restart/bootstrap/close 组合，不自动安装或重建环境。
+与批次共用 App 收尾函数；旧归档 helper 的 `preserve_apps=True` 仅作历史证据。
+清理失败、绑定失败和不可信结果均阻塞后续任务，不伪报清理或评分成功；
+不可信的历史结果另存 `untrusted-result.json`，不用于接受本轮成绩。
 
 ### Calc 的 retained-only 例外（CALC-QT-001）
 

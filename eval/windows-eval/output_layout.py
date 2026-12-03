@@ -44,6 +44,7 @@ RESULT_FIELDS = {
     "profile_data_preserved",
     "launch_context",
     "execution_progress",
+    "request_id",
     "calculator_preparation",
 }
 

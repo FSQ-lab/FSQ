@@ -223,10 +223,10 @@ def test_app_host_uses_one_session_and_unique_case_requests(tmp_path, monkeypatc
                 folder = app_exchange / entry["case_id"]
                 spec = json.loads((folder / "request.json").read_bytes())
                 assert spec["case_id"] == entry["case_id"]
-                result = {"status": "scored", "score": 1, "sandbox_id": self.sandbox_id, "case_sha256": spec["case_sha256"]}
+                result = {"status": "scored", "score": 1, "case_id": spec["case_id"], "sandbox_id": self.sandbox_id, "request_id": request["request_id"], "case_sha256": spec["case_sha256"]}
                 (folder / "result.json").write_text(json.dumps(result))
                 results.append(result)
-            marker.write_text(json.dumps({"sandbox_id": self.sandbox_id, "status": "completed", "results": len(results)}))
+            marker.write_text(json.dumps({"sandbox_id": self.sandbox_id, "request_id": request["request_id"], "status": "completed", "results": len(results)}))
 
     monkeypatch.setattr(driver, "SandboxSession", Session)
     monkeypatch.setattr(driver, "provision_notepad", lambda *a: calls.append("provision") or {})

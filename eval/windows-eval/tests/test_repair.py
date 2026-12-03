@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+
 from diagnostics import SandboxFailure, error_evidence
 from wsb_driver import SandboxSession, wsb_run
 
@@ -113,4 +114,5 @@ def test_report_records_action_and_no_created_session(tmp_path, monkeypatch, cap
     if partial:
         assert report["results"][0]["status"] == "blocked_guest"
         assert report["results"][0]["score"] is None
+        assert next(output.rglob("untrusted-result.json")).is_file()
     assert "PRIVATE_TOKEN_MUST_NOT_LEAK" not in json.dumps(report) + capsys.readouterr().out

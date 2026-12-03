@@ -392,7 +392,7 @@ def _windows_candidate(
 ) -> ApplicationCandidate:
     if not path.is_absolute() or path.suffix.casefold() != ".exe" or not path.is_file():
         raise ValueError("Application executable is unavailable.")
-    resolved = path.resolve(strict=True)
+    resolved = path.resolve(strict=False)
     effective_label = label or resolved.stem
     return ApplicationCandidate(
         identity=os.path.normcase(str(resolved)),

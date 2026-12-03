@@ -69,8 +69,26 @@ class SandboxSession:
         self.cleanup = "no_session_created"
         self.progress = progress or (lambda stage: None)
         self.keep_open = keep_open
+        self.borrowed = False
+
+    @classmethod
+    def attach(cls, sandbox_id, *, run=wsb_run):
+        try:
+            sandbox_id = str(uuid.UUID(sandbox_id))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("A valid explicit retained Sandbox ID is required") from None
+        listing = json.loads(run(["list", "--raw"], timeout=15).stdout)
+        if not isinstance(listing, dict) or listing.get("WindowsSandboxEnvironments") != [{"Id": sandbox_id}]:
+            raise SandboxFailure("wsb.attach", "retained_identity_unconfirmed", "Select the existing prepared Sandbox explicitly; no Sandbox was started or stopped.")
+        session = cls(run=run, keep_open=True)
+        session.sandbox_id = sandbox_id
+        session.borrowed = True
+        session.cleanup = "retained_borrowed_sandbox"
+        return session
 
     def __enter__(self):
+        if self.borrowed:
+            raise RuntimeError("An attached Sandbox must not enter the creation path")
         self.progress("wsb.list")
         listing = json.loads(self.run(["list", "--raw"], timeout=15).stdout)
         if not isinstance(listing, dict) or listing.get("WindowsSandboxEnvironments") != []:
@@ -152,6 +170,9 @@ class SandboxSession:
     def close(self):
         # Stop only the preallocated ID, including uncertain startup outcomes.
         try:
+            if self.borrowed:
+                self.cleanup = "retained_borrowed_sandbox"
+                return
             if self.start_attempted:
                 if not self.created:
                     try:

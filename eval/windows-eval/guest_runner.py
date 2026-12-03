@@ -18,6 +18,7 @@ import uuid
 from pathlib import Path
 
 from calculator_setup import prepare_calculator
+from case_control import cancellation_requested, load_bound_request, register_automation, stop_automation
 from case_progress import CaseProgress
 from cli_evidence import project as project_cli
 from fsq_evidence import export_run_evidence
@@ -29,6 +30,7 @@ from session_reset import (
     APP_LIFECYCLE,
     DEBUG_MODE,
     HOME,
+    PAINT_SAVE_CASE,
     RESET_MODE,
     AppBaseline,
     GuestProcesses,
@@ -38,6 +40,7 @@ from session_reset import (
     check_ancestors,
     checked_tree,
     is_reparse,
+    paint_program_files,
     require_case_reset,
     require_execution_support,
     reset_contract,
@@ -52,6 +55,7 @@ CASES = Path(r"C:\waa_cases")
 PYTHON = r"C:\waa_python\python.exe"
 DLL_HANDLES = []
 _CASE_PROGRESS = None
+CONTROL_EXCHANGE = None
 
 
 def _record_progress(phase, status, **facts):
@@ -197,12 +201,17 @@ def run_case(spec, *, retained=False):
     stage = "source_identity"
     environment = None
     try:
+        if cancellation_requested(spec, CONTROL_EXCHANGE or EXCHANGE):
+            _record_progress("preparing", "blocked", failure_stage="host_cancellation")
+            return {"status": "cancelled", "score": None, "errors": [{"stage": "preparing", "reason": "host_cancellation"}]}
         path = CASES / spec["case_relative"]
         if not path.resolve().is_relative_to(CASES.resolve()) or sha256(path) != spec["case_sha256"]:
             raise ValueError("Original case identity mismatch")
         config = json.loads(path.read_bytes())
         if spec.get("domain") == "libreoffice_calc" and not retained:
             raise BlockedRule("calc_requires_retained_case")
+        if spec.get("domain") == "microsoft_paint" and (not retained or config["id"] != PAINT_SAVE_CASE):
+            raise BlockedRule("paint_requires_supported_retained_case")
         coverage = case_coverage(config)
         if not coverage["fully_supported"] and not spec.get("diagnose_applications"):
             _record_progress("preparing", "blocked", failure_stage="coverage")
@@ -258,6 +267,8 @@ def run_case(spec, *, retained=False):
                 raise BlockedRule("calc_prepared_workbook_missing")
         time.sleep(5)  # Reference setup settling interval.
         _record_progress("setup", "completed")
+        if cancellation_requested(spec, CONTROL_EXCHANGE or EXCHANGE):
+            return {"status": "cancelled", "score": None, "errors": [{"stage": "native_setup", "reason": "host_cancellation"}], **baseline}
         stage = "fsq_public_cli"
         _record_progress("fsq", "running")
         out, err = SCRATCH / "fsq-stdout.json", SCRATCH / "fsq-stderr.log"
@@ -268,9 +279,13 @@ def run_case(spec, *, retained=False):
                 stdout=stdout,
                 stderr=stderr,
             )
+            register_automation(spec, CONTROL_EXCHANGE or EXCHANGE, cli)
             # wait() never kills an unverified PID on timeout. The session controller
             # closes exact revalidated guest processes and stops this app session.
             cli.wait(timeout=spec["fsq_timeout"])
+        if cancellation_requested(spec, CONTROL_EXCHANGE or EXCHANGE):
+            _record_progress("fsq", "failed", failure_stage="host_cancellation")
+            return {"status": "cancelled", "score": None, "fsq_exit_code": cli.returncode, "errors": [{"stage": "fsq_public_cli", "reason": "host_cancellation"}], **baseline}
         cli_record = (
             project_cli(out.read_text(encoding="utf-8-sig"))
             if out.stat().st_size <= 1024 * 1024
@@ -281,6 +296,16 @@ def run_case(spec, *, retained=False):
         _record_progress("evidence_export", "running")
         exported = export_run_evidence(PYTHON, cli_record.get("run_id"), Path.home() / ".fsq" / "quick-test", EXCHANGE)
         _record_progress("evidence_export", "completed" if exported.get("status") == "exported" else "blocked", evidence_status=exported.get("status"))
+        if cancellation_requested(spec, CONTROL_EXCHANGE or EXCHANGE):
+            _record_progress("eval", "blocked", failure_stage="host_cancellation")
+            return {
+                "status": "cancelled",
+                "score": None,
+                "fsq_exit_code": cli.returncode,
+                "fsq_evidence": exported,
+                "errors": [{"stage": "native_evaluate", "reason": "host_cancellation"}],
+                **baseline,
+            }
         stage = "native_evaluate"
         _record_progress("eval", "running")
         result = evaluate(config["evaluator"], environment)
@@ -341,6 +366,8 @@ def run_case(spec, *, retained=False):
 
 def validate_case_entry(entry, domain, *, require_related_apps=True, retained=False):
     task_id = entry["case_id"]
+    if domain == "microsoft_paint" and (not retained or task_id != PAINT_SAVE_CASE):
+        raise ResetFailure("paint_requires_supported_retained_case")
     if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,100}", task_id):
         raise ValueError("Unsafe case ID")
     relative = Path(entry["case_relative"])
@@ -377,9 +404,10 @@ def retained_application(domain):
     require_guest()
     import win32api
 
-    if domain in {"libreoffice_calc", "windows_calc"}:
+    if domain in {"libreoffice_calc", "windows_calc", "microsoft_paint"}:
         files = []
-        for path in calc_program_files() if domain == "libreoffice_calc" else calculator_program_files():
+        paths = {"libreoffice_calc": calc_program_files, "windows_calc": calculator_program_files, "microsoft_paint": paint_program_files}[domain]()
+        for path in paths:
             info = win32api.GetFileVersionInfo(str(path), "\\")
             ms, ls = info["FileVersionMS"], info["FileVersionLS"]
             files.append({"executable": str(path), "version": f"{ms >> 16}.{ms & 65535}.{ls >> 16}.{ls & 65535}", "exe_sha256": sha256(path)})
@@ -428,7 +456,7 @@ def run_retained_case(spec, exchange, *, case_runner=run_case, processes_factory
     progress.record("preparing", "running")
     try:
         configure_runtime(spec)
-        if spec["domain"] == "libreoffice_calc":
+        if spec["domain"] in {"libreoffice_calc", "microsoft_paint"}:
             validate_case_entry(spec, spec["domain"], retained=True)
         else:
             validate_case_entry(spec, spec["domain"])
@@ -446,7 +474,7 @@ def run_retained_case(spec, exchange, *, case_runner=run_case, processes_factory
         if os.path.lexists(fsq_home):
             checked_tree(fsq_home)
             fsq_home.rename(SCRATCH / "previous-fsq-user-state")
-        result.update(case_runner(spec, **({"retained": True} if spec["domain"] == "libreoffice_calc" else {})))
+        result.update(case_runner(spec, **({"retained": True} if spec["domain"] in {"libreoffice_calc", "microsoft_paint"} else {})))
     except Exception as error:
         progress.record(progress.data.get("phase", "preparing"), "failed", failure_stage="retained_case", error_type=type(error).__name__)
         result.update(
@@ -468,13 +496,18 @@ def run_retained_case(spec, exchange, *, case_runner=run_case, processes_factory
             progress.record("cleanup", "completed" if processes is not None else "blocked", cleanup_status=result["application_cleanup"])
         except Exception as error:
             progress.record("cleanup", "failed", error_type=type(error).__name__)
-            result.update(status="blocked_guest", score=None, cleanup_error=type(error).__name__)
+            result.update(status="blocked_guest", score=None, cleanup_error=str(error) if isinstance(error, ResetFailure) else type(error).__name__)
+            if isinstance(error, ResetFailure):
+                result["cleanup_details"] = error.details
+            elif isinstance(error, OSError):
+                result["cleanup_details"] = reset_os_details(error)
             result["application_cleanup"] = "failed"
         result.update(
             domain=spec["domain"],
             id=spec["case_id"],
             case_sha256=spec["case_sha256"],
             sandbox_id=spec["sandbox_id"],
+            request_id=spec.get("request_id"),
             session_mode=DEBUG_MODE,
             profile_data_preserved=True,
             scratch=str(SCRATCH),
@@ -528,7 +561,7 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
     baseline = None
     active_entry = None
     original_cwd = Path.cwd()
-    terminal = {"sandbox_id": spec["sandbox_id"], "status": "completed", "session_mode": session_mode, "controller_pid": os.getpid()}
+    terminal = {"sandbox_id": spec["sandbox_id"], "request_id": spec.get("request_id"), "status": "completed", "session_mode": session_mode, "controller_pid": os.getpid()}
     try:
         # Validate every immutable request before executing ANY task or bootstrap.
         for entry in spec["cases"]:
@@ -608,10 +641,12 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
                 else:
                     result.update(case_runner(dict(spec, **entry)))
                 result["process_cleanup_before"] = stopped_pids
-                stopped = result["status"] in {"blocked_guest", "blocked_fsq", "blocked_reset"}
+                stopped = result["status"] in {"blocked_guest", "blocked_fsq", "blocked_reset", "cancelled"}
                 if session_mode == DEBUG_MODE and not spec.get("diagnose_applications") and (result["status"] != "scored" or result.get("score") != 1 or result.get("fsq_exit_code", 0) != 0):
                     stopped = True
                     result["session_stop_reason"] = "debug_failure_preserved"
+                if result["status"] == "cancelled":
+                    result["session_stop_reason"] = "host_cancellation"
                 if any(error.get("exception") in {"TimeoutExpired", "TimeoutError"} or "timeout" in error.get("reason", "").casefold() for error in result.get("errors", [])):
                     stopped = True
                     result["session_stop_reason"] = "guest_operation_timeout"
@@ -661,6 +696,7 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
                 {
                     "case_sha256": entry["case_sha256"],
                     "sandbox_id": spec["sandbox_id"],
+                    "request_id": spec.get("request_id"),
                     "case_id": entry["case_id"],
                     "session_mode": session_mode,
                     "scratch": str(SCRATCH),
@@ -699,6 +735,7 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
                 "reset": {"status": ("session_failed" if baseline else "baseline_capture_failed") if reset_enabled else "not_requested", "baseline_id": baseline.identity if baseline else None},
                 "case_sha256": failed["case_sha256"],
                 "sandbox_id": spec["sandbox_id"],
+                "request_id": spec.get("request_id"),
                 "session_mode": session_mode,
                 "errors": [
                     {
@@ -720,8 +757,12 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
         try:
             if processes is not None:
                 processes.close()
+                terminal["application_cleanup"] = "closed_verified_app_and_helpers"
+            else:
+                terminal["application_cleanup"] = "not_attempted"
         except Exception as error:
             terminal.update({"status": "stopped", "reason": "process_cleanup_failed", "exception": type(error).__name__})
+            terminal["application_cleanup"] = "failed"
         os.chdir(original_cwd)
         atomic_result(exchange / "session-result.json", terminal)
     return terminal
@@ -775,19 +816,38 @@ def verify_reset_probe(spec, entry, baseline, scratch):
 
 
 def main():
+    global CONTROL_EXCHANGE, SCRATCH
     parser = argparse.ArgumentParser()
     parser.add_argument("--request", type=Path, required=True)
+    parser.add_argument("--sandbox-id", required=True, help="Current session ID supplied independently by the host controller")
     parser.add_argument("--retained-case", action="store_true", help="One prepared-guest case; closes the app after scoring, not the Sandbox")
+    parser.add_argument("--stop-automation", action="store_true", help="Stop only nonce-bound, identity-verified task automation")
+    parser.add_argument("--stop-attempt-id", help="Fresh host nonce for this individual automation stop acknowledgement")
     args = parser.parse_args()
     require_guest()
+    if args.stop_automation and not args.stop_attempt_id:
+        raise ValueError("An explicit stop attempt ID is required")
     if args.retained_case:
         if args.request.name != "request.json" or not re.fullmatch(r"C:\\waa_(?:chrome_single|eval_case)_[a-f0-9]{8}", str(args.request.parent), re.IGNORECASE):
             raise ValueError("Only an explicitly mapped retained-case exchange is accepted")
-        run_retained_case(json.loads(args.request.read_bytes()), args.request.parent)
     else:
         if args.request != EXCHANGE / "request.json":
             raise ValueError("Only owned guest exchange request accepted")
-        run_app_session(json.loads(args.request.read_bytes()), EXCHANGE)
+    spec = load_bound_request(args.request, args.sandbox_id)
+    CONTROL_EXCHANGE = args.request.parent
+    if spec.get("runtime_python_sha256") and sha256(Path(sys.executable)) != spec["runtime_python_sha256"]:
+        raise ValueError("Prepared guest Python identity differs from the current host request")
+    if not args.stop_automation and spec.get("config_snapshot_sha256") and sha256(Path(r"C:\fsq_config\config.yaml")) != spec["config_snapshot_sha256"]:
+        raise ValueError("Prepared guest Provider snapshot differs from the current host request")
+    if args.stop_automation:
+        SCRATCH = HOME / ("waa_automation_stop_" + uuid.uuid4().hex)
+        SCRATCH.mkdir()
+        configure_runtime(spec)
+        stop_automation(spec, CONTROL_EXCHANGE, attempt_id=args.stop_attempt_id)
+    elif args.retained_case:
+        run_retained_case(spec, args.request.parent)
+    else:
+        run_app_session(spec, EXCHANGE)
 
 
 if __name__ == "__main__":

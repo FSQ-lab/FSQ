@@ -749,10 +749,13 @@ def test_record_dynamic_windows_locator_and_whole_frame_assert_with_ai_still_pub
     output_settings = OutputSettings()
     output_settings.runs_dir = tmp_path / "runs"
     settings = Settings(output=output_settings, harness=HarnessSettings(platform="windows"))
+    literal_locator = {"title": "Progress [1] - 25%", "control_type": "MenuItem"}
+    regex_locator = {"title_re": r" Progress \[(?P<job>\d+)\] - \d+% ", "control_type": "MenuItem"}
     events = [
-        ("call-1", "click_on", "clickOn", {"target": "Settings", "locator": {"title": "Settings", "control_type": "MenuItem"}}),
+        ("call-1", "click_on", "clickOn", {"locator": literal_locator}),
+        ("call-2", "click_on", "clickOn", {"locator": regex_locator}),
         (
-            "call-2",
+            "call-3",
             "assert_with_ai",
             "assertWithAI",
             {"assertion": "Verify About Microsoft Edge version is visible", "surface": "appearance", "full_screen_reason": "Verify whole-window About section"},
@@ -795,6 +798,9 @@ def test_record_dynamic_windows_locator_and_whole_frame_assert_with_ai_still_pub
     assert recording.status == "recorded"
     assert recording.published_case_path is not None
     assert recording.published_case_path.is_file()
+    metadata, commands = yaml.safe_load_all(recording.published_case_path.read_text(encoding="utf-8"))
+    assert metadata["schemaVersion"] == "fsq.ai-test/v1"
+    assert commands[:2] == [{"clickOn": {"locator": literal_locator}}, {"clickOn": {"locator": regex_locator}}]
 
 
 def test_publish_recorded_case_rejects_candidate_containing_absolute_point(tmp_path: Path) -> None:

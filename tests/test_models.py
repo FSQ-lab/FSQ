@@ -28,6 +28,7 @@ from fsq_agent.models import (
     WaitMsParams,
     WebWaitForParams,
     WindowsClickOnParams,
+    WindowsLocator,
 )
 
 
@@ -138,6 +139,31 @@ def test_models_public_surface_does_not_export_removed_tool_execution_settings()
     assert not hasattr(models, "VerificationSettings")
 
 
+@pytest.mark.parametrize(
+    ("locator", "message"),
+    [
+        ({"title_re": "["}, "valid Python regular expression"),
+        ({"title_re": "a{99999999999}"}, "valid Python regular expression"),
+        ({"title_re": ""}, "nonblank"),
+        ({"title_re": " \t\n"}, "nonblank"),
+        ({"title": " \t", "automation_id": "row"}, "nonblank"),
+        ({"title": "Progress", "title_re": "Progress"}, "mutually exclusive"),
+        ({"title_re": "Progress", "parent_title_re": "Panel"}, "Extra inputs"),
+    ],
+)
+def test_windows_locator_rejects_invalid_title_criteria(locator, message):
+    with pytest.raises(ValidationError, match=message):
+        WindowsLocator.model_validate(locator)
+
+
+def test_windows_title_re_is_a_standalone_locator_and_preserves_pattern() -> None:
+    pattern = r" (?P<percent>\d+)% "
+    params = WindowsClickOnParams.model_validate({"locator": {"title_re": pattern}})
+    assert params.locator is not None
+    assert params.locator.has_value()
+    assert params.model_dump(mode="json", exclude_none=True) == {"locator": {"title_re": pattern}}
+
+
 def test_capability_parameter_schemas_include_llm_facing_guidance() -> None:
     wait_schema = WaitMsParams.model_json_schema()
     android_swipe_schema = AndroidSwipeParams.model_json_schema()
@@ -160,6 +186,9 @@ def test_capability_parameter_schemas_include_llm_facing_guidance() -> None:
     assert "non-empty locator" in windows_click_schema["description"]
     assert "descriptive" in windows_click_schema["properties"]["target"]["description"]
     assert "Windows control locator" in windows_click_schema["properties"]["locator"]["description"]
+    title_re_description = windows_click_schema["$defs"]["WindowsLocator"]["properties"]["title_re"]["description"]
+    assert "dynamic" in title_re_description
+    assert "anchor" in title_re_description
 
     assert "target, non-empty locator, or point" in macos_click_schema["description"]
     assert "macOS screen point" in macos_click_schema["properties"]["point"]["description"]

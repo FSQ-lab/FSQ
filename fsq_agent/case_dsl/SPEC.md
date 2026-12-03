@@ -54,6 +54,8 @@ Diagnostics identify source path, zero-based command index or metadata field pat
 
 Validation covers the selected document's schema, metadata, hook syntax, active platform command/replay support, parameter models, and timeout fields. It does not inspect live UI, load Workspace configuration, check credentials, resolve `runCase` files, inspect `runShell` scripts, or determine runtime readiness. Referenced-file existence, recursion, containment, and config-level hooks remain Execution preflight responsibilities.
 
+Windows `locator.title_re` is accepted in `fsq.ai-test/v1` through the registered capability parameter models. Static validation and step conversion use the same model rules, and canonical formatting and serialization preserve the exact pattern string without attempting control lookup.
+
 ## Verification Scope
 
 Verification proves deterministic bytes, reload/serialize idempotence, model-aware null/default behavior, preservation of ordered hooks and steps, timeout and runtime-secret semantics, shared generation/formatting behavior, safe validation failures, and no execution or input mutation during static operations.

@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -883,7 +884,11 @@ class WindowsLocator(BaseModel):
         json_schema_extra={"description": "Windows control locator. Provide at least one populated lookup field."},
     )
 
-    title: str | None = Field(default=None, description="Window or control title to match.")
+    title: str | None = Field(default=None, description="Exact literal control title. Mutually exclusive with title_re.")
+    title_re: str | None = Field(
+        default=None,
+        description="Python regex searched within the control title. For dynamic text (counts, timestamps, progress, sizes, or memory usage), prefer title_re and anchor the stable portion. Use instead of title.",
+    )
     control_type: str | None = Field(default=None, description="Windows control type to match.")
     automation_id: str | None = Field(default=None, description="Automation id to match.")
     class_name: str | None = Field(default=None, description="Control class name to match.")
@@ -892,8 +897,21 @@ class WindowsLocator(BaseModel):
     parent_control_type: str | None = Field(default=None, description="Optional parent control type constraint.")
     parent_automation_id: str | None = Field(default=None, description="Optional parent automation id constraint.")
 
+    @model_validator(mode="after")
+    def _validate_titles(self) -> "WindowsLocator":
+        if self.title is not None and self.title_re is not None:
+            raise ValueError("title and title_re are mutually exclusive")
+        if any(value is not None and not value.strip() for value in (self.title, self.title_re)):
+            raise ValueError("title and title_re must be nonblank when supplied")
+        if self.title_re is not None:
+            try:
+                re.compile(self.title_re)
+            except (re.error, OverflowError, RecursionError) as exc:
+                raise ValueError("title_re must be a valid Python regular expression") from exc
+        return self
+
     def has_value(self) -> bool:
-        return any(isinstance(value, str) and value.strip() for value in (self.title, self.control_type, self.automation_id, self.class_name))
+        return any(isinstance(value, str) and value.strip() for value in (self.title, self.title_re, self.control_type, self.automation_id, self.class_name))
 
 
 class _WindowsTargetParams(BaseModel):

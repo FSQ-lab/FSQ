@@ -9,10 +9,11 @@ from click.testing import CliRunner
 
 from fsq_agent._capability_bootstrap import build_capability_registry
 from fsq_agent.adapters.cli import main
-from fsq_agent.case_dsl import FsqCaseLoader, FsqCaseSerializer
+from fsq_agent.case_dsl import FsqCaseLoader, FsqCaseSerializer, FsqCaseValidator
 from fsq_agent.models import ConfigurationError
 
 HEADER = "schemaVersion: fsq.ai-test/v1\nname: example\nplatform: web\n"
+WINDOWS_HEADER = "schemaVersion: fsq.ai-test/v1\nname: progress\nplatform: windows\n"
 
 
 def serialize(text):
@@ -74,6 +75,36 @@ def test_cli_invalid_and_usage_preserve_source(tmp_path):
     result = CliRunner().invoke(main, ["case", "format", str(path), "--check", "--write", "--json"])
     assert result.exit_code == 2
     assert json.loads(result.output)["type"] == "error"
+
+
+def test_windows_title_re_format_preserves_exact_pattern_and_schema(tmp_path):
+    pattern = r" (?P<percent>\d+)% "
+    path = tmp_path / "progress.fsq.yaml"
+    path.write_text(WINDOWS_HEADER + f"---\n- clickOn: {{locator: {{title_re: '{pattern}'}}}}\n", encoding="utf-8")
+    formatted = CliRunner().invoke(main, ["case", "format", str(path), "--write"])
+    assert formatted.exit_code == 0, formatted.output
+    case = FsqCaseLoader().load_case(path)
+    assert case.config.schema_version == "fsq.ai-test/v1"
+    assert case.commands == [{"clickOn": {"locator": {"title_re": pattern}}}]
+    snapshot = build_capability_registry(platform="windows").snapshot()
+    FsqCaseValidator(snapshot).validate(case)
+    assert FsqCaseSerializer(snapshot).serialize(case) == path.read_bytes()
+    checked = CliRunner().invoke(main, ["case", "format", str(path), "--check"])
+    assert checked.exit_code == 0, checked.output
+
+
+@pytest.mark.parametrize("locator", ["title_re: '['", "title_re: '  '", "title: Progress, title_re: Progress"])
+def test_windows_formatter_rejects_invalid_title_re_before_writing(tmp_path, locator):
+    path = tmp_path / "invalid.fsq.yaml"
+    original = (WINDOWS_HEADER + f"---\n- clickOn: {{locator: {{{locator}}}}}\n").encode()
+    path.write_bytes(original)
+    case = FsqCaseLoader().load_case(path)
+    with pytest.raises(ConfigurationError) as error:
+        FsqCaseValidator(build_capability_registry(platform="windows").snapshot()).validate(case)
+    assert error.value.context["code"] == "case.parameters"
+    formatted = CliRunner().invoke(main, ["case", "format", str(path), "--write"])
+    assert formatted.exit_code == 2, formatted.output
+    assert path.read_bytes() == original
 
 
 def test_publication_never_replaces_different_case(tmp_path):

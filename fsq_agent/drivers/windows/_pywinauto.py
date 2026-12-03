@@ -4,6 +4,7 @@
 import json
 import ntpath
 import os
+import re
 import subprocess
 import sys
 import time
@@ -70,6 +71,7 @@ MOUSE_DRAG_STEP_PIXELS = 15
 SW_RESTORE = 9
 SW_SHOWNOACTIVATE = 4
 SW_SHOWMINNOACTIVE = 7
+SMTO_ERRORONEXIT = 0x0020
 GW_OWNER = 4
 _ERROR_INVALID_WINDOW_HANDLE = 1400
 PW_RENDERFULLCONTENT = 0x00000002
@@ -164,6 +166,17 @@ def _get_window_api() -> Any:
     get_window.argtypes = [wintypes.HWND, wintypes.UINT]
     get_window.restype = wintypes.HWND
     return get_window
+
+
+@cache
+def _get_send_message_api() -> Any:
+    import ctypes
+    from ctypes import wintypes
+
+    send_message = ctypes.WinDLL("user32", use_last_error=True).SendMessageW
+    send_message.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    send_message.restype = wintypes.LPARAM  # LRESULT is the same signed pointer-width integer.
+    return send_message
 
 
 class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
@@ -839,7 +852,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _assert_visible(self, params: WindowsAssertVisibleParams) -> dict[str, object]:
         control = self._control(params)
-        if control.is_visible():
+        if self._control_is_visible(control):
             return self._passed()
         return self._target_missing(params)
 
@@ -849,7 +862,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]:
         window = self._require_window()
-        locator = params.locator
+        locator = params.locator.model_dump(exclude_none=True)
         parent_kwargs = self._parent_locator_kwargs(locator)
         if parent_kwargs:
             parent_matches = self._matching_controls(window, **parent_kwargs)
@@ -1748,6 +1761,9 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         return self._control_from_kwargs(data["locator"])
 
     def _control_from_kwargs(self, locator: dict[str, Any]) -> Any:
+        if "title_re" in locator:
+            return self._control_by_title_re(locator)
+
         kwargs: dict[str, Any] = {}
         title = locator.get("title")
         if isinstance(title, str):
@@ -1760,64 +1776,183 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             kwargs["class_name"] = locator["class_name"]
         index = locator.get("index")
         kwargs["found_index"] = (index - 1) if isinstance(index, int) and index >= 1 else 0
-        if not kwargs:
-            raise LookupError("Windows control query is empty. query_dict={}")
         window = self._require_window()
         control = self._child_window(window=window, **kwargs)
         if control is not None and control.exists():
             return control.wrapper_object()
-        if not isinstance(title, str):
-            raise self._control_not_found(kwargs)
-        regex_kwargs = {key: value for key, value in kwargs.items() if key != "title"}
-        regex_kwargs["title_re"] = title
-        control = self._child_window(window=window, **regex_kwargs)
-        if control is not None and control.exists():
-            return control.wrapper_object()
-        raise self._control_not_found(regex_kwargs)
+        raise self._control_lookup_error(kwargs)
 
-    def _control_not_found(self, query: dict[str, Any]) -> LookupError:
+    def _control_by_title_re(self, locator: dict[str, Any]) -> Any:
+        scope = self._require_window()
+        parent_kwargs = self._parent_locator_kwargs(locator)
+        if parent_kwargs:
+            visible_parents = filter(self._control_is_visible, self._matching_controls(scope, **parent_kwargs))
+            scope = next(visible_parents, None)
+            if scope is None:
+                raise self._control_lookup_error(locator, "No visible parent control matched the Windows locator scope.")
+            if next(visible_parents, None) is not None:
+                raise self._control_lookup_error(locator, "Multiple visible parent controls matched the Windows locator scope.")
+
+        visible_controls = filter(self._control_is_visible, self._matching_controls(scope, **self._target_locator_kwargs(locator)))
+        index = locator.get("index")
+        if index is None:
+            control = next(visible_controls, None)
+            if control is not None:
+                if next(visible_controls, None) is not None:
+                    raise self._control_lookup_error(locator, "Multiple visible Windows controls matched; refine the locator or supply an index.")
+                return control
+        else:
+            for position, control in enumerate(visible_controls, start=1):
+                if position == index:
+                    return control
+        raise self._control_lookup_error(locator)
+
+    def _control_lookup_error(self, query: dict[str, Any], message: str = "Windows control was not found.") -> LookupError:
         query_dict = json.dumps(query, ensure_ascii=False, sort_keys=True)
-        return LookupError(f"Windows control was not found. query_dict={query_dict}")
+        return LookupError(f"{message} query_dict={query_dict}")
 
     def _child_window(self, *, window: Any = None, **kwargs: Any) -> Any:
         if window is None:
             window = self._require_window()
         return window.child_window(**kwargs)
 
-    def _parent_locator_kwargs(self, locator: Any) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {}
-        if isinstance(locator.parent_title, str) and locator.parent_title.strip():
-            kwargs["title"] = locator.parent_title
-        if isinstance(locator.parent_control_type, str) and locator.parent_control_type.strip():
-            kwargs["control_type"] = locator.parent_control_type
-        if isinstance(locator.parent_automation_id, str) and locator.parent_automation_id.strip():
-            kwargs["automation_id"] = locator.parent_automation_id
-        return kwargs
+    def _parent_locator_kwargs(self, locator: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key in ("title", "control_type", "automation_id") if isinstance(value := locator.get(f"parent_{key}"), str) and value.strip()}
 
-    def _target_locator_kwargs(self, locator: Any) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {}
-        if isinstance(locator.title, str) and locator.title.strip():
-            kwargs["title"] = locator.title
-        if isinstance(locator.control_type, str) and locator.control_type.strip():
-            kwargs["control_type"] = locator.control_type
-        if isinstance(locator.automation_id, str) and locator.automation_id.strip():
-            kwargs["automation_id"] = locator.automation_id
-        if isinstance(locator.class_name, str) and locator.class_name.strip():
-            kwargs["class_name"] = locator.class_name
-        return kwargs
+    def _target_locator_kwargs(self, locator: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key in ("title", "title_re", "control_type", "automation_id", "class_name") if isinstance(value := locator.get(key), str) and value.strip()}
 
-    def _matching_controls(self, scope: Any, **kwargs: Any) -> list[Any]:
-        resolved_scope = self._resolve_scope_wrapper(scope)
-        descendants = getattr(resolved_scope, "descendants", None)
+    def _matching_controls(self, scope: Any, *, automation_id: str | None = None, title_re: str | None = None, **kwargs: Any) -> list[Any]:
+        candidates = self._control_descendants(self._resolve_scope_wrapper(scope), **kwargs)
+        if automation_id is None and title_re is None:
+            return candidates
+        pattern = re.compile(title_re) if title_re is not None else None
+        return [
+            control
+            for control in candidates
+            if (automation_id is None or self._control_matches_automation_id(control, automation_id))
+            and (pattern is None or ((title := self._control_title(control)) is not None and pattern.search(title) is not None))
+        ]
+
+    def _control_descendants(self, scope: Any, **kwargs: Any) -> list[Any]:
+        element = self._native_uia_element(scope)
+        if element is not None:
+            from pywinauto.uia_defines import IUIA
+
+            # pywinauto's UIA descendants() can swallow FindAll and GetElement failures.
+            uia = IUIA()
+            elements = element.FindAll(uia.tree_scope["descendants"], uia.build_condition(**kwargs))
+            backend = scope.backend
+            return [backend.generic_wrapper_class(backend.element_info_class(elements.GetElement(i))) for i in range(elements.Length)]
+        if (hwnd := self._native_win32_hwnd(scope)) is not None:
+            return self._win32_control_descendants(scope, hwnd, **kwargs)
+        descendants = getattr(scope, "descendants", None)
         if not callable(descendants):
             raise TypeError("Windows scope object does not support descendant lookup.")
-        query_kwargs = {key: value for key, value in kwargs.items() if key in {"title", "control_type", "class_name"}}
-        raw = descendants(**query_kwargs)
-        candidates = list(raw) if raw is not None else []
-        automation_id = kwargs.get("automation_id")
-        if automation_id is None:
-            return candidates
-        return [control for control in candidates if self._control_matches_automation_id(control, automation_id)]
+        return descendants(**kwargs)
+
+    def _win32_control_descendants(self, scope: Any, hwnd: int, *, title: str | None = None, control_type: str | None = None, class_name: str | None = None) -> list[Any]:
+        from win32gui import EnumChildWindows, GetClassName, IsWindow
+
+        if not IsWindow(hwnd):
+            raise RuntimeError("Win32 control disappeared before descendant lookup.")
+        handles: list[int] = []
+
+        def append_handle(child: int, context: object) -> bool:
+            handles.append(child)
+            return True
+
+        # Run property filters outside the ctypes callback in the pywinauto Win32 backend.
+        EnumChildWindows(hwnd, append_handle, None)
+        if not IsWindow(hwnd):
+            raise RuntimeError("Win32 control disappeared during descendant lookup.")
+        backend = scope.backend
+        matches = []
+        for child in handles:
+            if class_name is not None:
+                actual_class = GetClassName(child)
+                if actual_class is None:
+                    raise RuntimeError("Could not read the Win32 control class name.")
+                if actual_class != class_name:
+                    continue
+            info = backend.element_info_class(child)
+            if control_type is not None:
+                actual_type = self._win32_control_property(info, info.wm_get_ctrl_type)
+                # Preserve pywinauto's short type name for WinForms controls.
+                if "PublicKeyToken" in actual_type:
+                    actual_type = actual_type.partition(", ")[0]
+                if actual_type != control_type:
+                    continue
+            if title is None or self._win32_control_title(child) == title:
+                matches.append(backend.generic_wrapper_class(info))
+        return matches
+
+    @staticmethod
+    def _native_uia_element(control: Any) -> Any:
+        return getattr(getattr(control, "element_info", None), "element", None)
+
+    @staticmethod
+    def _native_win32_hwnd(control: Any) -> int | None:
+        if getattr(getattr(control, "backend", None), "name", None) == "win32":
+            return control.element_info.handle
+        return None
+
+    @staticmethod
+    def _win32_control_property(info: Any, message: int) -> str:
+        import ctypes
+
+        from pywinauto.remote_memory_block import RemoteMemoryBlock
+
+        length = 1024  # Match pywinauto's registered control-property message buffer size.
+        remote = RemoteMemoryBlock(info, size=length * ctypes.sizeof(ctypes.c_wchar))
+        try:
+            # Keep delivery synchronous: the receiver uses the remote pointer while handling the message.
+            send_message = _get_send_message_api()
+            ctypes.set_last_error(0)
+            if not send_message(info.handle, message, length, remote.mem_address):
+                if error := ctypes.get_last_error():
+                    raise ctypes.WinError(error)
+                return ""
+            buffer = ctypes.create_unicode_buffer(length)
+            remote.Read(buffer)
+            return buffer.value
+        finally:
+            remote.CleanUp()
+
+    @staticmethod
+    def _win32_control_title(hwnd: int) -> str:
+        from ctypes import addressof, create_unicode_buffer
+
+        from win32con import SMTO_ABORTIFHUNG, WM_GETTEXT, WM_GETTEXTLENGTH
+        from win32gui import SendMessageTimeout
+
+        flags = SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT
+        for _ in range(3):
+            _, length = SendMessageTimeout(hwnd, WM_GETTEXTLENGTH, 0, 0, flags, 500)
+            # Leave one spare character beyond the queried length and the terminator.
+            # ANSI conversion can halve the effective WM_GETTEXT capacity.
+            capacity = length + 2
+            buffer = create_unicode_buffer(2 * capacity)
+            _, copied = SendMessageTimeout(hwnd, WM_GETTEXT, len(buffer), addressof(buffer), flags, 500)
+            if copied < capacity - 1:
+                return buffer.value if copied else ""
+        raise RuntimeError("Could not read the complete Win32 control title.")
+
+    def _control_title(self, control: Any) -> str | None:
+        element = self._native_uia_element(control)
+        if element is None:
+            if (hwnd := self._native_win32_hwnd(control)) is not None:
+                return self._win32_control_title(hwnd)
+            return control.window_text()
+        # Match pywinauto's title source without falling back on a failed property or text read.
+        if element.CurrentClassName:
+            from pywinauto.uia_defines import IUIA
+
+            uia = IUIA()
+            if element.GetCurrentPropertyValue(uia.UIA_dll.UIA_IsTextPatternAvailablePropertyId):
+                pattern = element.GetCurrentPattern(uia.UIA_dll.UIA_TextPatternId)
+                return pattern.QueryInterface(uia.ui_automation_client.IUIAutomationTextPattern).DocumentRange.GetText(-1)
+        return element.CurrentName or ""
 
     @staticmethod
     def _resolve_scope_wrapper(scope: Any) -> Any:
@@ -1829,6 +1964,11 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         return scope
 
     def _control_matches_automation_id(self, control: Any, expected: str) -> bool:
+        if (element := self._native_uia_element(control)) is not None:
+            return element.CurrentAutomationId == expected
+        if self._native_win32_hwnd(control) is not None:
+            info = control.element_info
+            return self._win32_control_property(info, info.wm_get_ctrl_name) == expected
         actual = self._element_attr(control, "automation_id")
         if actual is None:
             direct = getattr(control, "automation_id", None)
@@ -1838,8 +1978,16 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 actual = direct
         return actual == expected
 
-    @staticmethod
-    def _control_is_visible(control: Any) -> bool:
+    def _control_is_visible(self, control: Any) -> bool:
+        if (element := self._native_uia_element(control)) is not None:
+            return not element.CurrentIsOffscreen
+        if (hwnd := self._native_win32_hwnd(control)) is not None:
+            from win32gui import IsWindow, IsWindowVisible
+
+            visible = bool(IsWindowVisible(hwnd))
+            if not visible and not IsWindow(hwnd):
+                raise RuntimeError("Win32 control disappeared before visibility could be read.")
+            return visible
         is_visible = getattr(control, "is_visible", None)
         if callable(is_visible):
             return bool(is_visible())

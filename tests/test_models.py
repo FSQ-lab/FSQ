@@ -187,9 +187,9 @@ def test_capability_parameter_schemas_include_llm_facing_guidance() -> None:
     assert "descriptive" in windows_click_schema["properties"]["target"]["description"]
     assert "Windows control locator" in windows_click_schema["properties"]["locator"]["description"]
     title_re_description = windows_click_schema["$defs"]["WindowsLocator"]["properties"]["title_re"]["description"]
-    assert "dynamic" in title_re_description
-    assert "anchor" in title_re_description
-    assert "make the whole decoration optional" in title_re_description
+    assert "minimal invariant identifying features" in title_re_description
+    assert "Omit transient suffixes or decorative labels entirely" in title_re_description
+    assert "avoid anchoring the end with '$' when trailing text may vary" in title_re_description
 
     assert "target, non-empty locator, or point" in macos_click_schema["description"]
     assert "macOS screen point" in macos_click_schema["properties"]["point"]["description"]

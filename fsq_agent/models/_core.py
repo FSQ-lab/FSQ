@@ -888,9 +888,12 @@ class WindowsLocator(BaseModel):
     title_re: str | None = Field(
         default=None,
         description=(
-            "Python regex searched within the control title. Mutually exclusive with title. "
-            "For dynamic text (counts, timestamps, progress, sizes, or memory usage), prefer title_re and anchor it on the stable core text. "
-            "If a dynamic suffix or decorative label may be absent or appear later, match only the stable core text or make the whole decoration optional, including its separator."
+            "Python regex searched within the control title (re.search). Mutually exclusive with title. "
+            "When a control lacks a stable unique ID and its title contains volatile or data-driven text, "
+            "match only the minimal invariant identifying features "
+            "(for example, stable tokens connected with '.*' so repeated-run variations still match). "
+            "Omit transient suffixes or decorative labels entirely instead of listing them, "
+            "and avoid anchoring the end with '$' when trailing text may vary."
         ),
     )
     control_type: str | None = Field(default=None, description="Windows control type to match.")

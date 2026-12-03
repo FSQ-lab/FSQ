@@ -31,6 +31,7 @@ def test_attached_runs_keep_separate_reports_and_do_not_share_ownership_file(mon
     directories = []
     monkeypatch.setattr(runner.sys, "platform", "win32")
     monkeypatch.setattr(runner, "_resolve_wsb_executable", lambda: Path("wsb.exe"))
+    monkeypatch.setattr(runner, "slot_lock", contextlib.nullcontext)
     monkeypatch.setattr(runner, "_wsb_slot", lambda *args: slot)
     monkeypatch.setattr(runner, "_discover_python_mounts", lambda: (tmp_path, (), None))
     monkeypatch.setattr(runner, "_share_wsb_folder", lambda _, __, host, guest, *, writable: shares.append((host, guest, writable)))
@@ -160,6 +161,8 @@ def test_doctor_preserves_readiness_if_sandbox_housekeeping_fails(monkeypatch, t
         raise runner._sandbox_unavailable("WSB CLI not found", "Restore Windows Sandbox.")
 
     monkeypatch.setattr(runner, "_require_wsb_executable", unavailable)
+    monkeypatch.setattr(runner, "slot_lock", contextlib.nullcontext)
+    monkeypatch.setattr("fsq_agent.environments.providers._windows._locate_wsb_executable", lambda: None)
     with CliRunner().isolated_filesystem(temp_dir=tmp_path):
         result = CliRunner().invoke(main, ["--output", "json", "doctor", "--platform", "windows", "--sandbox", "wsb"])
     message = json.loads(result.output)
@@ -259,6 +262,7 @@ def test_disposable_replay_keeps_lease_private_and_publishes_only_after_stop(mon
 
     shares = {}
     monkeypatch.setattr(runner, "_require_wsb_executable", lambda: Path("wsb.exe"))
+    monkeypatch.setattr(runner, "slot_lock", contextlib.nullcontext)
     monkeypatch.setattr(runner, "_discover_python_mounts", lambda: (tmp_path, (), None))
     monkeypatch.setattr(runner, "_stage_sandbox_runtime", lambda *args, **kwargs: None)
     monkeypatch.setattr(runner, "_start_sandbox_instance", start)

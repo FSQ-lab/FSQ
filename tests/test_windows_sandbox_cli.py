@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
@@ -385,6 +385,7 @@ def test_external_case_stages_only_the_selected_bytes_before_launch(monkeypatch:
 
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.platform", "win32")
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._resolve_wsb_executable", lambda: fake_wsb)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.slot_lock", nullcontext)
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._discover_python_mounts", lambda: (fake_py_base, fake_site, None))
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._run_wsb_command", fake_run_wsb)
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._find_sandbox_client_hwnd", lambda: 123)
@@ -1584,6 +1585,7 @@ def test_wsb_stages_guest_spec_target_options_and_preserves_project_config_sourc
 
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.platform", "win32")
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._resolve_wsb_executable", lambda: fake_wsb)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.slot_lock", nullcontext)
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._discover_python_mounts", lambda: (fake_py_base, fake_site, None))
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._run_wsb_command", fake_run_wsb)
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.subprocess.run", fake_setup_subproc_run)
@@ -1740,6 +1742,7 @@ def test_wsb_prestages_setup_scripts_before_share_without_recreating_on_exec(
 
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.sys.platform", "win32")
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._resolve_wsb_executable", lambda: wsb_stub)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.slot_lock", nullcontext)
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._discover_python_mounts", lambda: (fake_py_base, fake_site, None))
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._run_wsb_command", fake_run_wsb)
     monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.subprocess.run", fake_setup_exec)

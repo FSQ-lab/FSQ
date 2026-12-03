@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from contextlib import nullcontext
 from threading import Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -703,6 +704,7 @@ def test_sandbox_batch_rejects_replaced_second_case_before_guest_launch(monkeypa
 
     monkeypatch.setattr(runner, "execute_in_windows_sandbox", replace_before_staging)
     monkeypatch.setattr(runner, "_require_wsb_executable", lambda: tmp_path / "wsb.exe")
+    monkeypatch.setattr(runner, "slot_lock", nullcontext)
     monkeypatch.setattr(runner, "_ensure_no_running_sandboxes", lambda _: None)
     monkeypatch.setattr(runner, "_discover_python_mounts", lambda: (tmp_path, (), None))
     monkeypatch.setattr(runner, "_start_sandbox_instance", unexpected_launch)

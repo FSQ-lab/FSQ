@@ -267,6 +267,65 @@ def _copy_artifact_tree(source: Path, destination: Path, copy_file: Callable[[st
             raise
 
 
+def _transient_install_error(error: OSError) -> bool:
+    return sys.platform == "win32" and getattr(error, "winerror", None) in (5, 32, 33)
+
+
+def _wait_for_install_retry(deadline: float | None) -> float | None:
+    now = time.monotonic()
+    if deadline is None:
+        deadline = now + 2.0
+    if now >= deadline:
+        return None
+    time.sleep(min(0.25, deadline - now))
+    return deadline
+
+
+def _already_published(staged: Path, target: Path) -> bool:
+    if not _directory(target):
+        return False
+    if _same_tree(staged, target):
+        return True  # Recovery after a crash following publication.
+    raise FileExistsError("A Windows Sandbox artifact identity already exists on the host")
+
+
+def _install_artifact(staged: Path, target: Path) -> None:
+    deadline: float | None = None
+    while not _already_published(staged, target):
+        try:
+            staged.rename(target)
+        except OSError as exc:
+            if not _transient_install_error(exc):
+                raise
+            # Access denied can also mean the destination appeared during rename.
+            if _already_published(staged, target):
+                return
+            deadline = _wait_for_install_retry(deadline)
+            if deadline is None:
+                raise
+        else:
+            return
+
+
+def _cleanup_publication(temporary: tempfile.TemporaryDirectory[str], directory: Path) -> None:
+    deadline: float | None = None
+    failure: OSError | None = None
+    while True:
+        try:
+            temporary.cleanup()
+            # After a failure cleanup() can return without removal: it detached
+            # the finalizer and its existence probe treats access errors as absence.
+            if failure is None or _mode(directory) is None:
+                return
+        except OSError as exc:
+            failure = exc
+        if not _transient_install_error(failure):
+            raise failure
+        deadline = _wait_for_install_retry(deadline)
+        if deadline is None:
+            raise failure
+
+
 def _publish_directories(
     mirror: Path,
     host: Path,
@@ -297,27 +356,24 @@ def _publish_directories(
             target = destination / item.name
             with _artifact_io(diagnose_io, "artifact_install", category):
                 temporary = tempfile.TemporaryDirectory(prefix=".wsb-publication-", dir=destination)
+                publication = Path(temporary.name)
             primary: _ArtifactFinalizationError | None = None
             try:
-                staged = Path(temporary.name) / "artifact"
+                staged = publication / "artifact"
                 if diagnose_io:
                     with _artifact_io(True, "artifact_copy", category):
                         _copy_artifact_tree(item, staged, copy_file)
                 else:
                     shutil.copytree(item, staged, copy_function=copy_file)
                 with _artifact_io(diagnose_io, "artifact_install", category):
-                    if _directory(target):
-                        if _same_tree(staged, target):
-                            continue  # Recovery after a crash following publication.
-                        raise FileExistsError("A Windows Sandbox artifact identity already exists on the host")
-                    staged.rename(target)
+                    _install_artifact(staged, target)
             except _ArtifactFinalizationError as exc:
                 primary = exc
                 raise
             finally:
                 try:
                     with _artifact_io(diagnose_io, "artifact_install", category):
-                        temporary.cleanup()
+                        _cleanup_publication(temporary, publication)
                 except _ArtifactFinalizationError as cleanup:
                     if primary is None:
                         raise

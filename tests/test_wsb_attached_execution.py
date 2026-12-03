@@ -30,7 +30,7 @@ def test_attached_runs_keep_separate_reports_and_do_not_share_ownership_file(mon
     staging.mkdir()
     lease = SimpleNamespace(staging_dir=staging, wsb_id="active-id", mounts=())
     finished = []
-    slot = SimpleNamespace(acquire=lambda **_: lease, finish=lambda _, **kwargs: finished.append(kwargs))
+    slot = SimpleNamespace(acquire=lambda **_: lease, finish=lambda finished_lease, **kwargs: finished.append((finished_lease, kwargs)))
     shares = []
     directories = []
     monkeypatch.setattr(runner.sys, "platform", "win32")
@@ -64,20 +64,35 @@ def test_attached_runs_keep_separate_reports_and_do_not_share_ownership_file(mon
 
     monkeypatch.setattr(runner, "subprocess", SimpleNamespace(Popen=Guest, DEVNULL=runner.subprocess.DEVNULL, TimeoutExpired=runner.subprocess.TimeoutExpired))
 
-    original_rmtree = artifacts.shutil.rmtree
+    original_rename, original_rmtree = Path.rename, artifacts.shutil.rmtree
     sleeps = []
+    faults = set()
+
+    def fail_once(operation, path, winerror):
+        if len(directories) == 1 and operation not in faults:
+            faults.add(operation)
+            error = PermissionError(13, "transient Windows filesystem error", str(path))
+            error.winerror = winerror
+            raise error
+
+    def rename(path, target):
+        if path.name == "artifact" and target.name == "iteration-1":
+            fail_once("rename", path, 5)
+        return original_rename(path, target)
 
     def rmtree(path, *args, **kwargs):
-        nested = Path(path) / "already-removed"
-        if path == staging / "artifacts/.fsq" and not sleeps:
-            nested.unlink()
-            error = PermissionError(13, "transient sharing error", str(path))
-            error.winerror = 32
-            raise error
-        if path == staging / "artifacts/.fsq" and len(directories) == 1:
+        directory = Path(path)
+        if directory.name.startswith(".wsb-publication-"):
+            fail_once("cleanup", path, 33)
+        if directory == staging / "artifacts/.fsq" and len(directories) == 1:
+            nested = directory / "already-removed"
+            if "mirror_clear" not in faults:
+                nested.unlink()
+                fail_once("mirror_clear", path, 32)
             assert not nested.exists()
         return original_rmtree(path, *args, **kwargs)
 
+    monkeypatch.setattr(Path, "rename", rename)
     monkeypatch.setattr(artifacts.shutil, "rmtree", rmtree)
     monkeypatch.setattr(artifacts, "time", SimpleNamespace(monotonic=lambda: 0.25 * len(sleeps), sleep=sleeps.append))
 
@@ -124,13 +139,15 @@ def test_attached_runs_keep_separate_reports_and_do_not_share_ownership_file(mon
 
     assert len(set(directories)) == 3
     for index, outcome in enumerate(outcomes, 1):
+        assert outcome.exit_code == 0
         run_id = f"iteration-{index}"
         payload = outcome.terminal_record["result"]
         completed = payload["cases"][0] if "cases" in payload else payload
         assert completed["run_id"] == run_id
         assert Path(completed["report_path"]).read_text(encoding="utf-8") == run_id
-    assert finished == [{"last_run_id": f"iteration-{index}", "healthy": True} for index in range(1, 4)]
-    assert sleeps == [0.25]
+    assert finished == [(lease, {"last_run_id": f"iteration-{index}", "healthy": True}) for index in range(1, 4)]
+    assert faults == {"rename", "cleanup", "mirror_clear"}
+    assert sleeps == [0.25] * 3
     assert skipped_timestamps == [staging / "artifacts/.fsq/runs/windows/iteration-1"]
     assert state_file.read_text(encoding="utf-8") == "verified host lease"
     assert any(host == staging / "artifacts" and writable for host, _, writable in shares)
@@ -147,6 +164,8 @@ def test_attached_runs_keep_separate_reports_and_do_not_share_ownership_file(mon
         ("nested_mkdir", "artifact_copy", "run_artifacts", None, "mirror"),
         ("host_root", "artifact_install", "host_run_store", None, "mirror"),
         ("rename", "artifact_install", "run_artifacts", "stop", "path"),
+        ("rename", "artifact_install", "run_artifacts", None, "mirror"),
+        ("cleanup", "artifact_install", "run_artifacts", None, "mirror"),
         ("journal_unlink", "journal_unlink", "publication_journal", None, "mirror"),
         ("mirror_clear", "mirror_clear", "artifact_mirror", None, "mirror"),
         ("mirror_clear", "mirror_clear", "artifact_mirror", None, "mismatch"),
@@ -183,6 +202,7 @@ def test_attached_finalization_reports_only_safe_primary_and_secondary_facts(tmp
     journal = staging / ".artifact-publication.json"
     mirror = staging / "artifacts"
     injections = []
+    sleeps = []
     collected = False
     copy_started = False
 
@@ -234,7 +254,7 @@ def test_attached_finalization_reports_only_safe_primary_and_secondary_facts(tmp
         original_copy(source, destination, *args)
 
     def rename(path, destination):
-        if fault == "rename" and path.name == "artifact":
+        if fault == "rename" and path.name == "artifact" and running:
             fail_io()
         return original_rename(path, destination)
 
@@ -251,6 +271,8 @@ def test_attached_finalization_reports_only_safe_primary_and_secondary_facts(tmp
 
     def cleanup(directory):
         original_cleanup(directory)
+        if fault == "cleanup" and running:
+            fail_io()
         if (finish_failure == "temporary_cleanup" and running) or (finish_failure == "recovery_cleanup" and not running):
             fail_io(secondary=True)
 
@@ -288,6 +310,8 @@ def test_attached_finalization_reports_only_safe_primary_and_secondary_facts(tmp
     monkeypatch.setattr(Path, "rename", rename)
     monkeypatch.setattr(Path, "unlink", unlink)
     monkeypatch.setattr(artifacts, "clear_artifact_mirror", clear)
+    monkeypatch.setattr(artifacts, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(artifacts, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
     monkeypatch.setattr(artifacts.tempfile.TemporaryDirectory, "cleanup", cleanup)
     monkeypatch.setattr(artifacts.os, "scandir", scandir)
     monkeypatch.setattr(artifacts.os, "mkdir", mkdir)
@@ -321,11 +345,13 @@ def test_attached_finalization_reports_only_safe_primary_and_secondary_facts(tmp
     assert details["winerror"] == 5
     assert details.get("run_id") == (successful_run_id if id_source == "mirror" else None)
     assert not any(token in outcome.output for token in ("private", "arbitrary-filename", sandbox_id, historical_id))
+    retries = fault in {"rename", "cleanup"} or finish_failure in {"temporary_cleanup", "recovery_cleanup"}
+    assert sleeps == ([0.25] * 8 if retries else [])
     if finish_failure in {"recovery", "recovery_cleanup"}:
         recovery_operation = "artifact_copy" if finish_failure == "recovery" else "artifact_install"
         assert details["finish_failure"] == {"stage": "cleanup", "operation": recovery_operation, "path_category": "run_artifacts", "errno": 13, "winerror": 33, "exception_type": "PermissionError"}
         assert "temporary_cleanup_failure" not in details
-        assert injections == [True, False]
+        assert injections == [True, *([False] * (9 if finish_failure == "recovery_cleanup" else 1))]
         assert not running
         assert journal.is_file()
         assert (mirror / evidence).is_file()
@@ -333,6 +359,7 @@ def test_attached_finalization_reports_only_safe_primary_and_secondary_facts(tmp
             assert (host_root / evidence).read_text(encoding="utf-8") == "private payload"
     elif finish_failure == "stop":
         assert details["finish_failure"]["stage"] == "stop"
+        assert injections == [True] * 9
         assert running
         assert journal.is_file()
         assert (mirror / evidence).is_file()
@@ -344,6 +371,9 @@ def test_attached_finalization_reports_only_safe_primary_and_secondary_facts(tmp
         assert "finish_failure" not in details
         assert not running
         assert not staging.exists()
+        if fault in {"rename", "cleanup"}:
+            assert injections == [True] * 9
+            assert (host_root / evidence).read_text(encoding="utf-8") == "private payload"
 
 
 def test_cli_wsb_opt_in_excludes_other_callers(monkeypatch, tmp_path):

@@ -97,6 +97,156 @@ def test_failed_publication_retains_run_and_descriptor_for_recovery(tmp_path):
     assert (host / run / "evidence").read_bytes() == b"evidence"
 
 
+@pytest.fixture
+def pending_run_artifact(tmp_path):
+    lease = tmp_path / "lease"
+    mirror = lease / "mirror"
+    journal = lease / ".artifact-publication.json"
+    host = tmp_path / "host"
+    evidence = Path(".fsq/runs/windows/run-id/evidence")
+    mirror.mkdir(parents=True)
+    artifacts.record_artifacts(lease, mirror, host)
+    (mirror / evidence).parent.mkdir(parents=True)
+    (mirror / evidence).write_bytes(b"evidence")
+    return lease, mirror, journal, host, evidence
+
+
+@pytest.mark.parametrize("operation", ["rename", "cleanup"])
+@pytest.mark.parametrize("platform, winerror, retry", [("win32", 5, True), ("win32", 32, True), ("win32", 33, True), ("win32", 65, False), ("win32", None, False), ("linux", 5, False)])
+def test_harvest_only_retries_transient_windows_install_errors(pending_run_artifact, monkeypatch, operation, platform, winerror, retry):
+    lease, mirror, journal, host, evidence = pending_run_artifact
+    error = PermissionError(13, "private exception", str(host / evidence))
+    error.winerror = winerror
+    original_rename, original_rmtree = Path.rename, artifacts.shutil.rmtree
+    sleeps = []
+
+    def fail_before_retry():
+        assert journal.is_file()
+        if not sleeps:
+            raise error
+
+    def rename(path, target):
+        if target == (host / evidence).parent:
+            fail_before_retry()
+        return original_rename(path, target)
+
+    def rmtree(path, *args, **kwargs):
+        if Path(path).parent == host / ".fsq/runs/windows":
+            fail_before_retry()
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(artifacts, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+    if operation == "rename":
+        monkeypatch.setattr(Path, "rename", rename)
+    else:
+        monkeypatch.setattr(artifacts.shutil, "rmtree", rmtree)
+
+    if retry:
+        artifacts.harvest_artifacts(lease)
+        assert sleeps == [0.25]
+        assert (host / evidence).read_bytes() == b"evidence"
+        assert not list((host / ".fsq/runs/windows").glob(".wsb-publication-*"))
+        assert not journal.exists()
+        assert not list(mirror.iterdir())
+    else:
+        with pytest.raises(PermissionError) as failure:
+            artifacts.harvest_artifacts(lease)
+        assert failure.value is error
+        assert not sleeps
+        assert journal.is_file()
+        assert (mirror / evidence).read_bytes() == b"evidence"
+        assert (host / evidence).is_file() == (operation == "cleanup")
+
+
+def test_harvest_does_not_accept_inaccessible_publication_as_removed(pending_run_artifact, monkeypatch):
+    lease, mirror, journal, host, evidence = pending_run_artifact
+    original_rmtree, original_exists = artifacts.shutil.rmtree, os.path.exists
+    blocked = None
+    sleeps = []
+    error = PermissionError(13, "private cleanup failure")
+    error.winerror = 5
+
+    def rmtree(path, *args, **kwargs):
+        nonlocal blocked
+        if Path(path).parent == host / ".fsq/runs/windows":
+            assert journal.is_file()
+            blocked = os.fspath(path)
+            raise error
+        return original_rmtree(path, *args, **kwargs)
+
+    def exists(path):
+        # TemporaryDirectory's retry probe can report false for an inaccessible directory.
+        return False if path == blocked else original_exists(path)
+
+    monkeypatch.setattr(artifacts.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(os.path, "exists", exists)
+    monkeypatch.setattr(artifacts, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(artifacts, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+
+    with pytest.raises(PermissionError) as failure:
+        artifacts.harvest_artifacts(lease)
+    assert failure.value is error
+    assert sleeps == [0.25] * 8
+    assert journal.is_file()
+    assert (mirror / evidence).read_bytes() == (host / evidence).read_bytes() == b"evidence"
+
+
+@pytest.mark.parametrize("appears_during", ["rename", "sleep"])
+@pytest.mark.parametrize("existing_bytes", [b"evidence", b"different bytes", pytest.param(None, id="redirected")])
+def test_harvest_rechecks_target_before_retrying_rename(pending_run_artifact, tmp_path, monkeypatch, appears_during, existing_bytes):
+    lease, mirror, journal, host, evidence = pending_run_artifact
+    target_dir = (host / evidence).parent
+    outside = tmp_path / "outside"
+    if existing_bytes is None:
+        outside.mkdir()
+        (outside / evidence.name).write_bytes(b"outside evidence")
+    original_rename = Path.rename
+    sleeps = []
+
+    def create_target():
+        if existing_bytes is None:
+            _link(target_dir, outside)
+        else:
+            target_dir.mkdir()
+            (host / evidence).write_bytes(existing_bytes)
+
+    def rename(path, target):
+        if target == target_dir:
+            assert not target.exists(), "must not rename over an existing target"
+            if appears_during == "rename":
+                create_target()
+            error = PermissionError(13, "private exception", str(target))
+            error.winerror = 5
+            raise error
+        return original_rename(path, target)
+
+    def sleep(delay):
+        sleeps.append(delay)
+        create_target()
+
+    monkeypatch.setattr(artifacts, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(artifacts, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleep))
+    monkeypatch.setattr(Path, "rename", rename)
+
+    if existing_bytes == b"evidence":
+        artifacts.harvest_artifacts(lease)
+        assert not journal.exists()
+        assert not list(mirror.iterdir())
+    else:
+        error_type, match = (OSError, "Redirected Windows Sandbox artifact path") if existing_bytes is None else (FileExistsError, "artifact identity")
+        with pytest.raises(error_type, match=match):
+            artifacts.harvest_artifacts(lease)
+        assert journal.is_file()
+        assert (mirror / evidence).read_bytes() == b"evidence"
+    if existing_bytes is None:
+        assert target_dir.is_symlink()
+        assert (outside / evidence.name).read_bytes() == b"outside evidence"
+    else:
+        assert (host / evidence).read_bytes() == existing_bytes
+    assert sleeps == ([0.25] if appears_during == "sleep" else [])
+
+
 def test_harvest_never_publishes_files_outside_run_and_suite_trees(tmp_path):
     lease = tmp_path / "lease"
     mirror = lease / "mirror"

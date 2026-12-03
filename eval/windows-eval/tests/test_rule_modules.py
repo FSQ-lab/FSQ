@@ -152,6 +152,58 @@ def test_pid_cleanup_uses_verified_ID_never_name(monkeypatch):
         stop_vlc(["Stop-Process", "-Name", "vlc"], lambda: None)
 
 
+@pytest.mark.parametrize("command", ["taskkill /IM chrome.exe /F", " TASKKILL /im CHROME.EXE /f "])
+def test_reference_chrome_stop_uses_verified_guest_cleanup(tmp_path, monkeypatch, command):
+    cleanup = mock.Mock()
+    cleanup.close.return_value = [{"pid": 42, "created": 100, "image": r"C:\Program Files\Google\Chrome\Application\chrome.exe"}]
+    factory = mock.Mock(return_value=cleanup)
+    monkeypatch.setattr("native_rules.require_guest", lambda: None)
+    monkeypatch.setattr("session_reset.GuestProcesses", factory)
+    run = mock.Mock(side_effect=AssertionError("Must not execute the process-name command"))
+    monkeypatch.setattr("native_rules.subprocess.run", run)
+    result = NativeEnvironment(tmp_path / "cache").command(command, shell=True)
+    factory.assert_called_once_with("chrome")
+    cleanup.close.assert_called_once_with()
+    run.assert_not_called()
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["verified_process_cleanup"] == cleanup.close.return_value
+
+
+def test_reference_chrome_stop_does_not_hide_unverified_pid_failure(tmp_path, monkeypatch):
+    from session_reset import ResetFailure
+
+    cleanup = mock.Mock()
+    cleanup.close.side_effect = ResetFailure("guest_PID_identity_changed")
+    monkeypatch.setattr("native_rules.require_guest", lambda: None)
+    monkeypatch.setattr("session_reset.GuestProcesses", mock.Mock(return_value=cleanup))
+    monkeypatch.setattr("native_rules.subprocess.run", mock.Mock(side_effect=AssertionError("Must not execute the process-name command")))
+    with pytest.raises(ResetFailure, match="guest_PID_identity_changed"):
+        NativeEnvironment(tmp_path / "cache").command("taskkill /IM chrome.exe /F", shell=True)
+
+
+@pytest.mark.parametrize("command", ["taskkill /IM notepad.exe /F", "taskkill /IM chrome.exe", "taskkill /IM chrome.exe /F & echo extra", ["taskkill", "/IM", "chrome.exe", "/F"]])
+def test_unrecognized_taskkill_commands_are_not_executed(tmp_path, monkeypatch, command):
+    monkeypatch.setattr("native_rules.require_guest", lambda: None)
+    run = mock.Mock(side_effect=AssertionError("Must not execute unverified taskkill"))
+    monkeypatch.setattr("native_rules.subprocess.run", run)
+    with pytest.raises(BlockedRule, match="unverified_taskkill_not_supported"):
+        NativeEnvironment(tmp_path / "cache").command(command, shell=True)
+    run.assert_not_called()
+
+
+def test_reference_chrome_stop_checks_guest_guard_before_cleanup(tmp_path, monkeypatch):
+    guard = mock.Mock(side_effect=BlockedRule("guest_required"))
+    factory = mock.Mock()
+    run = mock.Mock(side_effect=AssertionError("Must not execute a real system command"))
+    monkeypatch.setattr("native_rules.require_guest", guard)
+    monkeypatch.setattr("session_reset.GuestProcesses", factory)
+    monkeypatch.setattr("native_rules.subprocess.run", run)
+    with pytest.raises(BlockedRule, match="guest_required"):
+        NativeEnvironment(tmp_path / "cache").command("taskkill /IM chrome.exe /F", shell=True)
+    factory.assert_not_called()
+    run.assert_not_called()
+
+
 def test_paint_reference_heuristic_and_missing_result(tmp_path, generic):
     from image_rules import get
 

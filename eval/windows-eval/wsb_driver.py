@@ -26,8 +26,13 @@ def contained_output(root: Path, output: Path) -> Path:
     return output
 
 
-def fsq_command(python: str, instruction: str) -> list[str]:
-    return [python, "-m", "fsq_agent.cli", "--output", "json", "--non-interactive", "quick-test", "run", "--platform", "windows", "--goal", instruction]
+def fsq_command(python: str, instruction: str, *, launch_args: list[str] | None = None) -> list[str]:
+    command = [python, "-m", "fsq_agent.cli", "--output", "json", "--non-interactive", "quick-test", "run", "--platform", "windows", "--goal", instruction]
+    if launch_args is not None:
+        if not isinstance(launch_args, list) or any(not isinstance(token, str) or "\0" in token for token in launch_args):
+            raise ValueError("Invalid Windows launch argument tokens")
+        command.extend("--launch-arg=" + token for token in launch_args)
+    return command
 
 
 def wsb_run(args: list[str], *, timeout: float = 90) -> Any:

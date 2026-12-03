@@ -145,6 +145,7 @@ def application_html(app):
         + (
             f"<br>会话：{escape(str(row.get('sandbox_id') or '未记录'))}；重置：{escape(str((row.get('reset') or {}).get('status', '未记录')))}"
             f"<br>基线：{escape(str((row.get('reset') or {}).get('baseline_id', '未记录')))}"
+            f"<br>App 清理：{escape(str(row.get('application_cleanup') or '未记录'))}"
         )
         + "</td></tr>"
         for row in app["cases"]

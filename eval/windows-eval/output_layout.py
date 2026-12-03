@@ -14,7 +14,8 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 
-from application_reports import application_html, build_application_reports
+from application_reports import application_html, application_summary, build_application_reports
+from goal_context import CHROME_OVERRIDES
 
 CASE_NAMES = {
     "366de66e-cbae-4d72-b042-26390db2b145-WOS": "Notepad：保存 draft.txt",
@@ -38,6 +39,11 @@ RESULT_FIELDS = {
     "reset",
     "attempted",
     "debug_state_preserved",
+    "application_lifecycle",
+    "application_cleanup",
+    "profile_data_preserved",
+    "launch_context",
+    "execution_progress",
 }
 
 
@@ -116,8 +122,74 @@ def save_report(directory, report):
     return compact
 
 
+def chrome_debug_summary(output):
+    ledger_path = output / "chrome-single-reruns.json"
+    if not ledger_path.is_file():
+        return None
+    ledger = read_json(ledger_path)
+    expected = {task_id: entry["source_sha256"] for task_id, entry in read_json(CHROME_OVERRIDES)["cases"].items()}
+    if ledger.get("kind") != "latest_independent_debug_reruns" or ledger.get("not_a_formal_benchmark_mean") is not True or ledger.get("total_cases") != len(expected):
+        raise ValueError("Chrome debug ledger has an incompatible result scope")
+    if not (output / "chrome-single-reruns.html").is_file():
+        raise ValueError("Chrome debug detail page is missing")
+    limitations = ledger.get("limitations", [])
+    if not isinstance(limitations, list) or any(not isinstance(item, str) for item in limitations):
+        raise ValueError("Chrome debug limitations must be a string list")
+    cases = []
+    seen = set()
+    for item in ledger["cases"]:
+        task_id = item["id"]
+        if task_id in seen or task_id not in expected:
+            raise ValueError("Chrome debug ledger contains a duplicate or unknown case")
+        seen.add(task_id)
+        relative = Path(item["report"])
+        if relative.is_absolute() or ".." in relative.parts or relative.parts[:2] != ("archive", "debug"):
+            raise ValueError("Chrome debug result path must remain in the debug archive")
+        path = output / relative
+        if path.is_symlink() or not path.resolve().is_relative_to((output / "archive" / "debug").resolve()) or not path.is_file():
+            raise ValueError("Chrome debug result path is unavailable or unsafe")
+        details = read_json(path)
+        if details.get("domain") != "chrome" or any(details.get(key) != item.get(key) for key in ("id", "status", "score", "fsq_exit_code")):
+            raise ValueError("Chrome debug ledger differs from its referenced result")
+        digest = details.get("case_sha256")
+        if not isinstance(digest, str) or digest.lower() != expected[task_id].lower() or details.get("session_mode") != "per_app_debug_preserve/v1":
+            raise ValueError("Chrome debug result has a different case definition or execution mode")
+        score = details["score"]
+        if (details["status"] == "scored") != (score is not None) or score is not None and (not isinstance(score, (int, float)) or not math.isfinite(float(score)) or not 0 <= score <= 1):
+            raise ValueError("Chrome debug result has an invalid score")
+        context = details.get("goal_context")
+        row = {key: details[key] for key in ("domain", "id", "status", "score", "case_sha256", "session_mode")}
+        row.update(
+            attempted=True,
+            source_report=relative.as_posix(),
+            fsq_exit_code=details.get("fsq_exit_code"),
+            applications=details.get("applications", []),
+            goal_context=context,
+            execution_goal_policy=context["policy"] if isinstance(context, dict) and context.get("policy") else "original_instruction/v1",
+            errors=details.get("errors", []),
+        )
+        cases.append(row)
+    app = application_summary("chrome", expected, cases)
+    scores = [row["score"] for row in cases if row["status"] == "scored"]
+    app.update(
+        scope=ledger["kind"],
+        report="chrome-single-reruns.html",
+        ledger="chrome-single-reruns.json",
+        updated_at=ledger.get("updated_at"),
+        score_sum=sum(scores),
+        partial_score_cases=sum(0 < score < 1 for score in scores),
+        zero_score_cases=sum(score == 0 for score in scores),
+        mean_scored_cases=None,
+        full_app_mean=None,
+        limitations=limitations,
+    )
+    app["brief"] = f"Chrome 调试复测：已尝试 {app['processed_cases']}/{app['total_cases']}，已评分 {app['scored_cases']}，未评分 {app['unscored_cases']}；累计 {app['score_sum']:.4f} 分。"
+    return app
+
+
 def update_index(output):
     output.mkdir(parents=True, exist_ok=True)
+    chrome_debug = chrome_debug_summary(output)
     latest = {}
     runs = []
     full_count = None
@@ -165,6 +237,7 @@ def update_index(output):
             entry["session_mode"] = full_result.get("session_mode", "per_case_sandbox/v1")
             entry["reset"] = full_result.get("reset")
             entry["sandbox_id"] = full_result.get("sandbox_id")
+            entry["application_cleanup"] = full_result.get("application_cleanup", "not_recorded")
             entry["text_evidence"] = []
             entry["fsq_evidence"] = []
             for item in full_result.get("fsq_evidence", {}).get("files", []):
@@ -193,6 +266,7 @@ def update_index(output):
         raise ValueError("Invalid score in saved run")
     summary = {
         "scope": "latest_recorded_case_results",
+        "score_scope": "formal_runs_only",
         "full_manifest_cases": full_count,
         "recorded_cases": len(cases),
         "scored_cases": len(scored),
@@ -203,6 +277,7 @@ def update_index(output):
         else None,
         "source_runs_recorded_separately": len({row["source_report"] for row in cases}) > 1,
         "cases": cases,
+        "debug_applications": [chrome_debug] if chrome_debug is not None else [],
     }
     summary["applications"] = []
     for app in build_application_reports(expected_apps, cases):
@@ -231,27 +306,47 @@ def update_index(output):
         )
     history = "".join(f'<li><a href="{escape(run["report"], quote=True)}">{escape(run["directory"])}</a> — {escape(STATE_NAMES.get(run["state"], run["state"]))}</li>' for run in reversed(runs))
     app_rows = []
+    display_apps = []
+    debug_displayed = False
     for app in summary["applications"]:
+        if chrome_debug is not None and app["domain"] == "chrome" and not app["processed_cases"]:
+            display_apps.append((chrome_debug, "调试复测（非隔离）"))
+            debug_displayed = True
+        else:
+            display_apps.append((app, "正式运行"))
+    if chrome_debug is not None and not debug_displayed:
+        display_apps.append((chrome_debug, "调试复测（非隔离）"))
+    for app, scope in display_apps:
         link = f'<a href="{escape(app["report"], quote=True)}">应用评测结果</a>' if app.get("report") else "尚未运行"
         state = "已完成" if app["complete"] else "已结束（存在未评分）" if app["all_cases_processed"] else "未开始" if app["state"] == "not_started" else "未完成"
         total = app["total_cases"] if app["total_cases"] is not None else "未知"
         app_rows.append(
-            f"<tr><td>{escape(app['name'])}</td><td>{escape(app['version_display'])}</td><td>{state}</td><td>{app['processed_cases']}/{total}</td>"
+            f"<tr><td>{escape(app['name'])}</td><td>{scope}</td><td>{escape(app['version_display'])}</td><td>{state}</td><td>{app['processed_cases']}/{total}</td>"
             f"<td>{app['full_score_cases']}</td><td>{app['unscored_cases']}</td><td>{link}</td></tr>"
         )
+    debug_html = ""
+    if chrome_debug is not None:
+        notes = "".join(f"<li>{escape(note)}</li>" for note in chrome_debug["limitations"])
+        debug_html = f"""<h2 id="chrome-debug-results">Google Chrome：逐条调试复测</h2>
+<p>{escape(chrome_debug["brief"])}</p>
+<p>满分 {chrome_debug["full_score_cases"]}，部分得分 {chrome_debug["partial_score_cases"]}，0 分 {chrome_debug["zero_score_cases"]}，未评分 {chrome_debug["unscored_cases"]}。
+未评分不算 0 分；复用 Sandbox/profile 且未恢复基线，不计入正式均值或全量通过率。</p>
+<p><a href="chrome-single-reruns.html">Chrome 逐条结果、报告及证据</a> · <a href="chrome-single-reruns.json">Chrome 调试汇总 JSON</a></p>
+<ul>{notes}</ul>"""
     html = f"""<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><title>Windows 评测结果</title>
 <style>body{{font:16px system-ui;max-width:1100px;margin:36px auto;padding:0 20px;color:#222}}
 table{{border-collapse:collapse;width:100%}}th,td{{text-align:left;padding:12px;border-bottom:1px solid #ddd}}
 .pass{{color:#087a35;font-weight:bold}}.other{{color:#985300}}a{{color:#1659ad}}small{{color:#555}}</style>
 <h1>Windows 评测结果</h1>
-<p>已记录 {len(cases)} 项 / 全量 {full_count if full_count is not None else "未知"} 项，已评分 {len(scored)} 项。
+<p>正式运行已记录 {len(cases)} 项 / 全量 {full_count if full_count is not None else "未知"} 项，已评分 {len(scored)} 项。
 当前已评分部分平均分：{summary["mean_scored_cases"] if scores else "暂无"}。这不是全量通过率。</p>
 <p><a href="summary.json">评分汇总 JSON</a> · <a href="latest.json">最新运行位置</a> · <a href="archive/">历史预检、失败和部署检查</a></p>
 <h2>按应用汇总</h2>
-<table><thead><tr><th>应用</th><th>实际版本</th><th>状态</th><th>已处理 case</th><th>满分 case</th><th>未评分 case</th><th>结果链接</th></tr></thead>
-<tbody>{"".join(app_rows) or '<tr><td colspan="7">暂无应用结果。</td></tr>'}</tbody></table>
-<h2>最新 case 结果</h2>
+<table><thead><tr><th>应用</th><th>结果口径</th><th>实际版本</th><th>状态</th><th>已处理 case</th><th>满分 case</th><th>未评分 case</th><th>结果链接</th></tr></thead>
+<tbody>{"".join(app_rows) or '<tr><td colspan="8">暂无应用结果。</td></tr>'}</tbody></table>
+{debug_html}
+<h2>正式运行：最新 case 结果</h2>
 <table><thead><tr><th>应用 / 任务</th><th>独立评分</th><th>FSQ exit</th><th>状态</th><th>运行报告</th><th>文本证据</th></tr></thead>
 <tbody>{"".join(rows) or '<tr><td colspan="6">还没有正式运行结果。预检不算评测。</td></tr>'}</tbody></table>
 <p><small>现有 Notepad 历史记录没有截图，只有评分和文本证据。完整源码指纹及原始 case 清单保存在每个 run 的 manifest.json。</small></p>

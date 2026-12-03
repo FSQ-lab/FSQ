@@ -3,9 +3,11 @@
 
 import json
 import sys
+from pathlib import PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
+
 from session_reset import DEBUG_MODE, RESET_MODE, RESTART_MODE, GuestProcesses
 from wsb_driver import SandboxSession
 
@@ -53,7 +55,7 @@ def test_debug_cleanup_stops_verified_helpers_but_not_target_app(monkeypatch):
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_debug_controller_preserves_app_files_profile_and_final_fsq_home(tmp_path, monkeypatch, failed):
+def test_debug_controller_closes_app_but_preserves_profile_and_final_fsq_home(tmp_path, monkeypatch, failed):
     import guest_runner as guest
 
     home = tmp_path / "guest"
@@ -74,8 +76,8 @@ def test_debug_controller_preserves_app_files_profile_and_final_fsq_home(tmp_pat
             pass
 
         def close(self, *, preserve_apps=False):
-            assert preserve_apps, "Debug mode must not close the app"
-            calls.append("helper_cleanup")
+            assert not preserve_apps, "Every completed case must close its application"
+            calls.append("app_and_helper_cleanup")
             return []
 
     def no_baseline(*args):
@@ -117,7 +119,20 @@ def test_debug_controller_preserves_app_files_profile_and_final_fsq_home(tmp_pat
     assert terminal["status"] == ("stopped" if failed else "completed")
     result = json.loads((exchange / last / "result.json").read_bytes())
     assert result["reset"]["status"] == "not_requested"
-    assert result["debug_state_preserved"] is True
+    assert result["debug_state_preserved"] is False
+    assert result["profile_data_preserved"] is True
+    assert result["application_cleanup"] == "closed_verified_app_and_helpers"
+    assert result["execution_progress"]["phase"] == "finished"
+    status = json.loads((exchange / last / "case-status.json").read_bytes())
+    assert status == result["execution_progress"]
+    assert [(row["phase"], row["status"]) for row in status["history"]][-3:] == [
+        ("cleanup", "running"),
+        ("cleanup", "completed"),
+        ("finished", "completed"),
+    ]
+    assert calls.index(last) < max(index for index, call in enumerate(calls) if call == "app_and_helper_cleanup")
+    if not failed:
+        assert calls.index("first") < calls.index("app_and_helper_cleanup") < calls.index("second")
     if failed:
         assert terminal["reason"] == "debug_failure_preserved"
         assert not (exchange / "second/result.json").exists()
@@ -187,6 +202,17 @@ def test_retention_rejects_multi_app_before_starting_any_guest():
         driver.validate_execution(SimpleNamespace(), {}, {"selected": [{"domain": "notepad"}, {"domain": "chrome"}]})
 
 
+@pytest.mark.parametrize("options,expected", [([], 1200), (["--fsq-timeout", "1500"], 1500)])
+def test_cli_fsq_timeout_default_and_explicit_override(monkeypatch, options, expected):
+    import run as driver
+
+    monkeypatch.setattr(sys, "argv", ["run.py", *options])
+    args = driver.arguments()
+    assert args.fsq_timeout == expected
+    assert args.session_timeout == 1800
+    assert args.session_timeout > args.fsq_timeout
+
+
 def test_cli_rejects_conflicting_reset_modes(monkeypatch):
     import run as driver
 
@@ -246,3 +272,98 @@ def test_unconfirmed_controller_shutdown_requests_safe_close(tmp_path, monkeypat
     assert policies == [False]
     lifecycle = json.loads((tmp_path / "session/lifecycle.json").read_bytes())
     assert lifecycle["forced_close_reason"] == "guest_controller_exit_unconfirmed"
+
+
+@pytest.mark.parametrize("outcome", ["passed", "failed", "exception", "cleanup_failure"])
+@pytest.mark.parametrize("domain", ["chrome", "libreoffice_calc"])
+def test_retained_case_closes_apps_after_case_evidence_and_keeps_profile(tmp_path, monkeypatch, outcome, domain):
+    import guest_runner as guest
+
+    home = tmp_path / "home"
+    home.mkdir()
+    exchange = tmp_path / "exchange"
+    exchange.mkdir()
+    profile = home / "waa-chrome-profile"
+    profile.mkdir()
+    (profile / "settings").write_text("keep this")
+    (home / ".fsq").mkdir()
+    (home / ".fsq" / "old-state").write_text("previous")
+    calls = []
+
+    class Processes:
+        def __init__(self, domain):
+            assert domain in {"chrome", "libreoffice_calc"}
+
+        def close(self, *, preserve_apps=False):
+            assert preserve_apps is False
+            calls.append("close_app_and_helpers")
+            if outcome == "cleanup_failure":
+                raise RuntimeError("injected cleanup failure")
+            return [{"pid": 42, "image": "fixture"}]
+
+    def run_case(spec, **kwargs):
+        assert kwargs == ({"retained": True} if domain == "libreoffice_calc" else {})
+        assert not (home / ".fsq").exists()
+        calls.append("execute")
+        (exchange / "evidence").write_text("exported before cleanup")
+        calls.append("score_and_export")
+        if outcome == "exception":
+            raise RuntimeError("injected case failure")
+        return {"status": "scored", "score": 0 if outcome == "failed" else 1}
+
+    monkeypatch.setattr(guest.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("No real subprocesses in lifecycle tests"))
+    monkeypatch.setattr(guest, "HOME", home)
+    monkeypatch.setattr(guest, "EXCHANGE", exchange)
+    monkeypatch.setattr(guest, "SCRATCH", home / "unused")
+    monkeypatch.setattr(guest, "require_guest", lambda: None)
+    monkeypatch.setattr(guest, "configure_runtime", lambda _: None)
+    monkeypatch.setattr(guest, "validate_case_entry", lambda *args, **kwargs: {})
+    spec = {"domain": domain, "case_id": "one", "case_sha256": "expected", "sandbox_id": "owned", "fsq_sources": {}}
+    result = guest.run_retained_case(spec, exchange, case_runner=run_case, processes_factory=Processes, application_probe=lambda _: {"application": domain, "version": "fixture"})
+    assert calls == ["execute", "score_and_export", "close_app_and_helpers"]
+    assert (exchange / "evidence").read_text() == "exported before cleanup"
+    assert (profile / "settings").read_text() == "keep this"
+    assert result["sandbox_id"] == "owned"
+    assert result["profile_data_preserved"] is True
+    assert (guest.Path(result["scratch"]) / "previous-fsq-user-state" / "old-state").read_text() == "previous"
+    assert json.loads((exchange / "result.json").read_bytes()) == result
+    if outcome == "cleanup_failure":
+        assert result["application_cleanup"] == "failed"
+        assert result["status"] == "blocked_guest" and result["score"] is None
+    else:
+        assert result["application_cleanup"] == "closed_verified_app_and_helpers"
+        assert result["debug_state_preserved"] is False
+        assert result["score"] == (None if outcome == "exception" else 0 if outcome == "failed" else 1)
+
+
+def test_retained_cli_dispatches_to_shared_case_runner(monkeypatch):
+    import guest_runner as guest
+
+    calls = []
+    path = r"C:\waa_eval_case_deadbeef\request.json"
+
+    class RequestPath(PureWindowsPath):
+        def read_bytes(self):
+            return b'{"fixture":true}'
+
+    monkeypatch.setattr(guest, "require_guest", lambda: None)
+    monkeypatch.setattr(guest, "Path", RequestPath)
+    monkeypatch.setattr(guest, "run_retained_case", lambda spec, exchange: calls.append((spec, str(exchange))))
+    monkeypatch.setattr(sys, "argv", ["guest_runner.py", "--retained-case", "--request", path])
+    guest.main()
+    assert calls == [({"fixture": True}, r"C:\waa_eval_case_deadbeef")]
+
+
+@pytest.mark.parametrize("path", [r"C:\Users\guest\request.json", r"C:\waa_eval_case_deadbeef\other.json", r"C:\waa_eval_case_bad\request.json"])
+def test_retained_cli_rejects_non_owned_exchange_before_reading(monkeypatch, path):
+    import guest_runner as guest
+
+    class RequestPath(PureWindowsPath):
+        def read_bytes(self):
+            pytest.fail("Unsafe request must not be read")
+
+    monkeypatch.setattr(guest, "require_guest", lambda: None)
+    monkeypatch.setattr(guest, "Path", RequestPath)
+    monkeypatch.setattr(sys, "argv", ["guest_runner.py", "--retained-case", "--request", path])
+    with pytest.raises(ValueError, match="mapped retained-case exchange"):
+        guest.main()

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from subprocess import list2cmdline
 from typing import TYPE_CHECKING, get_args
 
 from fsq_agent.ai_services import build_quick_test_intent_analyzer, validate_quick_test_web_url
@@ -229,6 +230,9 @@ def _selected_candidates(inventory: Sequence[ApplicationCandidate], candidate_id
 
 
 def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Callable[[], None] | None = None) -> QuickTestPrepareResult:
+    # Frozen models can still contain mutable lists: validate and detach before any work.
+    request = QuickTestPrepareRequest.model_validate(request)
+    launch_args = list(request.launch_args or [])
     cancel = check_cancelled or (lambda: None)
     cancel()
     address = None
@@ -427,7 +431,9 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
             raise _error("application_missing", target_name=intent.target_name, reason=intent.explanation or "missing_application")
 
     cancel()
-    _bind_target(settings, target, effective_target_id)
+    if isinstance(target, WindowsWorkspaceTarget):
+        target = target.model_copy(update={"launch_args": _encode_windows_launch_args(launch_args)})
+    _bind_target(settings, target, effective_target_id, launch_args)
     try:
         validate_runtime_settings(settings)
         available, _, _ = runtime.check_target_availability(settings)
@@ -442,7 +448,7 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
     elif request.platform == "ios":
         for field in _IOS_SIGNING_FIELDS:
             setattr(frozen.harness.ios, field, None)
-    _bind_target(frozen, target, effective_target_id)
+    _bind_target(frozen, target, effective_target_id, launch_args)
     if request.platform == "web":
         frozen.harness.web.base_url = address
     cancel()
@@ -459,7 +465,19 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
     )
 
 
-def _bind_target(settings, target, target_id):
+def _encode_windows_launch_args(args: list[str]) -> str:
+    encoded = []
+    for token in args:
+        value = list2cmdline([token])
+        # Config also recognizes non-ASCII/newline whitespace. Quote those tokens
+        # using the same Windows escaping, including doubled trailing backslashes.
+        if any(char.isspace() for char in token) and not value.startswith('"'):
+            value = '"' + value + "\\" * (len(token) - len(token.rstrip("\\"))) + '"'
+        encoded.append(value)
+    return " ".join(encoded)
+
+
+def _bind_target(settings, target, target_id, launch_args):
     if isinstance(target, AndroidWorkspaceTarget):
         settings.harness.android.app_id = target.app_id
         settings.harness.android.serial = target_id
@@ -476,7 +494,7 @@ def _bind_target(settings, target, target_id):
     else:
         settings.harness.windows.app_path = target.app_path
         settings.harness.windows.window_title_re = target.window_title_re
-        settings.harness.windows.launch_args = []
+        settings.harness.windows.launch_args = list(launch_args)
 
 
 def _check_ios_signing(settings: Settings, goal: str) -> None:

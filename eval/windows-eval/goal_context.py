@@ -32,7 +32,7 @@ APPLICATIONS = {
 }
 
 
-def build_goal_context(config, *, case_sha256=None):
+def build_goal_context(config, *, case_sha256=None, workbook_path=None):
     instruction = config["instruction"]
     related = config.get("related_apps")
     if not isinstance(instruction, str) or not instruction.strip():
@@ -56,6 +56,16 @@ def build_goal_context(config, *, case_sha256=None):
         "original_instruction": instruction,
         "submitted_goal": f"Target application: {application}.\n\n{instruction}",
     }
+    if workbook_path is not None:
+        if application != "LibreOffice Calc" or not isinstance(workbook_path, str) or not workbook_path.strip():
+            raise ValueError("Prepared workbook context requires LibreOffice Calc")
+        prefix = f"The existing workbook is already prepared and open: {workbook_path}. Work in this workbook, not a new blank document. Save changes to the same file in its original format."
+        context.update(
+            policy="related_apps_and_prepared_workbook_prefix/v1",
+            document_path=workbook_path,
+            adapted_instruction=prefix + "\n\n" + instruction,
+            submitted_goal=f"Target application: {application}.\n\n{prefix}\n\n{instruction}",
+        )
     if application == "Google Chrome" and "id" in config:
         contents = CHROME_OVERRIDES.read_bytes()
         overrides = json.loads(contents)
@@ -67,6 +77,13 @@ def build_goal_context(config, *, case_sha256=None):
         if not isinstance(case_sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", case_sha256) or case_sha256.lower() != entry["source_sha256"]:
             raise ValueError("Original Chrome case hash does not match the reviewed override")
         prefix = overrides["instruction_prefix"].format(profile_directory=overrides["profile_directory"])
+        changes = ["instruction.profile_context"]
+        if "instruction_prefix" in entry:
+            case_prefix = entry["instruction_prefix"]
+            if not isinstance(case_prefix, str) or not case_prefix.strip():
+                raise ValueError("Chrome case instruction prefix must be a nonempty string")
+            prefix += "\n\n" + case_prefix
+            changes.append("instruction.website_context")
         adapted = prefix + "\n\n" + instruction
         context.update(
             policy=CHROME_GOAL_POLICY,
@@ -79,7 +96,7 @@ def build_goal_context(config, *, case_sha256=None):
                 "manifest_sha256": hashlib.sha256(contents).hexdigest(),
                 "case_id": config["id"],
                 "source_sha256": case_sha256.lower(),
-                "changes": ["instruction.profile_context"],
+                "changes": changes,
                 "reason": entry["reason"],
             },
         )

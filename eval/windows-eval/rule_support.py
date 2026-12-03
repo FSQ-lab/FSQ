@@ -9,9 +9,10 @@ import importlib
 
 
 class BlockedRule(RuntimeError):
-    def __init__(self, reason, category="implementation"):
+    def __init__(self, reason, category="implementation", *, details=None):
         self.reason = reason
         self.category = category
+        self.details = details
         super().__init__(reason)
 
 

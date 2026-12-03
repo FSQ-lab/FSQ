@@ -461,9 +461,10 @@ def quick_test_context(context: click.Context, platform: str, target_id: str | N
 @click.option("--goal", required=True, help="Natural-language goal and expected outcome to verify.")
 @click.option("--target-id", default=None, help="Exact Android serial, iOS UDID, or Web browser channel.")
 @click.option("--url", default=None, help="Exact HTTP(S) starting address (Web only).")
+@click.option("--launch-arg", multiple=True, help="One Windows launch token; repeat --launch-arg=ARG for option-like values.")
 @click.option("--sandbox", type=SANDBOX_BACKENDS, default=None, help="Run inside an isolated sandbox backend (wsb: --platform windows only).")
 @click.pass_context
-def quick_test_run(context: click.Context, platform: str, goal: str, target_id: str | None, url: str | None, sandbox: str | None) -> None:
+def quick_test_run(context: click.Context, platform: str, goal: str, target_id: str | None, url: str | None, launch_arg: tuple[str, ...], sandbox: str | None) -> None:
     """Execute one standalone Explore goal in the dedicated Quick Test Workspace."""
 
     def progress(event):
@@ -472,6 +473,7 @@ def quick_test_run(context: click.Context, platform: str, goal: str, target_id: 
         elif context.obj["output"] == "human":
             click.echo(event.get("message") or event.get("title") or event.get("phase", ""))
 
+    request = QuickTestPrepareRequest(platform=platform, goal=goal, target_id=target_id, url=url, launch_args=list(launch_arg) if launch_arg else None)
     normalized_sandbox = sandbox.lower() if sandbox is not None else None
     if normalized_sandbox == "wsb":
         try:
@@ -485,6 +487,7 @@ def quick_test_run(context: click.Context, platform: str, goal: str, target_id: 
                     goal=goal,
                     target_id=target_id,
                     url=url,
+                    launch_args=request.launch_args,
                 ),
                 event_callback=progress,
             )
@@ -500,8 +503,6 @@ def quick_test_run(context: click.Context, platform: str, goal: str, target_id: 
             _application_error(context, normalize_application_error(error))
         _emit_sandbox_outcome(context, outcome)
         return
-
-    request = QuickTestPrepareRequest(platform=platform, goal=goal, target_id=target_id, url=url)
 
     def check_cancelled():
         task = asyncio.current_task()

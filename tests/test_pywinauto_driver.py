@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
+import json
 import os
+import subprocess
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any
@@ -1379,6 +1382,76 @@ def pid_free_session(monkeypatch: pytest.MonkeyPatch):
         yield desktop, driver, now, exe
     finally:
         driver.close()
+
+
+@pytest.mark.parametrize("surface", ["driver", "harness", "tool"])
+@pytest.mark.parametrize("with_args", [False, True])
+def test_launch_output_keeps_base_argv_private_through_real_runner_and_tool(pid_free_session, monkeypatch, tmp_path, surface, with_args) -> None:
+    from fsq_agent.adapters.coding_agent._harness_tools import HarnessToolAdapter
+    from fsq_agent.agent_engine import ToolCall
+    from fsq_agent.core import ArtifactStore, EvidenceRecorder
+    from fsq_agent.harnesses._windows import WindowsHarness
+    from fsq_agent.models import ExecutableStep
+
+    desktop, driver, _now, exe = pid_free_session
+    base = ["--new-window", "--profile=private-base-fixture", "", "private path\\", '"private-quoted-fixture"', "private-duplicate-fixture", "private-duplicate-fixture"] if with_args else []
+    extra = ["--step-extra", ""] if with_args else []
+    driver.launch_args = list(base)
+
+    def start(d, _cmd):
+        d.add_window(200, "Demo", handle=701)
+        return d.add_process(exe, pid=200)
+
+    desktop.on_start = start
+    # Fake SDK/OS observations only: launch_app, Harness dispatch, Runner, tool
+    # formatting and durable EvidenceRecorder remain the production methods.
+    png = BytesIO()
+    Image.new("RGB", (4, 4), "teal").save(png, format="PNG")
+    monkeypatch.setattr(driver, "screenshot", png.getvalue)
+    harness = WindowsHarness(driver=driver, artifact_store=ArtifactStore(run_dir=tmp_path))
+    step = ExecutableStep(step_id="launch", kind="action", action_name="launchApp", params={"extra_args": extra})
+    projections = []
+    if surface == "driver":
+        result = driver.launch_app(WindowsLaunchAppParams(extra_args=extra))
+        assert result["status"] == "passed"
+        output = result["output"]
+        projections.append(json.dumps(result))
+    elif surface == "harness":
+        result = harness.invoke_action(step, harness.get_context())
+        assert result.status == "passed"
+        output = result.output
+        projections.append(result.model_dump_json())
+    else:
+        # No RuntimeSecretStore or registered redaction values: arbitrary caller
+        # base tokens must be private by projection, not by secret registration.
+        recorder = EvidenceRecorder(run_id="launch-private", output_dir=tmp_path)
+        adapter = HarnessToolAdapter(harness, run_id="launch-private", platform="windows", evidence_sink=recorder)
+        tool = next(tool for tool in adapter.build_tools() if tool.name == "launch_app")
+        raw = asyncio.run(tool.invoke(ToolCall(name=tool.name, arguments=step.params, call_id="launch-call")))
+        result = json.loads(raw)
+        assert result["status"] == "passed"
+        output = result["result"]["output"]
+        runner_result = adapter.runner.last_step_result
+        assert runner_result is not None
+        invoke = next(phase for phase in runner_result.phase_reports if phase.phase == "invoke")
+        assert invoke.metadata["harness_output"] == output
+        recorder.write_manifest()
+        projections.extend([raw, runner_result.model_dump_json(), recorder.build_bundle().model_dump_json()])
+        projections.extend(event.model_dump_json() for event in adapter.runner.events)
+        projections.append(EvidenceRecorder.recover_bundle(tmp_path).model_dump_json())
+        journal = tmp_path / "evidence-events.jsonl"
+        assert journal.is_file()
+        projections.extend(path.read_text(encoding="utf-8") for path in tmp_path.rglob("*") if path.suffix in {".json", ".jsonl"})
+
+    starts = [event[1] for event in desktop.events if event[0] == "start"]
+    exact_start = starts == [subprocess.list2cmdline([exe, *base, *extra])]
+    assert exact_start, "Process start must retain the exact base-plus-extra argument encoding."
+    base_unchanged = driver.launch_args == base
+    assert base_unchanged, "Launch result projection must not mutate configured arguments."
+    private_values = [value for value in base if value]
+    private_absent = all(value not in text and json.dumps(value)[1:-1] not in text for text in projections for value in private_values)
+    assert private_absent, "Configured base arguments leaked into launch output or durable projections."
+    assert output == {"app_path": exe, "launch_arg_count": len(base) + len(extra), "window_title_re": "Demo"}
 
 
 def test_cleanup_never_closes_unrelated_title_matched_hosted_app(pid_free_session) -> None:

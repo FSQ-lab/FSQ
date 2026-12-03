@@ -41,3 +41,10 @@
   path_candidates:
     - '%SystemRoot%\System32\calc.exe'
   window_title_re: '.*(?:Calculator|计算器).*'
+
+- id: libreoffice-calc
+  name: LibreOffice Calc
+  description: LibreOffice spreadsheet editor for viewing, editing, and saving workbooks.
+  path_candidates:
+    - '%ProgramFiles%\LibreOffice\program\scalc.exe'
+  window_title_re: '.*LibreOffice Calc'

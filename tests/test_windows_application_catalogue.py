@@ -23,7 +23,7 @@ def record(**updates):
 
 def test_bundled_catalogue_is_loadable_without_installed_apps():
     entries = load_windows_application_catalogue()
-    assert [entry.id for entry in entries] == ["edge", "notepad", "chrome", "edge-beta", "edge-canary", "calculator"]
+    assert [entry.id for entry in entries] == ["edge", "notepad", "chrome", "edge-beta", "edge-canary", "calculator", "libreoffice-calc"]
     assert len(entries[0].path_candidates) == 2
     assert "ProgramFiles" in entries[0].path_candidates[0]
     assert "ProgramFiles(x86)" in entries[0].path_candidates[1]
@@ -78,6 +78,18 @@ def test_bundled_calculator_entry():
     assert re.match(entry.window_title_re, "Calculator")
     assert re.match(entry.window_title_re, "计算器")
     assert not re.match(entry.window_title_re, "Untitled - Notepad")
+    assert set(entry.model_dump()) == {"id", "name", "description", "path_candidates", "window_title_re"}
+
+
+def test_bundled_libreoffice_calc_entry():
+    entry = next(entry for entry in load_windows_application_catalogue() if entry.id == "libreoffice-calc")
+    assert entry.name == "LibreOffice Calc"
+    assert "spreadsheet" in entry.description.lower()
+    assert list(entry.path_candidates) == [r"%ProgramFiles%\LibreOffice\program\scalc.exe"]
+    assert entry.window_title_re == ".*LibreOffice Calc"
+    assert re.match(entry.window_title_re, "Customers_New_7digit_Id.xlsx — LibreOffice Calc")
+    assert not re.match(entry.window_title_re, "Document — LibreOffice Writer")
+    assert not re.match(entry.window_title_re, "Customers - Google Chrome")
     assert set(entry.model_dump()) == {"id", "name", "description", "path_candidates", "window_title_re"}
 
 

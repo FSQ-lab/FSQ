@@ -20,6 +20,7 @@ from native_rules import require_guest
 RESET_MODE = "per_app_explicit_baseline/v1"
 DEBUG_MODE = "per_app_debug_preserve/v1"
 RESTART_MODE = "per_case_sandbox/v1"
+APP_LIFECYCLE = "close_after_case/v1"
 
 
 def execution_mode(*, reset=False, restart=False):
@@ -158,6 +159,17 @@ def check_ancestors(path):
     for ancestor in [*reversed(path.parents), path]:
         if os.path.lexists(ancestor) and is_reparse(ancestor):
             raise ResetFailure("reset_ancestor_reparse", details=reparse_evidence(ancestor))
+
+
+def calc_program_files():
+    """Verify the finite installed program directory, never PATH or an override."""
+    directory = Path(os.environ["ProgramFiles"]) / "LibreOffice" / "program"
+    files = [directory / name for name in ("scalc.exe", "soffice.exe", "soffice.bin")]
+    for path in files:
+        check_ancestors(path)
+        if not path.is_file() or path.stat().st_size == 0:
+            raise ResetFailure("calc_program_file_missing", details={"path": str(path)})
+    return files
 
 
 class FileBaseline:
@@ -368,12 +380,17 @@ class GuestProcesses:
         controller = psutil.Process()
         self.excluded = {controller.pid, *(p.pid for p in controller.parents())}
         self.since = controller.create_time()
+        self.calc = domain == "libreoffice_calc"
+        self.office_names = {"scalc.exe", "soffice.exe", "soffice.bin", "swriter.exe", "simpress.exe", "sdraw.exe", "sbase.exe", "smath.exe"}
         applications = {
             "notepad": str(Path(os.environ["SystemRoot"]) / "System32" / "notepad.exe").casefold(),
             "chrome": str(Path(os.environ["ProgramFiles"]) / "Google/Chrome/Application/chrome.exe").casefold(),
             "msedge": str(Path(os.environ["ProgramFiles(x86)"]) / "Microsoft/Edge/Application/msedge.exe").casefold(),
         }
         self.app_images = {applications[domain]} if domain in applications else set()
+        if self.calc:
+            self.since = time.time()
+            self.app_images = {str(path).casefold() for path in calc_program_files()}
         self.other_apps = set(applications.values()) - self.app_images
         self.helper_images = {
             r"c:\waa_python\python.exe",
@@ -384,6 +401,11 @@ class GuestProcesses:
             if re.fullmatch(r"C:\\waa_site_\d+", folder, flags=re.IGNORECASE):
                 self.helper_images.add(str(Path(folder) / "playwright/driver/node.exe").casefold())
         self.names = {Path(image).name for image in self.app_images | self.other_apps | self.helper_images}
+        if self.calc:
+            self.names |= self.office_names
+            # No cleanup authority is acquired until an empty Office preflight.
+            if self.records():
+                raise ResetFailure("preexisting_office_or_helpers")
 
     def records(self):
         require_guest()
@@ -395,6 +417,9 @@ class GuestProcesses:
                 # Avoid querying protected unrelated Windows service tokens.
                 if process.pid in self.excluded or process.name().casefold() not in self.names:
                     continue
+                if self.calc and process.name().casefold() in self.office_names:
+                    if process.username().rsplit("\\", 1)[-1].casefold() != "wdagutilityaccount" or process.exe().casefold() not in self.app_images or process.create_time() < self.since:
+                        raise ResetFailure("office_process_not_owned_fresh_verified")
                 if process.username().rsplit("\\", 1)[-1].casefold() != "wdagutilityaccount":
                     continue
                 image = process.exe().casefold()

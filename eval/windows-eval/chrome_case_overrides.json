@@ -32,7 +32,8 @@
     "82bc8d6a-36eb-4d2d-8801-ef714fb1e55a-wos": {
       "source_sha256": "55e0ace5720b05d2e471047cd1f7d500c2a4864029cfe3ecf8870e7a0deaf45f",
       "task": "Find a Mumbai to Stockholm flight",
-      "reason": "The search must continue in the prepared browser and active-tab/CDP context."
+      "instruction_prefix": "Use the Qatar Airways website already opened by setup to complete the task.",
+      "reason": "The search must continue on the Qatar Airways website opened by the original setup, in the prepared browser and active-tab/CDP context."
     },
     "bb5e4c0d-f964-439c-97b6-bdb9747de3f4-wos": {
       "source_sha256": "b11c98a1b16ed1367b817622168f7a7533dc73fbb2f008abb2f1b255588177a4",

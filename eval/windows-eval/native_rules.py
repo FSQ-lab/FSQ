@@ -385,6 +385,13 @@ class NativeEnvironment:
 
     def command(self, command, shell=False):
         require_guest()
+        if isinstance(command, str) and command.strip().casefold() == "taskkill /im chrome.exe /f":
+            from session_reset import GuestProcesses
+
+            stopped = GuestProcesses("chrome").close()
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"verified_process_cleanup": stopped}), stderr="")
+        if re.search(r"\btaskkill\b", str(command), re.IGNORECASE):
+            raise BlockedRule("unverified_taskkill_not_supported", "protocol")
         if re.search(r"\bStop-Process\b.*-Name\b", str(command), re.IGNORECASE):
             raise BlockedRule("process_name_termination_not_supported")
         if isinstance(command, str) and not shell:
@@ -406,10 +413,59 @@ class NativeEnvironment:
         user = ctypes.WinDLL("user32", use_last_error=True)
         callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         user.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user.GetWindowTextLengthW.restype = ctypes.c_int
         user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user.GetWindowTextW.restype = ctypes.c_int
+        user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user.GetClassNameW.restype = ctypes.c_int
+        user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        user.GetWindow.restype = wintypes.HWND
+        user.IsWindow.argtypes = [wintypes.HWND]
+        user.IsWindow.restype = wintypes.BOOL
         user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user.GetForegroundWindow.argtypes = []
         user.GetForegroundWindow.restype = wintypes.HWND
         windows = []
+
+        def window_info(hwnd):
+            info = {"hwnd": int(hwnd) if hwnd else None, "is_window": False, "title": None, "class_name": None, "process_id": None, "owner_hwnd": None}
+            if not hwnd or not user.IsWindow(hwnd):
+                return info
+            info["is_window"] = True
+            unavailable = []
+            length = user.GetWindowTextLengthW(hwnd)
+            title = ctypes.create_unicode_buffer(length + 1)
+            if user.GetWindowTextW(hwnd, title, len(title)) or length == 0:
+                info["title"] = title.value
+            else:
+                unavailable.append("title")
+            class_name = ctypes.create_unicode_buffer(256)
+            if user.GetClassNameW(hwnd, class_name, len(class_name)):
+                info["class_name"] = class_name.value
+            else:
+                unavailable.append("class_name")
+            pid = wintypes.DWORD()
+            if user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+                info["process_id"] = pid.value
+            else:
+                unavailable.append("process_id")
+            owner = user.GetWindow(hwnd, 4)
+            info["owner_hwnd"] = int(owner) if owner else None
+            if unavailable:
+                info["unavailable_fields"] = unavailable
+            return info
+
+        def activation_details(foreground, enumeration_succeeded):
+            return {
+                "captured_at": datetime.now().astimezone().isoformat(),
+                "requested_window_name": name,
+                "enumeration_succeeded": enumeration_succeeded,
+                "matching_window_count": len(windows),
+                "target_window": window_info(windows[0]) if windows else None,
+                "foreground_window": window_info(foreground),
+            }
 
         @callback_type
         def collect(hwnd, _):
@@ -421,16 +477,18 @@ class NativeEnvironment:
             return True
 
         user.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
-        if not user.EnumWindows(collect, 0) or not windows:
-            raise BlockedRule("required_guest_window_not_found")
+        enumeration_succeeded = bool(user.EnumWindows(collect, 0))
+        if not enumeration_succeeded or not windows:
+            raise BlockedRule("required_guest_window_not_found", details=activation_details(user.GetForegroundWindow(), enumeration_succeeded))
         # Reference Windows server: non-strict only checks the matching window exists.
         if strict:
             user.ShowWindow(windows[0], 6)
             time.sleep(1)
             user.ShowWindow(windows[0], 9)
             time.sleep(1)
-            if user.GetForegroundWindow() != windows[0]:
-                raise BlockedRule("required_guest_window_not_active")
+            foreground = user.GetForegroundWindow()
+            if foreground != windows[0]:
+                raise BlockedRule("required_guest_window_not_active", details=activation_details(foreground, enumeration_succeeded))
 
     def setup(self, config):
         require_guest()
@@ -477,11 +535,10 @@ class NativeEnvironment:
                     self.forwarders.append(start(command, require_guest))
                     continue
                 if isinstance(command, list):
-                    command = ["chrome" if arg == "google-chrome" else os.path.expanduser(arg) if arg.startswith("~/") else arg for arg in command]
-                    if command and command[0] == "chrome":
-                        profile = Path.home() / "waa-chrome-profile"
-                        if profile.is_dir():
-                            command = [*command, "--user-data-dir=" + str(profile), "--no-first-run", "--no-default-browser-check"]
+                    from launch_context import normalize_launch_command
+
+                    profile = Path.home() / "waa-chrome-profile"
+                    command = normalize_launch_command(command, chrome_profile=profile if profile.is_dir() else None)
                 executable = command[0] if isinstance(command, list) else shlex.split(command, posix=False)[0].strip('"')
                 if not shutil.which(executable) and not Path(executable).is_file() and executable.lower() not in {"start", "cmd", "cmd.exe"}:
                     raise BlockedRule("required_guest_app_unavailable")
@@ -566,6 +623,9 @@ def evaluate(evaluator, env):
         score = (sum(scores) / len(scores) if conj == "and" else max(scores)) if is_list else scores[0]
         return {"status": "scored", "score": score, "errors": []}
     except BlockedRule as exc:
-        return {"status": "blocked_rule", "score": None, "errors": [{"stage": stage, "reason": exc.reason, "category": exc.category}]}
+        error = {"stage": stage, "reason": exc.reason, "category": exc.category}
+        if exc.details is not None:
+            error["details"] = exc.details
+        return {"status": "blocked_rule", "score": None, "errors": [error]}
     except Exception as exc:
         return {"status": "scoring_error", "score": None, "errors": [{"stage": stage, "exception": type(exc).__name__}]}

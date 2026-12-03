@@ -253,7 +253,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             with suppress(Exception):
                 self._cleanup_owned_target()
             raise
-        return self._passed({"app_path": app_path, "launch_args": launch_args, "window_title_re": self.window_title_re})
+        return self._passed({"app_path": app_path, "launch_arg_count": len(launch_args), "window_title_re": self.window_title_re})
 
     def _resolve_main_window(self, *, wait: bool = False, wait_for: str = "exists visible") -> object:
         application_cls = self._application_cls()

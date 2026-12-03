@@ -19,7 +19,7 @@ from goal_context import CHROME_OVERRIDES, build_goal_context
 from native_rules import case_coverage
 from notepad_artifact import load_artifact, provision_notepad
 from output_layout import auxiliary_directory, create_run_directory, save_report, update_index, write_json
-from session_reset import DEBUG_MODE, ResetFailure, execution_mode, reset_contract
+from session_reset import APP_LIFECYCLE, DEBUG_MODE, ResetFailure, execution_mode, reset_contract
 from waa_eval import CaseSuite, sha256
 from wsb_driver import EVAL_ROOT, SandboxSession, contained_output
 
@@ -68,7 +68,7 @@ def arguments():
     parser.add_argument("--notepad-artifact", type=Path, help="Pinned official Win32 Notepad directory; deploy only if missing, before guest desktop connection")
     parser.add_argument("--chrome-artifact", type=Path, help="Verified pinned Chrome MSI directory; install only in the owned Sandbox")
     parser.add_argument("--baseline-label", help="Required explicit baseline description, not an equivalence assertion")
-    parser.add_argument("--fsq-timeout", type=int, default=900)
+    parser.add_argument("--fsq-timeout", type=int, default=1200)
     parser.add_argument("--session-timeout", type=int, default=1800)
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument("--reset-between-cases", action="store_true", help="Restore the finite app baseline before each case; opt-in scoring mode")
@@ -127,6 +127,7 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
                     "reason": "unsupported_domain",
                     "domain": domain,
                     "session_mode": session_mode,
+                    "application_lifecycle": APP_LIFECYCLE,
                     "cleanup": "no_sandbox_started",
                 },
             )
@@ -337,6 +338,7 @@ def main():
         "task_id": "WAA-SANDBOX-001",
         "scoring_implementation": "native-repair/v2",
         "execution_goal_policy": next(iter(unique_goal_policies)) if len(unique_goal_policies) == 1 else "mixed_execution_goals/v1",
+        "application_lifecycle": APP_LIFECYCLE,
         "execution_goal_policies": goal_policies,
         "eval_data_sources": {CHROME_OVERRIDES.name: sha256(CHROME_OVERRIDES)},
         "mode": mode,

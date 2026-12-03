@@ -4,7 +4,7 @@
 from pathlib import Path
 from typing import Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
 from fsq_agent.application.contracts.doctor import SANDBOX_BACKEND_PLATFORMS, DoctorPlatformResult, SandboxBackend
 from fsq_agent.config import Settings
@@ -86,8 +86,22 @@ class QuickTestContextRequest(_QuickTestBaseRequest):
 
 
 class QuickTestPrepareRequest(_QuickTestBaseRequest):
+    model_config = ConfigDict(hide_input_in_errors=True, revalidate_instances="always")
     goal: str = Field(strict=True, min_length=1, max_length=16000)
     url: str | None = Field(default=None, strict=True, min_length=1)
+    launch_args: list[str] | None = None
+
+    @field_validator("launch_args", mode="before")
+    @classmethod
+    def validate_launch_args(cls, value):
+        if value is None:
+            return None
+        if not isinstance(value, list):
+            raise ValueError("Launch arguments must be a list of strings without NUL characters.")  # noqa: TRY004 -- Pydantic must classify boundary failures as validation errors.
+        tokens = list(value)
+        if any(not isinstance(token, str) or "\0" in token for token in tokens):
+            raise ValueError("Launch arguments must be a list of strings without NUL characters.")
+        return tokens
 
     @field_validator("goal")
     @classmethod
@@ -100,6 +114,8 @@ class QuickTestPrepareRequest(_QuickTestBaseRequest):
     def validate_platform_options(self):
         if self.url is not None and self.platform != "web":
             raise ValueError("An explicit starting URL is supported only for Web.")
+        if self.launch_args is not None and self.platform != "windows":
+            raise ValueError("Launch arguments are supported only for Windows.")
         return self
 
 
@@ -143,6 +159,10 @@ class QuickTestPrepareResult(BaseModel):
     requires_web_search_evidence: bool = False
     installation_unverified: bool = Field(default=False, exclude=True)
 
+    @field_serializer("target", when_used="json")
+    def _serialize_target(self, value):
+        return _quick_test_target_projection(value)
+
 
 class QuickTestRunResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -165,3 +185,12 @@ class QuickTestRunResult(BaseModel):
     case_name: str | None = None
     recording_draft: bool | None = None
     warnings: list[str] = Field(default_factory=list)
+
+    @field_serializer("target", when_used="json")
+    def _serialize_target(self, value):
+        return _quick_test_target_projection(value)
+
+
+def _quick_test_target_projection(target):
+    # Caller-owned argv is execution context, not an unrestricted public dump.
+    return target.model_dump(mode="json", exclude={"launch_args"} if isinstance(target, WindowsWorkspaceTarget) else set())

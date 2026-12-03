@@ -41,6 +41,25 @@ setup JSON 或评分规则。说明明确使用 setup 已准备的 profile；启
   这是指令层约束，不是 FSQ 技术层锁定；
   后续用户授权的单条实测结果见 [修改说明](CASE_ADAPTATIONS.md)。
 
+## case 启动参数传递
+
+Chrome case 的目标 `launch.parameters.command` 由 [launch_context.py](launch_context.py)
+读取，并与 native setup 共用同一个参数规范化函数。只提取 Chrome 的启动，
+不混入独立 socat 命令。原始 token 顺序和重复参数保留，现有 guest profile 参数
+同时用于 setup 与 FSQ；缺少/多个目标启动或显式 profile 冲突会明确失败，不猜选或覆盖。
+
+Quick Test 通过重复的 `--launch-arg=参数` 接收完整 token 列表，包含原 case 提供的
+远程调试、可访问性和按 case 声明的功能参数；不全局硬编码 Cookie flag。
+第 5 条的 `--disable-features=LockProfileCookieDatabase` 仅随该条原始配置传入。
+其他应用的现有调用保持不变。
+
+每条 `result.json` 的 `launch_context` 记录原 case SHA256、setup 索引、
+原始命令、规范化后的 setup 命令和传给 FSQ 的基础参数。该记录证明构造/传递的参数，
+不等同于 Chrome 一定识别或启用某个 flag。
+录制 YAML 的 `launchApp: {}` 只表示没有本步 `extra_args`，不代表基础启动参数为空；
+已有共享 Workspace 的保存默认值也不代表当前 Run 的内存参数。
+参数传递修复不改变 Cookies getter 或评分时序，不保证解决 Chrome 文件读取错误。
+
 ## 每个应用完成后的简报
 
 按原始 manifest 的应用领域分别汇总（Calc/Writer 分开，不重复计算 related_apps 别名）。
@@ -110,15 +129,164 @@ setup JSON 或评分规则。说明明确使用 setup 已准备的 profile；启
 11 个有 Run ID 的 case 已导出 FSQ HTML 和证据包，含 Run 内图片/步骤。
 报告链接可访问这些证据；无 Run ID 的两项明确记录为无证据可导出。
 
-## Chrome 应用上下文增强重测
+## LibreOffice Calc 安装记录（2026-12-03）
 
-旧 Chrome 结果已按用户要求清除。全新 17 项批次固定 guest Chrome
-`158.0.8127.89`，仅采用 `related_apps_context_prefix/v1`，同时保留原始指令和提交 goal。
-[Chrome 应用报告](output/apps/chrome/index.html)：本轮 17/17 已处理，12 项有效评分
-（1 项满分、11 项零分），5 项未评分。有效项均值 0.0833，整体均值不计算。
-未评分为 2 项意图推理失败、1 项目标充分性校验未通过、1 项 profile 文件不可用、
-1 项 Cookies 读取 PermissionError。此次没有 application_ambiguous；
-应用识别改善不代表任务执行成功。14 项导出 FSQ HTML/证据包，guest 已关闭。
+已按用户授权下载官方 **LibreOffice 26.8.3 Windows x64**，仅安装到保留的 Sandbox，
+未在宿主安装。安装包为 376,311,808 字节，官方 SHA256 校验一致，
+Authenticode 签名有效，签名方为 The Document Foundation。
+安装器退出码为 0，无需重启；guest 实测 `scalc.exe`、`soffice.exe` 和 `soffice.bin`
+的文件/产品版本均为 **26.8.3.1**。
+
+- [安装包来源、哈希和签名记录](.cache/libreoffice-installer/26.8.3/manifest.json)。
+- [Sandbox 安装及实际程序版本记录](output/archive/deployment/20261203-013938-libreoffice-26-8-3-7b34ffea/installation-result.json)。
+- [安装启动验证](output/archive/deployment/20261203-013938-libreoffice-26-8-3-7b34ffea/calc-installation-smoke.json)：原始第 1 条工作簿可在 Calc 中打开，
+  未修改单元格，文件哈希未变，窗口已正常关闭，无残留 Office 进程。
+- 第 1 条的原始输入和评分参考工作簿已缓存并记录 SHA256，未将参考答案传给 agent。
+
+**Calc 第 1 条最近一次执行（12:36 轮次）：FSQ 未通过，原评分未完成。** CALC-QT-001 的目录配置与适配已通过本地检查，
+核心配置通过 Standard 双向独立审查；这不代表模型任务通过。
+内置目录新增 `libreoffice-calc`，使用 `%ProgramFiles%\LibreOffice\program\scalc.exe`
+和 `.*LibreOffice Calc`；不修改窗口查找实现，也不使用 eval 目录覆盖核心资源。
+
+仅 `--retained-case` 接受 `libreoffice_calc` 域的原始 `["libreoffice-calc"]` 别名。
+执行前核验 ProgramFiles 下三个实际程序文件，记录各自版本和 SHA256，
+并将同一程序目录加入 guest PATH，使原始 postconfig 的 `soffice` 可解析。
+任何已有 Office 进程会在 case 准备前阻塞，不关闭旧文档；
+结束后仅清理本次时间边界之后、WDAG 所有且路径核验通过的 Calc/Office 进程及原有助手，
+逐 PID 复核创建时间和可执行文件身份，排除 controller/祖先进程。清理发生在原评分/证据之后，
+失败明确阻塞，Sandbox 保留。
+
+文档交接仅接受原 setup 中唯一、先下载后 open 的 Downloads XLSX；
+缺失、歧义或无效路径显式阻塞。将同一路径作为本次 Quick Test `launch_args`，
+不启动空白工作簿；`goal_context.original_instruction` 原样保留，另记已打开工作簿、
+原文件原格式保存的环境说明，不包含参考答案。原 JSON、严格激活/保存/转换 postconfig、
+`compare_table` 和 gold 均不改动。此适配不加入有限 reset `CONTRACTS`，
+不增加 `run.py` 批次或重置支持。安装与启动验证不计为 case 通过。
+
+较早一轮实机执行记录（2026-12-03 02:30）：
+[FSQ 报告](output/archive/debug/20261203-023024-calc-seven-digit-id-ready-f509baf4/libreoffice_calc/0bf05a7d-b28b-44d2-955a-50b41e24012a-WOS/fsq-report.html)、
+[评分工作簿只读核对](output/archive/debug/20261203-023024-calc-seven-digit-id-ready-f509baf4/libreoffice_calc/0bf05a7d-b28b-44d2-955a-50b41e24012a-WOS/workbook-observation.json)。
+首轮仅在 guest 截图就绪检查失败，未启动模型；重连同一 Sandbox 恢复后才执行模型任务。
+实际操作定位到原工作簿、C1 的 `Old ID` 和 D1 的 `New 7 Digit ID`，
+输入公式并填充 D2:D30，但未完成保存。FSQ exit 为 1；
+原评分使用的 XLSX 仍与原输入哈希一致，D2:D30 共 29 个输出单元格为空。
+原始保存/转换/评分流程未改，未在评分后补写单元格或改分；
+Calc 和本次助手已关闭，Sandbox 保留。
+
+用户再次授权的 10:44 轮次：[FSQ 报告](output/archive/debug/20261203-104444-calc-seven-digit-id-user-resume-b7575b2e/libreoffice_calc/0bf05a7d-b28b-44d2-955a-50b41e24012a-WOS/fsq-report.html)、
+[实际保存文件的只读核对](output/archive/debug/20261203-104444-calc-seven-digit-id-user-resume-b7575b2e/libreoffice_calc/0bf05a7d-b28b-44d2-955a-50b41e24012a-WOS/saved-workbook-observation.json)。
+FSQ exit 0，原 XLSX 已保存；D2:D30 共 29 行以对应 `=C行号` 公式和 `0000000`
+数字格式显示七位 ID，其他单元格的数据值未变。这是数字格式补零，不是七位文本值。
+原 evaluator 在 postconfig 的严格窗口激活检查处返回
+`required_guest_window_not_active`，尚未进入实际比较评分，因此该次为未评分而非 0 或 1。
+只读核对在 App 收尾后进行，不替代原 getter/评分，不事后补算；Calc/助手均已关闭。
+
+`activate_window` 后续失败时，`result.json` / `report.json` 的
+`errors[].details` 记录请求标题、匹配窗口数、目标窗口和实际前台窗口；
+窗口信息包含 HWND、标题、类名、PID 和 owner HWND。没有前台窗口或窗口已消失时
+明确记录空句柄/不可用状态，字段读取失败列入 `unavailable_fields`。
+前台句柄只在检查时读取一次，诊断沿用该句柄；全部调用均在 guest 内执行。
+只增强失败记录，不放宽严格前台判断，不切换额外窗口、不重跑或补算评分，
+也不能为旧失败记录补造当时的前台窗口信息。
+
+12:19 轮次已验证上述状态与前台诊断：
+[阶段记录](output/archive/debug/20261203-121948-calc-seven-digit-id-status-run-565f5cfe/libreoffice_calc/0bf05a7d-b28b-44d2-955a-50b41e24012a-WOS/case-status.json)、
+[实际结果及前台窗口](output/archive/debug/20261203-121948-calc-seven-digit-id-status-run-565f5cfe/libreoffice_calc/0bf05a7d-b28b-44d2-955a-50b41e24012a-WOS/result.json)。
+setup 返回后，FSQ 无法找到可见 Calc 窗口，未修改工作簿，exit 1。
+原 eval 在 postconfig 返回 `required_guest_window_not_found`，匹配窗口数 0，
+记录的实际前台为 `Program Manager` / `Progman`（HWND 65750、PID 5604），不是匹配的工作簿窗口。
+本次保持未评分；阶段历史完整记录到 cleanup 完成、finished blocked，无状态发布错误，
+未自动重跑，Calc/助手已关闭，Sandbox 保留。
+
+12:36 轮次：[FSQ 报告](output/archive/debug/20261203-123645-calc-seven-digit-id-status-rerun-4b503b1a/libreoffice_calc/0bf05a7d-b28b-44d2-955a-50b41e24012a-WOS/fsq-report.html)、
+[保存公式只读诊断](output/archive/debug/20261203-123645-calc-seven-digit-id-status-rerun-4b503b1a/libreoffice_calc/0bf05a7d-b28b-44d2-955a-50b41e24012a-WOS/saved-formula-diagnostic.json)。
+本轮确实进入工作簿操作，但保存的公式产生 Err:509。记录的输入包含
+`=TEXT(C2;"0000000")`，保存文件中抽查 D2/D3/D30 均为缺少括号的
+`=textc2,"0000000"`，缓存结果为 `#VALUE!`。
+只读源码追踪发现 Windows Driver 的 `typeText` 将文本原样交给
+`control.type_keys`，而 pywinauto 会将括号作为按键分组语法解析。
+这是核心字面文本输入边界的问题，尚未修改 Driver，需另行 `/spec-driven` 授权修复。
+随后 agent 关闭工作簿丢弃未保存的修复尝试，原 eval 找不到目标窗口，
+实际前台为 Program Manager，仍保持未评分，不补写单元格、不补算或重跑模型。
+
+原始 Calc case 的 `related_apps` 允许 `libreoffice_calc`、
+`libreoffice-calc`、`libreoffice calc` 三种写法；后两种别名仅在 retained
+单 case 入口接受，不扩展普通批量运行或 reset 支持，也不修改原始 JSON。
+
+## LibreOffice Calc 第 2 条实机记录（2026-12-03）
+
+原始 `SmallBalanceSheet.xlsx` 年度资产变化率 case 已执行：
+[FSQ 报告](output/archive/debug/20261203-131428-calc-annual-asset-changes-single-b69cbcf5/libreoffice_calc/04d9aeaf-7bed-4024-bedb-e10e6f00eb7f-WOS/fsq-report.html)、
+[实际评分输入只读诊断](output/archive/debug/20261203-131428-calc-annual-asset-changes-single-b69cbcf5/libreoffice_calc/04d9aeaf-7bed-4024-bedb-e10e6f00eb7f-WOS/scoring-diagnostic.json)。
+FSQ exit 0，但原 evaluator 实际比较完成后给 **0 分**，不是未评分。
+实际与参考的 Sheet2 均为 5 行、4 列，表头完全一致，B2:D6 保存了百分比格式，
+但 15 个资产变化率值均不匹配。记录的输入使用 `(本年-上年)/上年`，
+保存公式却丢失括号，例如 `=Sheet1!B3-Sheet1!B2/Sheet1!B2`，运算优先级已改变。
+本轮既尝试了多行 `typeText`，也使用 `pressKey` 按键序列发送公式；
+后者的括号会被解释为按键语法，不能把提交的公式文本当作实际保存公式已正确的证据。
+未修复或绕过核心输入语义，未改 case、gold、原比较精度或评分，
+未自动重跑；Calc/助手已关闭，Sandbox 保留。
+
+## Chrome 本轮 17 项调试重跑（2026-12-02）
+
+旧 Chrome 正式、调试、诊断和验证结果文件已按用户要求清除；
+被保留 guest 挂载的目录仅留下无结果文件的空目录骨架，详情见新批次 `cleanup.json`。
+Edge、Notepad 结果、安装包和依赖未删除。
+
+用户选择复用当前 Sandbox，**不恢复应用状态**，逐条运行 17 项，普通失败或 0 分后继续；
+环境、超时或清理故障则暂停并明确报告，不伪造其余项成绩。
+此批次可能受前一项或已有调试状态影响，不是可比的隔离正式测评。
+每项记录实际 Chrome 版本，使用 `related_apps_and_chrome_profile_prefix/v1`。
+
+[Chrome 实时进度和逐项得分](output/apps/chrome/index.html)、
+[当前批次位置](output/chrome-batch-current.json)提供最新进度。
+完成数量、已评分数量、未评分数量和累计分来自当前批次，未评分不算 0 分；
+不把本轮调试分数混入保留的 Edge/Notepad 正式汇总。
+此批次随后按用户要求停止：完成 5/17、已评分 4 条、未评分 1 条、累计 1 分。
+第 1 条恢复标签页另行独立重跑后 FSQ 和独立评分均通过（1 分），未覆盖原批次的首次成绩。
+
+### 后续逐条复测汇总（2026-12-03）
+
+用户逐条要求的独立复测已覆盖 17/17：14 条已评分、3 条未评分，
+其中满分 8 条、部分得分 1 条、0 分 5 条，累计 **8.899118489350277** 分。
+[总结果页](output/index.html) 的应用表和 Chrome 调试专区均包含这一结果，
+[逐条结果](output/chrome-single-reruns.html) 保留各 case 最近一次记录及报告链接。
+`output/summary.json` 的 `debug_applications` 单列 Chrome；
+原有正式结果、均值和 `applications` 不混入调试分数。
+重新调用 `output_layout.update_index` 会读取现有逐条复测清单并重建该汇总，
+不启动模型、不重跑 case、不修改原始评分。
+取消的原批次不重复累加，未评分保持空值；已知适配限制在总结果页单列，
+包括重复启动/恢复会话导致的准备页面交接问题。
+
+## Case 阶段状态
+
+后续执行的每条 case 在自己的结果目录实时更新 `case-status.json`，
+与 `request.json`、最终的 `result.json` 同目录；retained 单条入口和应用批次入口均支持。
+最终结果及压缩后的 `report.json` 另保留 `execution_progress` 快照。
+
+| `phase` | 含义 |
+|---|---|
+| `preparing` | 当前 case 的输入校验、runtime/Provider 准备 |
+| `setup` | 原 case 的 setup 和等待稳定 |
+| `fsq` | FSQ Quick Test 执行 |
+| `evidence_export` | FSQ 报告及步骤证据导出 |
+| `eval` | 原 evaluator，包含原 postconfig 和实际评分 |
+| `cleanup` | 关闭本轮核验过的 App/助手并收尾 |
+| `finished` | 本次流程已结束，不等于任务通过 |
+
+`phase_status` 为 `running`、`completed`、`failed` 或 `blocked`；
+`history` 保存按序号排序的全部阶段变化，另有开始/阶段开始/更新时间、
+已用秒数、FSQ exit、eval 状态、实际分数和最终 outcome。
+例如 setup 完成、FSQ 退出、进入 eval 会分别写事件；
+FSQ exit 非零、执行超时、eval 的 postconfig 阻塞各自记录，未评分保持空值，不记作 0。
+状态不含 goal、启动参数、Provider 配置或认证内容。
+
+这是阶段变化记录，**不是 heartbeat**：FSQ 阶段运行很久不代表已卡死，
+`updated_at` 仅代表最后一次阶段变化。强行终止控制器可能来不及写最终状态，
+此时以宿主取消记录和 `result.json` 为准；旧 case 不回填或伪造历史。
+会话级 VM 部署/基线准备仍看 `lifecycle.json`。
+状态文件写入失败会明确记录 `publication_errors` 并输出错误日志，
+不会跳过 App 收尾，也不会因此改写原评分。此次新增状态支持不自动重跑 case。
 
 ## 评测流程和版本控制
 
@@ -128,17 +296,19 @@ setup JSON 或评分规则。说明明确使用 setup 已准备的 profile；启
 `examples_noctxt` 需显式选择。
 
 默认是调试模式：一次命令中同一应用的 case 复用一个独占 Sandbox，
-部署/初始化一次，不重启、不恢复应用文件/profile/偏好。运行结束或出错后
-保留 Sandbox、应用窗口及最后一项的 `.fsq`，只清理身份核验过的自动化助手。
+部署/初始化一次，不重启、不恢复应用文件/profile/偏好。**每条完成评分和证据导出后，
+关闭身份核验过的评测 App 及自动化助手，成功、0 分、失败均执行清理。**
+只保留 Sandbox、磁盘上的 profile 数据及最后一项的 `.fsq`，不保留应用窗口。
 遇到失败（含 FSQ exit 非零或独立评分不足 1）停止后续 case，避免覆盖失败现场。
-原始 case setup 仍会执行，可能改变应用内容；“保留现场”不表示跳过 setup。
+原始 case setup 仍会执行，可能改变应用内容；保留 Sandbox 不表示跳过 setup，
+也不表示保留 App 进程。关闭应用不主动删除或恢复 profile，但应用自身退出行为仍可能修改数据。
 调试结果保存在 `output/archive/debug/`，不混入正式评分总表。
 
 下面的开关追加到原有执行命令，三种执行策略与退出关闭策略独立：
 
 | 选项 | 行为 |
 |---|---|
-| 不加策略选项 | 调试复用，不恢复应用状态；`per_app_debug_preserve/v1` |
+| 不加策略选项 | 调试复用，不恢复磁盘数据；每项评分/导出后关闭 App；`per_app_debug_preserve/v1` |
 | `--reset-between-cases` | 每项前关闭应用并恢复有限基线；`per_app_explicit_baseline/v1` |
 | `--restart-sandbox-per-case` | 每个 case 创建新 Sandbox，前一项结束后关闭；最后一项默认保留 |
 | `--close-sandbox` | 运行结束或异常时也关闭 owned Sandbox，默认不关闭 |
@@ -150,7 +320,22 @@ setup JSON 或评分规则。说明明确使用 setup 已准备的 profile；启
 命令；保留时共享目录和 guest-local 凭据也仍存在，应在调试后显式关闭。
 安全例外：host 等待 controller 超时/中断、controller 异常退出或无法确认自动化助手
 已停止时，强制关闭 owned Sandbox，避免模型继续操作；原因记入 `forced_close_reason`。
-这不同于已正常返回结果的 case 失败，后者默认保留现场。
+这不同于已正常返回结果的 case 失败，后者也关闭 App，但默认保留 Sandbox 和证据。
+
+新结果通过 `application_lifecycle=close_after_case/v1` 和 `application_cleanup`
+记录 App 清理策略及实际结果；旧结果没有该字段，不能仅凭会话模式推断 App 已关闭。
+手动复用已有 guest 的单条测试使用本目录的 canonical 入口，不再复制历史报告中
+使用 `preserve_apps=True` 的旧 helper：
+
+```text
+C:\waa_python\python.exe C:\waa_eval\guest_runner.py --retained-case --request C:\waa_eval_case_<8位小写十六进制>\request.json
+```
+
+先通过明确的 owned Sandbox ID 将独立 case 输出目录映射到上述 guest 路径。
+request 是包含原 case ID/相对路径/SHA256、sandbox_id、原有 guest_sites、
+FSQ 源码哈希和覆盖文件哈希的单条完整请求；不包含凭据内容。
+入口复用现有应用安装、隔离 FSQ 工作区，和批次共用同一个 App 收尾函数；
+无模型调用之外的隐式重试或 VM 重启，不支持通过该单条入口恢复应用基线。
 
 每项运行不变的原始 setup → FSQ 公共 Quick Test CLI → 独立评分/证据导出。
 不执行 WAA Python scorer/server，不以 FSQ 自判成功代替评分。
@@ -218,9 +403,15 @@ $E = 'C:\Users\toyu\code\FSQ\eval\windows-eval'
   --dll-dir "$E\.runtime\vc-dlls" `
   --notepad-artifact "$E\apps\notepad\10.0.26100.8457" `
   --asset-cache "$E\.cache\case-assets" `
-  --fsq-timeout 600 --session-timeout 900 `
+  --fsq-timeout 1200 --session-timeout 1800 `
   --baseline-label 'stock Sandbox; pinned official Win32 Notepad 10.0.26100.8457'
 ```
+
+FSQ 执行超时默认为 **1200 秒（20 分钟）**，整体会话超时默认为 1800 秒。
+retained 单 case 新建 `request.json` 时也使用 `"fsq_timeout": 1200`；
+复用历史请求时必须显式更新该字段，不能继承旧的 600 秒。
+其 host controller 等待预算使用 1800 秒，为准备、证据导出、评分和清理留出余量，
+不能继续使用旧的 1050 秒预算。历史请求和结果保留实际执行参数，不追改。
 
 第二项的原始 postconfig 使用 PyAutoGUI；已有 `.runtime/waa-site` 中的
 PyAutoGUI 0.9.54 可共享，不重写原命令、不重新安装大依赖树。

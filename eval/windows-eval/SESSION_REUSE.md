@@ -8,8 +8,9 @@
 ## 默认调试与可选隔离策略
 
 默认 `per_app_debug_preserve/v1`：同一应用的 case 在一次命令内复用 Sandbox；
-不捕获或恢复应用基线，不关闭目标应用窗口。每项结束只终止按身份核验的
-自动化助手，最后一项的应用文件/profile/偏好和 `.fsq` 留在 guest。
+不捕获或恢复应用基线。每项完成评分、导出证据后关闭身份核验过的目标 App 和
+自动化助手；无论通过、0 分或失败都执行收尾。只保留 Sandbox、应用文件/profile/偏好
+和最后一项的 `.fsq`，不保留应用进程或窗口。
 首个失败（含独立评分不足 1、FSQ exit 非零、超时或 unscored）停止后续 case，
 避免原始 setup 覆盖失败现场。原始 setup 本身仍可能改变应用内容。
 调试结果只写 `output/archive/debug/`，不参与正式评分总表。
@@ -26,12 +27,39 @@
   保留时应用级共享和 guest-local Provider 凭据也保留，调试后应显式关闭。
 - 安全例外：host 超时/中断或 controller 异常退出导致无法确认自动化停止，
   或 guest 明确报告助手清理失败时，关闭 owned Sandbox 并记录 `forced_close_reason`；
-  不保留可能还在执行模型动作的失联 controller。正常返回结果的 case 失败仍保留。
+  不保留可能还在执行模型动作的失联 controller。正常返回结果的 case 失败关闭 App，
+  保留的是 Sandbox 和磁盘证据。
 - 逐 case 重启模式每项有独立的 `sessions/<case ID>/` 生命周期；
   对外 case 目录只发布声明且路径/哈希核验过的评分/HTML/截图包，
   不复制 guest-private runtime 或凭据。
 
 当前三种模式均仅覆盖已有 Notepad/Chrome/Edge 域，不扩展其他应用支持。
+
+App 和 Sandbox 生命周期独立：所有 case 收尾均标记
+`application_lifecycle=close_after_case/v1`，实际 App 清理结果为
+`closed_verified_app_and_helpers` 或明确失败；`--close-sandbox` 只控制 VM。
+历史结果没有该字段时不回填成功。单条 retained guest 测试使用
+`guest_runner.py --retained-case --request C:\waa_eval_case_<8位十六进制>\request.json`，
+与批次共用 App 收尾函数；旧归档 helper 中的 `preserve_apps=True` 仅作历史证据，
+不再用于新测试。App 清理失败会阻塞后续任务，不以保留 VM 为由静默留下评测 App。
+
+### Calc 的 retained-only 例外（CALC-QT-001）
+
+原始 Calc 第 1 条的 02:30 轮次未保存修改，FSQ exit 1、原评分 0。
+10:44 轮次已保存七位数字显示格式，FSQ exit 0，但原 postconfig 严格窗口激活检查失败，
+独立评分仍未完成；不补打分，也不把未评分当作 0。详细证据见 README 的 Calc 执行记录。
+
+`libreoffice_calc` 仅允许单条 retained 入口，兼容原 `["libreoffice-calc"]`，
+不属于上述三种批次模式，也不进入 `CONTRACTS` 或有限基线恢复。
+准备 case 前若发现任何已有 LibreOffice 进程，直接阻塞且不清理旧进程/文档。
+只接收唯一原始下载并打开的 Downloads XLSX，将该路径作为公共 Quick Test 基础 argv；
+明确记录工作簿环境说明并保留原 instruction。程序仅取自已核验的
+`%ProgramFiles%\LibreOffice\program`，实际版本/文件哈希进入 applications 诊断，
+该目录加入 PATH 供不变的 `soffice` 转换步骤使用。
+原始评分和证据完成后才清理新建、WDAG 所有、同目录的
+`scalc.exe` / `soffice.exe` / `soffice.bin`；排除 controller/祖先进程并逐 PID 再核验。
+原有或身份不明的 Office 进程、未确认退出、清理失败均不伪报成功。
+本地 mock 回归不代表模型任务、原格式保存或转换评分已经通过。
 
 ## 可选基线恢复模式的生命周期及准确边界
 
@@ -135,7 +163,7 @@ $Common = @(
   '--site-packages', 'C:\Users\toyu\.fsq-waa\runtimes\99b2d7e1f99e\venv\Lib\site-packages',
   '--optional-site-packages', "$E\.runtime\waa-site",
   '--dll-dir', "$E\.runtime\vc-dlls",
-  '--fsq-timeout', '600', '--session-timeout', '900',
+  '--fsq-timeout', '1200', '--session-timeout', '1800',
   '--baseline-label', 'explicit local app baseline; not a VM snapshot'
 )
 # 仅此命令先执行：两个 Notepad 原始 ID，一次 guest，不需要 asset/provider。
@@ -229,5 +257,19 @@ Windows 临时文件测试可复现只读 desktop.ini 删除被拒绝，并验�
 
 该实机检查验证“保留 VM/guest 文件及显式关闭”，不是模型端到端、
 Chrome 主窗口识别、浏览器 profile reset 或正式评测成功的证明。
-默认调试的失败即停、应用进程保留/助手清理，以及逐 case 新建/关闭调度、
+原记录的应用进程保留行为已由用户要求修正：现在只保留 Sandbox，
+每项 App 和助手清理，以及默认失败即停、逐 case 新建/关闭调度、
 证据文件路径/哈希发布，另由离线回归测试覆盖。
+
+## 2026-12-02 只保留 Sandbox 的 App 收尾验证
+
+使用实际 case 收尾共用的 `close_case_processes`，在原 guest 内做无模型验证。
+首次检查时 Chrome 已无进程，只能证明重复清理安全，不能证明关闭效果。
+随后在同一 profile 中启动空白 Chrome 探针，再执行收尾：
+实际 Chrome 进程从 **2 个降为 0 个**，原 `Default/Preferences` 和
+`Default/Bookmarks` 文件仍存在；CLI list 中仍保留同一个 Sandbox ID。
+没有执行 benchmark、模型或宿主桌面操作。
+
+[本机收尾验证结果](output/archive/debug/20261202-145626-chrome-bookmark-single-retry-84386b05/chrome/7a5a7856-f1b6-42a4-ade9-1ca81ca0f263-wos/application-cleanup-live-verification.json)
+仅证明收尾动作、VM 和 profile 文件保留；成功/0 分/异常路径的执行顺序、
+清理失败不得伪报成功，以及 retained 单条入口的路径限制由定向测试覆盖。

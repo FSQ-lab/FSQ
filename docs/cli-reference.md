@@ -37,13 +37,15 @@ Standalone Quick Test forms:
 
 ```bash
 fsq quick-test context --platform PLATFORM [--target-id ID] [--sandbox BACKEND]
-fsq quick-test run --platform PLATFORM --goal TEXT [--target-id ID] [--url URL] [--sandbox BACKEND]
+fsq quick-test run --platform PLATFORM --goal TEXT [--target-id ID] [--url URL] [--launch-arg=ARG]... [--sandbox BACKEND]
 fsq --output jsonl --non-interactive quick-test run --platform web --target-id chrome --url 'https://example.com/search?q=FSQ#results' --goal "Verify the results contain FSQ"
 ```
 
 `PLATFORM` is `android`, `ios`, `web`, `windows`, or `macos`, subject to host/runtime prerequisites. Context is read-only: it does not send inference, create a Workspace, or launch an application. For Android, iOS, and Web, `--target-id` is optional: pass an exact Android serial, iOS Simulator/physical-device UDID, or supported Web browser channel to pin that exact target without fallback, or omit `--target-id` to let FSQ deterministically auto-select the sole available (`selectable=true` and `status="ready"`) target. When zero or multiple available targets exist, FSQ fails with structured diagnostics listing the available candidates instead of guessing. Windows/macOS reject `--target-id` and resolve the application from the goal. See [iOS prerequisites](platform-prerequisites.md#ios) for physical-device signing and app discovery limits.
 
 Web-only `--url` supplies one complete HTTP(S) starting address separately from the required goal. It preserves the exact address, including case, escapes, port, path, query, fragment, and punctuation. Invalid or unsafe addresses fail before inference or Workspace mutation, without correction or search fallback. Keep test actions, expected outcomes, and limits in `--goal`. Without `--url`, existing goal-based address parsing and address-free search remain available. Browser Quick Test retains its single goal field.
+
+Windows-only `--launch-arg=ARG` supplies one launch argument token; repeat it to preserve token order and duplicates. Use the equals form for values beginning with `--`, for example `--launch-arg=--new-window`. Empty tokens (`--launch-arg=`), spaces, quote content, and backslashes are preserved without shell splitting or model extraction. Omission supplies empty base arguments, never saved-target or previous-Run arguments. Invalid types/platforms or NUL characters fail before inference, Workspace mutation, or Sandbox launch. The same tokens are forwarded with `--sandbox wsb`. Existing Workspace documents remain unchanged; first use seeds ordinary Windows target arguments. Per-step `launchApp.extra_args` still appends after these base arguments. Result JSON omits Windows target launch arguments; intent analysis, progress events, and Run target provenance do not receive an argument dump. Application callers use optional `QuickTestPrepareRequest.launch_args`; the HTTP start route accepts optional Windows `launchArgs`, with no new browser control.
 
 Quick Test needs no registered project Workspace and does not inherit the current project's knowledge, private environment, or settings. Runs use the dedicated `~/.fsq/quick-test/` Workspace and shared user-level Provider settings. It is always Explore; recordings remain Run-local, with no save/publication option. Explicit Case creation and strict replay retain their existing commands.
 

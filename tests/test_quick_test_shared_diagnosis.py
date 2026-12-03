@@ -152,6 +152,7 @@ def test_android_unresolved_prerequisites_use_original_selection_and_skip_only_a
 def test_macos_unresolved_prerequisites_preserve_managed_runtime_facts_and_commands(monkeypatch, tmp_path):
     from fsq_agent.environments.providers import _macos
 
+    monkeypatch.setattr(_macos, "MACOS_RUNTIME_PROVIDER", SimpleNamespace(check=lambda: PlatformRuntimeCheck(platform="macos", status="ready", ready=True, message="Ready.")))
     monkeypatch.setattr(_macos.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(_macos, "_active_developer_directory", lambda: Path("/Applications/Xcode.app/Contents/Developer"))
     monkeypatch.setattr(_macos, "_developer_directory_is_full_xcode", lambda path: True)

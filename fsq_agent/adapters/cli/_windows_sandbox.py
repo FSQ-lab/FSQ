@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -24,6 +24,7 @@ from fsq_agent.application import (
     ApplicationError,
     ApplicationErrorCategory,
     ApplicationErrorCode,
+    QuickTestPrepareRequest,
     SandboxBackend,
     WorkspaceRequest,
     require_initialized_workspace,
@@ -285,6 +286,7 @@ class SandboxCommandSpec:
     goal: str | None = None
     target_id: str | None = None
     url: str | None = None
+    launch_args: list[str] | None = None
     case_name: str | None = None
     case_path: Path | None = None
     suggest: bool = False
@@ -324,6 +326,9 @@ def execute_in_windows_sandbox(
     event_callback: Callable[[dict[str, object]], None] | None = None,
     timeout_seconds: float = 1800.0,
 ) -> SandboxExecutionOutcome:
+    if spec.kind == "quick_test_run":
+        request = QuickTestPrepareRequest(platform="windows", goal=spec.goal, target_id=spec.target_id, url=spec.url, launch_args=spec.launch_args)
+        spec = replace(spec, launch_args=request.launch_args)
     if sys.platform != "win32":
         raise _sandbox_unavailable(
             "Windows Sandbox execution requires a Windows host.",
@@ -765,6 +770,8 @@ def _build_guest_cli_args(
             args.extend(["--target-id", spec.target_id])
         if spec.url is not None:
             args.extend(["--url", spec.url])
+        if spec.launch_args is not None:
+            args.extend(f"--launch-arg={token}" for token in spec.launch_args)
         return None, args
     if spec.kind == "case_create":
         args.extend(["case", "create", "--platform", "windows", "--goal", spec.goal or ""])

@@ -94,6 +94,45 @@ def test_chrome_override_rejects_missing_or_changed_original_hash(case_hash):
         build_goal_context(case.load(), case_sha256=case_hash)
 
 
+@pytest.mark.parametrize("variant", ["examples", "examples_noctxt"])
+def test_only_flight_case_gets_explicit_prepared_website_context(variant):
+    overrides = json.loads(CHROME_OVERRIDES.read_bytes())
+    prefix = overrides["instruction_prefix"].format(profile_directory=overrides["profile_directory"])
+    flight_id = "82bc8d6a-36eb-4d2d-8801-ef714fb1e55a-wos"
+    website_context = "Use the Qatar Airways website already opened by setup to complete the task."
+    assert overrides["cases"][flight_id]["instruction_prefix"] == website_context
+    for case in CaseSuite(WAA, variant).select(domains=["chrome"]):
+        config = case.load()
+        original = copy.deepcopy(config)
+        context = build_goal_context(config, case_sha256=case.identity()["sha256"])
+        expected_prefix = prefix
+        expected_changes = ["instruction.profile_context"]
+        if case.task_id == flight_id:
+            expected_prefix += "\n\n" + website_context
+            expected_changes.append("instruction.website_context")
+        else:
+            assert "instruction_prefix" not in overrides["cases"][case.task_id]
+        assert context["adapted_instruction"] == expected_prefix + "\n\n" + config["instruction"]
+        assert context["submitted_goal"] == "Target application: Google Chrome.\n\n" + context["adapted_instruction"]
+        assert context["case_adaptation"]["changes"] == expected_changes
+        assert context["original_instruction"] == original["instruction"]
+        assert config == original
+
+
+@pytest.mark.parametrize("invalid", [None, "", " \n", 1, []])
+def test_invalid_case_instruction_prefix_is_rejected(tmp_path, monkeypatch, invalid):
+    import goal_context
+
+    case = CaseSuite(WAA).select(ids=["82bc8d6a-36eb-4d2d-8801-ef714fb1e55a-wos"])[0]
+    overrides = json.loads(CHROME_OVERRIDES.read_bytes())
+    overrides["cases"][case.task_id]["instruction_prefix"] = invalid
+    manifest = tmp_path / "overrides.json"
+    manifest.write_text(json.dumps(overrides), encoding="utf-8")
+    monkeypatch.setattr(goal_context, "CHROME_OVERRIDES", manifest)
+    with pytest.raises(ValueError, match="instruction prefix"):
+        build_goal_context(case.load(), case_sha256=case.identity()["sha256"])
+
+
 def test_unknown_chrome_case_is_not_silently_adapted():
     with pytest.raises(ValueError, match="override"):
         build_goal_context({"id": "unreviewed", "instruction": "Original", "related_apps": ["chrome"]}, case_sha256="0" * 64)

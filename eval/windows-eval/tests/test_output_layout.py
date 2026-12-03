@@ -6,6 +6,7 @@ import hashlib
 import json
 
 import pytest
+from goal_context import CHROME_GOAL_POLICY, CHROME_OVERRIDES
 from organize_output import organize
 from output_layout import auxiliary_directory, create_run_directory, read_json, save_report, update_index, write_json
 
@@ -56,6 +57,15 @@ def test_compact_report_preserves_provenance_and_case_details(tmp_path):
     assert len(json.dumps(compact)) < len(json.dumps(original)) / 2
     save_report(directory, compact)
     assert read_json(directory / compact["results"][0]["details_file"]) == original["results"][0]
+
+
+def test_compact_report_keeps_final_execution_progress(tmp_path):
+    directory = tmp_path / "run"
+    report = recorded_run(directory)
+    progress = {"phase": "finished", "phase_status": "blocked", "outcome": "blocked_rule", "score": None}
+    report["results"][0]["execution_progress"] = progress
+    compact = save_report(directory, report)
+    assert compact["results"][0]["execution_progress"] == progress
 
 
 def test_index_links_and_subset_score_are_explicit(tmp_path):
@@ -139,3 +149,83 @@ def test_migration_collision_is_detected_before_any_move(tmp_path):
     with pytest.raises(ValueError):
         organize(tmp_path, apply=True)
     assert (output / "waa-site").is_dir()
+
+
+def chrome_debug_ledger(output):
+    overrides = read_json(CHROME_OVERRIDES)
+    scores = [1] * 8 + [0.8991184893502774] + [0] * 5 + [None] * 3
+    entries = []
+    for (task_id, definition), score in zip(overrides["cases"].items(), scores, strict=True):
+        path = output / "archive" / "debug" / "latest" / "chrome" / task_id / "result.json"
+        path.parent.mkdir(parents=True)
+        row = {
+            "domain": "chrome",
+            "id": task_id,
+            "status": "scored" if score is not None else "blocked_guest",
+            "score": score,
+            "fsq_exit_code": 0 if score == 1 else 1,
+            "case_sha256": definition["source_sha256"],
+            "session_mode": "per_app_debug_preserve/v1",
+            "applications": [{"application": "chrome", "version": "test-version"}],
+            "goal_context": {"policy": CHROME_GOAL_POLICY, "case_adaptation": {"manifest_sha256": "a" * 64}},
+        }
+        write_json(path, row)
+        entries.append({key: row[key] for key in ("id", "status", "score", "fsq_exit_code")} | {"report": path.relative_to(output).as_posix()})
+    ledger = {
+        "kind": "latest_independent_debug_reruns",
+        "total_cases": 17,
+        "updated_at": "fixture",
+        "not_a_formal_benchmark_mean": True,
+        "cases": entries,
+        "limitations": ["Prepared-window handoff is not fixed.", "<script>unsafe note</script>"],
+    }
+    write_json(output / "chrome-single-reruns.json", ledger)
+    (output / "chrome-single-reruns.html").write_text("<html>Chrome latest attempts</html>", encoding="utf-8")
+    return ledger
+
+
+def test_index_includes_chrome_debug_without_mixing_formal_scores(tmp_path):
+    directory = tmp_path / "runs" / "formal-notepad"
+    save_report(directory, recorded_run(directory))
+    chrome_debug_ledger(tmp_path)
+    stale = tmp_path / "archive" / "debug" / "cancelled-batch" / "report.json"
+    stale.parent.mkdir(parents=True)
+    write_json(stale, {"results": [{"domain": "chrome", "id": "stale", "score": 1}]})
+    summary = update_index(tmp_path)
+    assert summary["recorded_cases"] == summary["scored_cases"] == 1
+    assert summary["mean_scored_cases"] == 1 and summary["full_suite_mean"] is None
+    chrome = summary["debug_applications"][0]
+    assert chrome["processed_cases"] == 17 and chrome["scored_cases"] == 14 and chrome["unscored_cases"] == 3
+    assert chrome["full_score_cases"] == 8 and chrome["partial_score_cases"] == 1 and chrome["zero_score_cases"] == 5
+    assert chrome["score_sum"] == pytest.approx(8.899118489350277)
+    assert chrome["full_app_mean"] is None and chrome["mean_scored_cases"] is None
+    assert len(chrome["cases"]) == 17 and chrome["all_cases_processed"]
+    html = (tmp_path / "index.html").read_text(encoding="utf-8")
+    assert "chrome-single-reruns.html" in html and "17/17" in html and "8.8991" in html
+    assert "Prepared-window handoff is not fixed." in html
+    assert "<script>unsafe note</script>" not in html and "&lt;script&gt;unsafe note&lt;/script&gt;" in html
+    assert read_json(tmp_path / "summary.json")["debug_applications"] == summary["debug_applications"]
+
+
+@pytest.mark.parametrize("problem", ["duplicate", "path_escape", "score_mismatch", "source_mismatch"])
+def test_index_rejects_invalid_chrome_debug_records(tmp_path, problem):
+    ledger = chrome_debug_ledger(tmp_path)
+    row = ledger["cases"][0]
+    if problem == "duplicate":
+        ledger["cases"].append(dict(row))
+    elif problem == "path_escape":
+        row["report"] = "../outside.json"
+    elif problem == "score_mismatch":
+        row["score"] = 0
+    else:
+        path = tmp_path / row["report"]
+        details = read_json(path)
+        details["case_sha256"] = "0" * 64
+        write_json(path, details)
+    write_json(tmp_path / "chrome-single-reruns.json", ledger)
+    with pytest.raises(ValueError, match="Chrome debug"):
+        update_index(tmp_path)
+
+
+def test_index_without_chrome_debug_ledger_keeps_empty_debug_section(tmp_path):
+    assert update_index(tmp_path)["debug_applications"] == []

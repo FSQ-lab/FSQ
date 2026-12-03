@@ -28,9 +28,11 @@ def context(query, user_root):
 
 
 def start(server, body):
-    if set(body) - {"platform", "goal", "targetId"}:
+    if set(body) - {"platform", "goal", "targetId", "launchArgs"}:
         raise ValueError("Invalid Quick Test fields.")
-    request = QuickTestPrepareRequest(platform=body.get("platform"), goal=body.get("goal"), target_id=body.get("targetId"), user_config_root=server.options.user_config_root)
+    request = QuickTestPrepareRequest(
+        platform=body.get("platform"), goal=body.get("goal"), target_id=body.get("targetId"), launch_args=body.get("launchArgs"), user_config_root=server.options.user_config_root
+    )
     # Reject even a null desktop override: it is not an applicable input field.
     if request.platform in {"windows", "macos"} and "targetId" in body:
         raise ValueError("Desktop targetId is not accepted.")

@@ -26,6 +26,8 @@ from uuid import uuid4
 
 from fsq_agent.application import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode, QuickTestSandboxMount, QuickTestSandboxSpec
 
+from ._wsb_artifacts import _ArtifactFinalizationError
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
@@ -330,7 +332,7 @@ class WsbSlot:
         if self._recover is not None and lease.phase != "recovered":
             try:
                 self._recover(lease)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
+            except (OSError, ValueError, KeyError, TypeError, _ArtifactFinalizationError) as exc:
                 raise _operation_error("Failed to recover the managed Windows Sandbox artifacts.", _STOP_ACTION, stage="cleanup") from exc
             self._write(replace(lease, phase="recovered"))
         try:

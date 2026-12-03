@@ -42,7 +42,7 @@ from fsq_agent.config import (
 )
 from fsq_agent.models import ConfigurationError
 
-from ._wsb_artifacts import harvest_artifacts, harvest_legacy_quick_test_artifacts, record_artifacts, stage_case_tree
+from ._wsb_artifacts import _ArtifactFinalizationError, _corroborated_run_id, _exception_facts, harvest_artifacts, harvest_legacy_quick_test_artifacts, record_artifacts, stage_case_tree
 from ._wsb_lease import Lease, WsbSlot, _environment_ids, slot_lock, start_managed_slot
 
 if TYPE_CHECKING:
@@ -683,7 +683,7 @@ def _recover_attached_artifacts(lease: Lease, *, user_root: Path) -> None:
     _safe_wsb_directory(snapshots)
     _cleanup_staging_dir_best_effort(snapshots)
     harvest_legacy_quick_test_artifacts(lease.staging_dir, user_root=user_root)
-    harvest_artifacts(lease.staging_dir, rebase_artifact=_copy_run_artifact)
+    harvest_artifacts(lease.staging_dir, rebase_artifact=_copy_run_artifact, diagnose_io=True)
 
 
 def start_managed_windows_sandbox(*, current_directory: Path, app: str | None, sandbox_spec: QuickTestSandboxSpec, ttl_seconds: int, reset: bool) -> dict[str, object]:
@@ -863,6 +863,7 @@ def _execute_attached(
         last_run_id = _last_result_run_id(status_result)
         _project_guest_result(spec, status_result)
     finally:
+        diagnostic_run_id = None
         try:
             if exec_proc is not None:
                 healthy = _finish_guest_invocation(staging_dir, exec_proc)
@@ -871,14 +872,28 @@ def _execute_attached(
                 healthy = False
             if healthy and artifacts_recorded:
                 suite_exports = _publish_suite_exports(spec, status_result, staging_dir, path_rebases)
-                harvest_artifacts(lease.staging_dir, rebase_artifact=_copy_run_artifact, suite_exports=suite_exports)
+                # The mirror is quiescent now but harvesting may clear it before reporting a failure.
+                diagnostic_run_id = _corroborated_run_id(mirror, last_run_id)
+                harvest_artifacts(lease.staging_dir, rebase_artifact=_copy_run_artifact, suite_exports=suite_exports, diagnose_io=True)
             if healthy and sys.exception() is not None:
                 _cleanup_staging_dir_best_effort(staging_dir)
+        except _ArtifactFinalizationError as exc:
+            healthy = False
+            exc.details["stage"] = "execution"
+            if diagnostic_run_id is not None:
+                exc.details["run_id"] = diagnostic_run_id
+            raise
         except BaseException:
             healthy = False
             raise
         finally:
-            slot.finish(lease, last_run_id=last_run_id, healthy=healthy)
+            primary = sys.exception()
+            try:
+                slot.finish(lease, last_run_id=last_run_id, healthy=healthy)
+            except Exception as exc:
+                if not isinstance(primary, _ArtifactFinalizationError):
+                    raise
+                primary.details["finish_failure"] = _attached_finish_failure(exc)
     if not healthy:
         if exit_code == 130:
             return SandboxExecutionOutcome(exit_code, status_result, stderr_text)
@@ -890,6 +905,21 @@ def _execute_attached(
     finally:
         _cleanup_staging_dir_best_effort(staging_dir)
     return SandboxExecutionOutcome(exit_code, status_result, stderr_text, recovered)
+
+
+def _attached_finish_failure(error: Exception) -> dict[str, object]:
+    if isinstance(error, ApplicationError):
+        facts: dict[str, object] = {"stage": "finish"}
+        stage = error.details.get("stage")
+        if stage in ("list", "stop", "cleanup", "lease", "watchdog"):
+            facts["stage"] = stage
+        cause = error.__cause__
+        if isinstance(cause, _ArtifactFinalizationError):
+            facts.update(cause.details)
+        else:
+            facts.update(_exception_facts(cause if cause is not None else error))
+        return facts
+    return {"stage": "finish", **_exception_facts(error)}
 
 
 def _last_result_run_id(terminal: dict[str, object] | None) -> str | None:

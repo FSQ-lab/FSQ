@@ -5,23 +5,27 @@
 
 from __future__ import annotations
 
+import contextlib
 import filecmp
 import json
 import os
+import re
 import shutil
 import stat
+import sys
 import tempfile
+import time
 from hashlib import sha256
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING
 
-from fsq_agent.application import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
+from fsq_agent.application import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode, normalize_application_error
 from fsq_agent.case_dsl import FsqCaseLoader, is_fsq_case_file
 from fsq_agent.config import resolve_run_store_root
-from fsq_agent.models import ConfigurationError
+from fsq_agent.models import ConfigurationError, RunMetadata
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 
 _RUNS = Path(".fsq/runs/windows")
@@ -29,6 +33,41 @@ _SUITES = Path(".fsq/suites")
 _JOURNAL = ".artifact-publication.json"
 _LEGACY_JOURNAL = ".workspace-publication.json"
 _PRIVATE_INPUT_DIRECTORIES = {".fsq", ".git"}
+# Match the format minted by Execution's Run allocator before using a guest-supplied ID as a path component.
+_ALLOCATED_RUN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,59}-(?P<timestamp>[0-9]{8}T[0-9]{6}Z)-[a-f0-9]{6}")
+_MAX_RUN_METADATA_BYTES = 64 * 1024
+
+
+def _exception_facts(error: BaseException) -> dict[str, object]:
+    facts: dict[str, object] = {"exception_type": type(error).__name__}
+    if isinstance(error, OSError):
+        for key in ("errno", "winerror"):
+            value = getattr(error, key, None)
+            if type(value) is int:
+                facts[key] = value
+    return facts
+
+
+class _ArtifactFinalizationError(ApplicationError):
+    def __init__(self, error: OSError, *, operation: str, path_category: str) -> None:
+        normalized = normalize_application_error(error)
+        super().__init__(
+            code=normalized.code,
+            category=normalized.category,
+            message="Failed to finalize Windows Sandbox Run artifacts on the host.",
+            action="Inspect the Run artifacts and check `fsq sandbox status` before retrying.",
+            details={"operation": operation, "path_category": path_category, **_exception_facts(error)},
+        )
+
+
+@contextlib.contextmanager
+def _artifact_io(diagnose_io: bool, operation: str, path_category: str) -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        if not diagnose_io:
+            raise
+        raise _ArtifactFinalizationError(exc, operation=operation, path_category=path_category) from exc
 
 
 def _redirected(info: os.stat_result) -> bool:
@@ -64,6 +103,28 @@ def _file(path: Path) -> bool:
     return mode is not None
 
 
+def _corroborated_run_id(mirror: Path, run_id: str | None) -> str | None:
+    if run_id is None or (match := _ALLOCATED_RUN_ID.fullmatch(run_id)) is None:
+        return None
+    metadata = mirror / _RUNS / run_id / "run.json"
+    try:
+        if not _file(metadata):
+            return None
+        with metadata.open("rb") as handle:
+            raw = handle.read(_MAX_RUN_METADATA_BYTES + 1)
+        if len(raw) > _MAX_RUN_METADATA_BYTES:
+            return None
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict) or parsed.get("schema_version") != "fsq.run/v2":
+            return None
+        record = RunMetadata.model_validate(parsed)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None  # Corroboration never supersedes a harvest failure.
+    if record.run_id == run_id and record.platform == "windows" and record.started_at is not None and record.started_at.strftime("%Y%m%dT%H%M%SZ") == match["timestamp"]:
+        return run_id
+    return None
+
+
 def _validate_tree(root: Path) -> None:
     for path in root.iterdir():
         mode = _mode(path)
@@ -73,13 +134,15 @@ def _validate_tree(root: Path) -> None:
             raise OSError("Invalid Windows Sandbox artifact")
 
 
-def _check_roots(mirror: Path, host: Path) -> None:
+def _check_roots(mirror: Path, host: Path, *, diagnose_io: bool = False) -> None:
     if any(not root.is_absolute() or ".." in root.parts for root in (mirror, host)):
         raise ValueError("Invalid Windows Sandbox artifact roots")
     if mirror.is_relative_to(host) or host.is_relative_to(mirror):
         raise ValueError("Windows Sandbox artifact staging overlaps the host Run store")
-    _directory(host)
-    _directory(mirror)
+    with _artifact_io(diagnose_io, "artifact_install", "host_run_store"):
+        _directory(host)
+    with _artifact_io(diagnose_io, "artifact_copy", "artifact_mirror"):
+        _directory(mirror)
 
 
 def _replay_hooks(content: bytes, source: Path) -> tuple[str, ...]:
@@ -181,29 +244,84 @@ def _same_tree(source: Path, destination: Path) -> bool:
     )
 
 
-def _publish_directories(mirror: Path, host: Path, relative: Path, copy_file: Callable[[str, str], object], *, verify_legacy_identity: bool = False) -> None:
+def _copy_artifact_tree(source: Path, destination: Path, copy_file: Callable[[str, str], object]) -> None:
+    """Copy a validated tree without copytree's string-only aggregation of nested I/O errors."""
+    destination.mkdir()
+    with os.scandir(source) as entries:
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            if _redirected(info):
+                raise OSError("Redirected Windows Sandbox artifact path")
+            target = destination / entry.name
+            if stat.S_ISDIR(info.st_mode):
+                _copy_artifact_tree(source / entry.name, target, copy_file)
+            elif stat.S_ISREG(info.st_mode):
+                copy_file(entry.path, str(target))
+            else:
+                raise OSError("Invalid Windows Sandbox artifact")
+    try:
+        shutil.copystat(source, destination)
+    except OSError as exc:
+        # Match copytree's best-effort Windows directory metadata copy, not file or directory creation.
+        if getattr(exc, "winerror", None) is None:
+            raise
+
+
+def _publish_directories(
+    mirror: Path,
+    host: Path,
+    relative: Path,
+    copy_file: Callable[[str, str], object],
+    *,
+    verify_legacy_identity: bool = False,
+    diagnose_io: bool = False,
+) -> None:
+    category = "run_artifacts" if relative == _RUNS else "suite_artifacts"
+
     source = mirror / relative
-    if not _directory(source):
-        return
-    destination = host / relative
-    _directory(destination)
-    destination.mkdir(parents=True, exist_ok=True)
-    for item in source.iterdir():
-        mode = _mode(item)
-        if mode is None or not stat.S_ISDIR(mode):
-            continue
-        _validate_tree(item)
-        if verify_legacy_identity:
-            _validate_legacy_identity(item, runs=relative == _RUNS)
-        target = destination / item.name
-        with tempfile.TemporaryDirectory(prefix=".wsb-publication-", dir=destination) as temporary:
-            staged = Path(temporary) / "artifact"
-            shutil.copytree(item, staged, copy_function=copy_file)
-            if _directory(target):
-                if _same_tree(staged, target):
-                    continue  # Recovery after a crash following publication.
-                raise FileExistsError("A Windows Sandbox artifact identity already exists on the host")
-            staged.rename(target)
+    with _artifact_io(diagnose_io, "artifact_copy", category):
+        if not _directory(source):
+            return
+        destination = host / relative
+        with _artifact_io(diagnose_io, "artifact_install", category):
+            _directory(destination)
+            destination.mkdir(parents=True, exist_ok=True)
+        for item in source.iterdir():
+            mode = _mode(item)
+            if mode is None or not stat.S_ISDIR(mode):
+                continue
+            if not diagnose_io:
+                _validate_tree(item)
+            if verify_legacy_identity:
+                _validate_legacy_identity(item, runs=relative == _RUNS)
+            target = destination / item.name
+            with _artifact_io(diagnose_io, "artifact_install", category):
+                temporary = tempfile.TemporaryDirectory(prefix=".wsb-publication-", dir=destination)
+            primary: _ArtifactFinalizationError | None = None
+            try:
+                staged = Path(temporary.name) / "artifact"
+                if diagnose_io:
+                    with _artifact_io(True, "artifact_copy", category):
+                        _copy_artifact_tree(item, staged, copy_file)
+                else:
+                    shutil.copytree(item, staged, copy_function=copy_file)
+                with _artifact_io(diagnose_io, "artifact_install", category):
+                    if _directory(target):
+                        if _same_tree(staged, target):
+                            continue  # Recovery after a crash following publication.
+                        raise FileExistsError("A Windows Sandbox artifact identity already exists on the host")
+                    staged.rename(target)
+            except _ArtifactFinalizationError as exc:
+                primary = exc
+                raise
+            finally:
+                try:
+                    with _artifact_io(diagnose_io, "artifact_install", category):
+                        temporary.cleanup()
+                except _ArtifactFinalizationError as cleanup:
+                    if primary is None:
+                        raise
+                    primary.details["temporary_cleanup_failure"] = cleanup.details
 
 
 def _validate_legacy_identity(directory: Path, *, runs: bool) -> None:
@@ -219,17 +337,33 @@ def clear_artifact_mirror(mirror: Path) -> None:
     """Empty our mapped directory without replacing it or following redirects."""
     if not mirror.is_absolute() or mirror == Path(mirror.anchor) or ".." in mirror.parts:
         raise ValueError("Invalid Windows Sandbox artifact mirror")
-    if not _directory(mirror):
-        return
-    for child in mirror.iterdir():
-        info = child.lstat()
-        if stat.S_ISDIR(info.st_mode):
-            if _redirected(info):
-                child.rmdir()  # A Windows junction; remove the link itself.
-            else:
-                shutil.rmtree(child)
+    deadline: float | None = None
+    while True:
+        try:
+            if not _directory(mirror):
+                return
+            for child in mirror.iterdir():
+                info = child.lstat()
+                if stat.S_ISDIR(info.st_mode):
+                    if _redirected(info):
+                        child.rmdir()  # A Windows junction; remove the link itself.
+                    else:
+                        shutil.rmtree(child)
+                else:
+                    child.unlink()
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) not in (32, 33):
+                raise
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + 2.0
+            if now >= deadline:
+                raise
+            # A failed rmtree may have removed some entries. Recheck the root
+            # and enumerate the remaining contents, not the original inventory.
+            time.sleep(min(0.25, deadline - now))
         else:
-            child.unlink()
+            return
 
 
 def harvest_artifacts(
@@ -237,6 +371,7 @@ def harvest_artifacts(
     *,
     rebase_artifact: Callable[[Path, Path, Sequence[tuple[str, Path]], dict[str, object] | None], None] | None = None,
     suite_exports: dict[str, object] | None = None,
+    diagnose_io: bool = False,
 ) -> None:
     """Publish recoverable artifacts after the invocation or Sandbox has stopped."""
     journal = lease_root / _JOURNAL
@@ -248,7 +383,7 @@ def harvest_artifacts(
     if relative.anchor or not relative.parts or ".." in relative.parts or not host.is_absolute():
         raise ValueError("Invalid Windows Sandbox artifact recovery descriptor")
     mirror = lease_root / relative
-    _check_roots(mirror, host)
+    _check_roots(mirror, host, diagnose_io=diagnose_io)
     path_rebases = [(guest, Path(path)) for guest, path in descriptor["path_rebases"]]
     if suite_exports is not None:
         # A retry after a partial host harvest must project exactly the same bytes.
@@ -263,9 +398,11 @@ def harvest_artifacts(
             rebase_artifact(Path(source), Path(destination), path_rebases, export_projection)
 
     for relative in (_RUNS, _SUITES):
-        _publish_directories(mirror, host, relative, copy_file)
-    journal.unlink()
-    clear_artifact_mirror(mirror)
+        _publish_directories(mirror, host, relative, copy_file, diagnose_io=diagnose_io)
+    with _artifact_io(diagnose_io, "journal_unlink", "publication_journal"):
+        journal.unlink()
+    with _artifact_io(diagnose_io, "mirror_clear", "artifact_mirror"):
+        clear_artifact_mirror(mirror)
 
 
 def harvest_legacy_quick_test_artifacts(lease_root: Path, *, user_root: Path) -> None:

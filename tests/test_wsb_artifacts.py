@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -132,6 +133,70 @@ def test_clear_mirror_unlinks_redirected_entries_without_traversing_them(tmp_pat
     with pytest.raises(OSError, match="Redirected"):
         artifacts.clear_artifact_mirror(mirror / "redirected-root")
     assert sentinel.read_bytes() == b"exterior data"
+
+
+@pytest.mark.parametrize("winerror, retry", [(32, True), (33, True), (5, False), (None, False)])
+def test_clear_mirror_only_retries_transient_windows_sharing_errors(tmp_path, monkeypatch, winerror, retry):
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    locked = mirror / "locked"
+    locked.touch()
+    error = PermissionError(13, "private exception", str(locked))
+    error.winerror = winerror
+    original_unlink = Path.unlink
+    sleeps = []
+
+    def unlink(path, *args, **kwargs):
+        if path == locked and not sleeps:
+            raise error
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(artifacts, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(artifacts, "time", SimpleNamespace(monotonic=lambda: 0.25 * len(sleeps), sleep=sleeps.append))
+    if retry:
+        artifacts.clear_artifact_mirror(mirror)
+        assert sleeps == [0.25]
+        assert not list(mirror.iterdir())
+    else:
+        with pytest.raises(PermissionError) as failure:
+            artifacts.clear_artifact_mirror(mirror)
+        assert failure.value is error
+        assert not sleeps
+        assert locked.is_file()
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_clear_mirror_exhausts_retry_without_following_redirects(tmp_path, monkeypatch, redirect):
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "sentinel"
+    sentinel.touch()
+    if redirect:
+        _link(mirror / "redirect", outside)
+    locked = mirror / "locked"
+    locked.touch()
+    error = PermissionError(13, "private exception", str(locked))
+    error.winerror = 32
+    original_unlink = Path.unlink
+    sleeps = []
+
+    def unlink(path, *args, **kwargs):
+        if path == locked:
+            raise error
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(artifacts, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(artifacts, "time", SimpleNamespace(monotonic=lambda: 0.25 * len(sleeps), sleep=sleeps.append))
+    with pytest.raises(PermissionError) as failure:
+        artifacts.clear_artifact_mirror(mirror)
+    assert failure.value is error
+    assert sleeps == [0.25] * 8
+    assert locked.is_file()
+    assert sentinel.is_file()
 
 
 def test_replay_harvests_suite_and_keeps_existing_reports(tmp_path):

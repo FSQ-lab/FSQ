@@ -13,6 +13,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import cache
+from itertools import pairwise
 from math import ceil, hypot
 from pathlib import Path
 from types import FrameType
@@ -38,6 +39,7 @@ from fsq_agent.drivers._tree_compaction import (
 from fsq_agent.models import (
     ConfigurationError,
     SampleColorParams,
+    WindowsAssertElementsOrderParams,
     WindowsAssertNotVisibleParams,
     WindowsAssertVisibleParams,
     WindowsAssertWithAIParams,
@@ -942,6 +944,55 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 "visible_match_count": len(visible_matches),
             },
         )
+
+    @_windows_driver_tool("assertElementsOrder", description="Assert that Windows controls appear in the expected left-to-right or top-to-bottom order.")
+    def assert_elements_order(self, params: WindowsAssertElementsOrderParams) -> dict[str, object]:
+        return self._run_sync(lambda: self._assert_elements_order(params))
+
+    def _assert_elements_order(self, params: WindowsAssertElementsOrderParams) -> dict[str, object]:
+        window = self._require_window()
+        coordinates: dict[int, float] = {}
+        control_identities: set[tuple | int] = set()
+        missing_indexes: list[int] = []
+        horizontal = params.direction == "horizontal"
+        for index, element in enumerate(params.elements):
+            try:
+                control = self._visible_control_from_locator(window, element.locator.model_dump(exclude_none=True), exact_control_titles=True)
+            except LookupError:
+                missing_indexes.append(index)
+                continue
+            rect = self._element_rectangle(control)
+            if rect is None or rect["left"] >= rect["right"] or rect["top"] >= rect["bottom"]:
+                missing_indexes.append(index)
+                continue
+            if (runtime_id := self._element_runtime_id(control)) is not None:
+                control_identities.add(runtime_id)
+            elif (hwnd := self._native_win32_hwnd(control)) is not None:
+                control_identities.add(hwnd)
+            first, last = (rect["left"], rect["right"]) if horizontal else (rect["top"], rect["bottom"])
+            coordinates[index] = (first + last) / 2
+
+        total = len(params.elements)
+        expected = params.expected_order if params.expected_order is not None else list(range(total))
+        if not params.require_all:
+            expected = [index for index in expected if index in coordinates]
+        output = {
+            "direction": params.direction,
+            "elements_total": total,
+            "elements_found": len(coordinates),
+            "missing_indexes": missing_indexes,
+            "expected_order": expected,
+            "actual_order": sorted(coordinates, key=coordinates.__getitem__),
+            "positions": [{"index": index, "coordinate": center} for index, center in coordinates.items()],
+        }
+        if params.require_all and missing_indexes:
+            return self._failed("target_resolution_error", "Could not resolve enough Windows controls with usable bounds for the order assertion.", output=output)
+        if not params.require_all and len(control_identities) < 2:
+            return self._failed("target_resolution_error", "Could not verify at least two distinct Windows controls for the order assertion.", output=output)
+        tolerance = params.tolerance or 0
+        if any(previous > following + tolerance for previous, following in pairwise(coordinates[index] for index in expected)):
+            return self._failed("assertion_error", "Windows controls are not in the expected order.", output=output)
+        return self._passed(output)
 
     @_windows_driver_tool("inspectWithAI", description="Read pixel-only Windows visual content or locate visual candidates without performing an action.")
     def inspect_with_ai(self, params: WindowsInspectWithAIParams) -> dict[str, object]:
@@ -1850,7 +1901,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _control_from_kwargs(self, locator: dict[str, Any]) -> Any:
         if "title_re" in locator:
-            return self._control_by_title_re(locator)
+            return self._visible_control_from_locator(self._require_window(), locator)
 
         kwargs: dict[str, Any] = {}
         title = locator.get("title")
@@ -1870,10 +1921,11 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             return control.wrapper_object()
         raise self._control_lookup_error(kwargs)
 
-    def _control_by_title_re(self, locator: dict[str, Any]) -> Any:
-        scope = self._require_window()
+    def _visible_control_from_locator(self, scope: Any, locator: dict[str, Any], *, exact_control_titles: bool = False) -> Any:
         parent_kwargs = self._parent_locator_kwargs(locator)
         if parent_kwargs:
+            if exact_control_titles and "title" in parent_kwargs:
+                parent_kwargs["control_title"] = parent_kwargs.pop("title")
             visible_parents = filter(self._control_is_visible, self._matching_controls(scope, **parent_kwargs))
             scope = next(visible_parents, None)
             if scope is None:
@@ -1881,7 +1933,10 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             if next(visible_parents, None) is not None:
                 raise self._control_lookup_error(locator, "Multiple visible parent controls matched the Windows locator scope.")
 
-        visible_controls = filter(self._control_is_visible, self._matching_controls(scope, **self._target_locator_kwargs(locator)))
+        target_kwargs = self._target_locator_kwargs(locator)
+        if exact_control_titles and "title" in target_kwargs:
+            target_kwargs["control_title"] = target_kwargs.pop("title")
+        visible_controls = filter(self._control_is_visible, self._matching_controls(scope, **target_kwargs))
         index = locator.get("index")
         if index is None:
             control = next(visible_controls, None)
@@ -1910,15 +1965,16 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     def _target_locator_kwargs(self, locator: dict[str, Any]) -> dict[str, Any]:
         return {key: value for key in ("title", "title_re", "control_type", "automation_id", "class_name") if isinstance(value := locator.get(key), str) and value.strip()}
 
-    def _matching_controls(self, scope: Any, *, automation_id: str | None = None, title_re: str | None = None, **kwargs: Any) -> list[Any]:
+    def _matching_controls(self, scope: Any, *, automation_id: str | None = None, title_re: str | None = None, control_title: str | None = None, **kwargs: Any) -> list[Any]:
         candidates = self._control_descendants(self._resolve_scope_wrapper(scope), **kwargs)
-        if automation_id is None and title_re is None:
+        if automation_id is None and title_re is None and control_title is None:
             return candidates
         pattern = re.compile(title_re) if title_re is not None else None
         return [
             control
             for control in candidates
             if (automation_id is None or self._control_matches_automation_id(control, automation_id))
+            and (control_title is None or self._control_title(control) == control_title)
             and (pattern is None or ((title := self._control_title(control)) is not None and pattern.search(title) is not None))
         ]
 

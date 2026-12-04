@@ -2316,6 +2316,82 @@ def test_windows_title_re_yaml_reaches_driver_through_step_runner(monkeypatch, t
         harness.close()
 
 
+@pytest.mark.parametrize(
+    ("overrides", "third_title", "category", "actual_order"),
+    [
+        ({"direction": "horizontal"}, None, None, [0, 1]),
+        ({}, None, "assertion_error", [1, 0]),
+        ({"expected_order": [1, 0]}, None, None, [1, 0]),
+        ({"tolerance": 20}, None, None, [1, 0]),
+        ({"tolerance": 19}, None, "assertion_error", [1, 0]),
+        ({"direction": "horizontal"}, "Missing", "target_resolution_error", [0, 1]),
+        ({"direction": "horizontal", "require_all": False}, "Missing", None, [0, 1]),
+        ({"direction": "horizontal", "require_all": False}, "Apple", "target_resolution_error", [0]),
+        ({"direction": "horizontal", "require_all": False}, "same-control", "target_resolution_error", [0, 1]),
+        ({"direction": "horizontal", "require_all": False}, "unknown-identity", "target_resolution_error", [0, 1]),
+        ({"direction": "horizontal"}, "unknown-identity", None, [0, 1]),
+        ({"direction": "horizontal", "require_all": False}, "repeated-reference", "assertion_error", [0, 2, 1]),
+        ({"direction": "horizontal"}, "indexed-child", None, [0, 1]),
+        ({"direction": "horizontal"}, "ambiguous-parent", "target_resolution_error", []),
+        ({"direction": "horizontal"}, "Invalid", "target_resolution_error", [0, 1]),
+    ],
+)
+def test_windows_elements_order_uses_live_scoped_bounds(monkeypatch, overrides, third_title, category, actual_order) -> None:
+    from fsq_agent.drivers.windows._pywinauto import PywinautoWindowsDriver
+
+    def control(title, x, y, *, visible=True, width=10, runtime_id=(1, 1)):
+        return SimpleNamespace(
+            element_info=SimpleNamespace(runtime_id=runtime_id),
+            window_text=lambda: title,
+            is_visible=lambda: visible,
+            rectangle=lambda: SimpleNamespace(left=x, top=y, right=x + width, bottom=y + 10),
+        )
+
+    children = [
+        control("Apple - current title", 40, 0),
+        control("BBC Home", 200, 0, visible=False),
+        control("BBC Home", 0, 20, runtime_id=(1, 2)),
+        control("Invalid", 100, 0, width=0),
+    ]
+
+    def descendants(title=None):
+        # Native UIA name filtering would not match the titles read from these controls.
+        return children if title is None else []
+
+    pane = SimpleNamespace(is_visible=lambda: True, window_text=lambda: "Tabs", descendants=descendants)
+    panes = [pane]
+    if third_title == "ambiguous-parent":
+        panes.append(SimpleNamespace(is_visible=lambda: True, window_text=lambda: "Tabs"))
+    root = SimpleNamespace(descendants=lambda title=None: panes if title is None else [])
+    driver = PywinautoWindowsDriver()
+    monkeypatch.setattr(driver, "_require_window", lambda: root)
+    harness = WindowsHarness(driver=driver)
+    elements = [{"locator": {"title": "BBC Home", "parent_title": "Tabs"}}, {"locator": {"title_re": "^Apple", "parent_title": "Tabs"}}]
+    if third_title == "Apple":
+        children.append(control("Apple - duplicate", 80, 0))
+    elif third_title == "same-control":
+        children.append(control("BBC alternate title", 0, 20, runtime_id=(1, 2)))
+        elements[1] = {"locator": {"title": "BBC alternate title", "parent_title": "Tabs"}}
+    elif third_title == "unknown-identity":
+        children[0].element_info.runtime_id = 0
+    elif third_title == "repeated-reference":
+        elements.append(elements[0])
+    elif third_title in {"indexed-child", "ambiguous-parent"}:
+        children.insert(0, control("Apple - hidden", -80, 0, visible=False))
+        children.append(control("Apple - duplicate", -20, 0))
+        elements[1]["locator"]["index"] = 1
+    elif third_title is not None:
+        elements.append({"locator": {"title": third_title, "parent_title": "Tabs"}})
+    step = ExecutableStep(step_id="order", kind="assertion", action_name="assertElementsOrder", params={"elements": elements, **overrides})
+    try:
+        result = harness.invoke_action(step, HarnessContext(platform="windows"))
+    finally:
+        harness.close()
+    assert result.status == ("passed" if category is None else "failed")
+    assert result.failure_category == category
+    assert result.output["actual_order"] == actual_order
+
+
 def test_pywinauto_driver_control_returns_wrapper_for_exact_match() -> None:
     from fsq_agent.core.harness._pywinauto_driver import PywinautoWindowsDriver
 

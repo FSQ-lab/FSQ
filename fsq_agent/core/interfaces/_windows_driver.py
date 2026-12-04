@@ -6,6 +6,7 @@ from typing import Protocol, runtime_checkable
 from fsq_agent.core.interfaces._harness import DriverObservationInterface
 from fsq_agent.models import (
     SampleColorParams,
+    WindowsAssertElementsOrderParams,
     WindowsAssertNotVisibleParams,
     WindowsAssertVisibleParams,
     WindowsAssertWithAIParams,
@@ -51,6 +52,8 @@ class WindowsDriverInterface(DriverObservationInterface, Protocol):
     def assert_visible(self, params: WindowsAssertVisibleParams) -> dict[str, object]: ...
 
     def assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]: ...
+
+    def assert_elements_order(self, params: WindowsAssertElementsOrderParams) -> dict[str, object]: ...
 
     def assert_with_ai(self, params: WindowsAssertWithAIParams) -> dict[str, object]: ...
 

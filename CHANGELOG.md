@@ -4,6 +4,8 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
+- Add Windows `assertElementsOrder` to record and replay deterministic horizontal or vertical control order checks, including Edge tab reordering (#138).
+
 ## [0.4.8] - 2026-12-03
 
 - Add Workspace-independent `fsq sandbox start`, `mount`, `status`, and `stop` for an interactive, FSQ-owned Windows Sandbox with reusable mappings, one-time guest setup, and an expiring idle lease. Windows `quick-test run`, `case create`, and `case test` selecting WSB can reuse a healthy owned instance; `quick-test replay` and Control Plane do not attach.

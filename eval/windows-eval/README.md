@@ -419,10 +419,9 @@ FSQ exit 非零、执行超时、eval 的 postconfig 阻塞各自记录，未评
 
 ## 评测流程和版本控制
 
-外部只读输入为
-`C:\Users\toyu\code\WindowsAgentArena\src\win-arena-container\client\evaluation_examples_windows`。
+原始只读评测集已内置于仓库内 `eval/windows-eval/waa_cases/`（`evaluation_examples_windows/` 与 `assets/history_empty.sqlite`），运行 case 不再依赖外部 WindowsAgentArena 仓库。
 默认完整 `test_all.json` + `examples`（154 cases、12 domains）；
-`examples_noctxt` 需显式选择。
+`examples_noctxt` 需显式选择。如需覆盖路径，可通过 `--cases-dir` 指定。
 
 默认是调试模式：一次命令中同一应用的 case 复用一个独占 Sandbox，
 部署/初始化一次，不重启、不恢复应用文件/profile/偏好。**每条完成评分和证据导出后，
@@ -539,7 +538,6 @@ junction 指向它；启动适配仅增加此测试 profile 和关闭首次运�
 ```powershell
 $E = 'C:\Users\toyu\code\FSQ\eval\windows-eval'
 & "$E\.venv\Scripts\python.exe" "$E\run.py" `
-  --waa-repo 'C:\Users\toyu\code\WindowsAgentArena' `
   --execute --confirm-isolated-desktop --smoke `
   --runtime-python 'C:\Users\toyu\.fsq-waa\runtimes\99b2d7e1f99e\venv\Scripts\python.exe' `
   --python-base 'C:\Users\toyu\.fsq-waa\tools\python\cpython-3.12.12-windows-x86_64-none' `

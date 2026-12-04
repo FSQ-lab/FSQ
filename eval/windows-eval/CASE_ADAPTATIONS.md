@@ -11,7 +11,7 @@ JSON 内容/哈希一致。共 17 个逻辑 case，不将两个变体重复计�
 - 指令合成入口：[goal_context.py](goal_context.py)；
   原始说明保留为 `original_instruction`，本地说明为 `adapted_instruction`，
   真正传给 FSQ 的文本为 `submitted_goal`。
-- 原始输入仍从 WindowsAgentArena 仓库读取，**不修改、不复制替换原始 JSON**。
+- 原始输入从仓库内只读镜像 `eval/windows-eval/waa_cases/evaluation_examples_windows/` 读取，**保持上游原始 JSON 字节不变**。
   清单逐条绑定原始文件 SHA256，未知 case 或哈希改变明确失败，须重新检查适配。
 - **不修改**任务原文、原始 setup JSON、URL、测试素材、evaluator、getter、
   expected 值或评分算法，不将评分器改为追随 agent 临时创建的 profile。
@@ -72,8 +72,7 @@ Do Not Track 这条任务本身读 Preferences 评分，并不依赖 CDP 评分�
 ## 修改了哪些 case、修改原因
 
 下表每条均应用上述 **1—5 项**；原任务与评分保持不变。
-原始路径均为 WindowsAgentArena 的
-`evaluation_examples_windows/{examples|examples_noctxt}/chrome/<case ID>.json`。
+原始路径均为仓库内 `eval/windows-eval/waa_cases/evaluation_examples_windows/{examples|examples_noctxt}/chrome/<case ID>.json`。
 清单中的 `source_sha256` 为逐文件依据。
 
 | Case ID | 原始任务摘要 | 修改点 | 修改原因 |

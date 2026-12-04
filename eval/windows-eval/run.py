@@ -24,10 +24,9 @@ from notepad_artifact import load_artifact, provision_notepad
 from output_layout import auxiliary_directory, create_run_directory, read_json, save_report, update_index, write_json
 from retained_case import execute_retained_case
 from session_reset import APP_LIFECYCLE, DEBUG_MODE, ResetFailure, execution_mode, require_execution_support, reset_contract
-from waa_eval import CaseSuite, sha256
+from waa_eval import DEFAULT_CASES_ROOT, CaseSuite, resolve_case_paths, sha256
 from wsb_driver import EVAL_ROOT, SandboxSession, contained_output
 
-DEFAULT_WAA = Path(r"C:\Users\toyu\code\WindowsAgentArena")
 FSQ_ROOT = EVAL_ROOT.parents[1]
 
 # System commands are fixed guest compatibility creation and verified app deployment.
@@ -50,7 +49,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Original mixed-path guest junction failed' }
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--waa-repo", type=Path, default=DEFAULT_WAA)
+    parser.add_argument(
+        "--cases-dir",
+        type=Path,
+        default=DEFAULT_CASES_ROOT,
+        help="Path to bundled eval/windows-eval/waa_cases (default)",
+    )
     parser.add_argument("--variant", choices=["examples", "examples_noctxt"], default="examples")
     parser.add_argument("--smoke", action="store_true", help="Only the original two Notepad cases")
     parser.add_argument("--domain", action="append")
@@ -179,8 +183,8 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
     if not bootstrap_source and not args.diagnose_applications:
         bootstrap_source = {"chrome": EVAL_ROOT / "bootstrap-chrome-user.ps1", "msedge": EVAL_ROOT / "bootstrap-edge.ps1"}.get(domain)
     guest_sites = [rf"C:\waa_site_{i}" for i in range(len(packages))]
-    examples = args.waa_repo.resolve() / "src/win-arena-container/client/evaluation_examples_windows"
-    reference_seed = args.waa_repo / "src/win-arena-container/client/desktop_env/assets/history_empty.sqlite"
+    examples, assets_dir = resolve_case_paths(args.cases_dir)
+    reference_seed = (assets_dir / "history_empty.sqlite") if assets_dir else None
     request = {
         "domain": domain,
         "fsq_sources": sources,
@@ -188,7 +192,7 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
         "fsq_timeout": args.fsq_timeout,
         "has_assets": bool(args.asset_cache),
         "allow_case_downloads": args.allow_case_downloads,
-        "reference_seed_sha256": sha256(reference_seed) if reference_seed.is_file() else None,
+        "reference_seed_sha256": sha256(reference_seed) if reference_seed is not None and reference_seed.is_file() else None,
         "bootstrap": r"C:\waa_bootstrap\bootstrap.ps1" if bootstrap_source else None,
         "diagnose_applications": args.diagnose_applications,
         "verify_session_reuse": getattr(args, "verify_session_reuse", False),
@@ -247,8 +251,8 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
         # A single app exchange is mounted once. Each case has a distinct child directory.
         session.share(directory, r"C:\waa_exchange", writable=True)
         session.share(examples, r"C:\waa_cases")  # JSON only; no upstream executable Python mount.
-        if request["reference_seed_sha256"]:
-            session.share(args.waa_repo / "src/win-arena-container/client/desktop_env/assets", r"C:\waa_reference_assets")
+        if request["reference_seed_sha256"] and assets_dir is not None:
+            session.share(assets_dir, r"C:\waa_reference_assets")
         session.share(FSQ_ROOT, r"C:\fsq_source")
         session.share(EVAL_ROOT, r"C:\waa_eval")
         if domain == "windows_calc" and getattr(args, "calculator_artifact", None):
@@ -352,7 +356,7 @@ def execute_application(args, cases, sources, directory: Path, *, close_on_exit=
 def main():
     args = arguments()
     session_mode = selected_session_mode(args)
-    suite = CaseSuite(args.waa_repo, args.variant)
+    suite = CaseSuite(args.cases_dir, args.variant)
     selected = suite.select(smoke=args.smoke, domains=args.domain, ids=args.case_id)
     goal_policies = {case.domain: build_goal_context(case.load(), case_sha256=case.identity()["sha256"])["policy"] for case in selected}
     unique_goal_policies = set(goal_policies.values())
@@ -555,8 +559,6 @@ def validate_execution(args, inventory, report):
         raise ValueError("Execution needs explicit isolation, runtime, packages, provider snapshot and baseline")
     if args.fsq_timeout <= 0 or args.session_timeout <= args.fsq_timeout:
         raise ValueError("Require 0 < FSQ timeout < whole session timeout")
-    if not inventory["waa_worktree_clean"]:
-        raise ValueError("Original WAA repository is dirty; exact reference execution blocked")
     if not args.runtime_python.is_file() or not (args.python_base / "python.exe").is_file():
         raise SandboxFailure("runtime.preparation", "python_path_missing", "Supply the confirmed existing FSQ runtime and its sys.base_prefix containing python.exe.")
     for package in args.site_packages + args.optional_site_packages:

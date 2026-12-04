@@ -63,7 +63,7 @@ def test_host_calculator_debug_reaches_session_allocation_but_reset_does_not(tmp
         site_packages=[],
         optional_site_packages=[],
         guest_bootstrap=None,
-        waa_repo=tmp_path,
+        cases_dir=tmp_path,
         fsq_timeout=1200,
         asset_cache=None,
         allow_case_downloads=False,

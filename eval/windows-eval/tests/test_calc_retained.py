@@ -11,19 +11,18 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-from test_adapter import WAA
 
 import guest_runner as guest
 import launch_context
 import session_reset as reset
 from goal_context import build_goal_context
 from native_rules import BlockedRule
-from waa_eval import sha256
+from waa_eval import DEFAULT_CASES_ROOT, resolve_case_paths, sha256
 from wsb_driver import fsq_command
 
 STOP_VERIFIED = reset.stop_verified
 DOCUMENT = r"C:\Users\Docker\Downloads\Customers_New_7digit_Id.xlsx"
-CASE = WAA / "src/win-arena-container/client/evaluation_examples_windows/examples/libreoffice_calc/0bf05a7d-b28b-44d2-955a-50b41e24012a-WOS.json"
+CASE = resolve_case_paths(DEFAULT_CASES_ROOT)[0] / "examples/libreoffice_calc/0bf05a7d-b28b-44d2-955a-50b41e24012a-WOS.json"
 
 
 @pytest.fixture(autouse=True)

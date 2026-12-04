@@ -4,18 +4,16 @@
 import ast
 import copy
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 from urllib import request
 
 import pytest
-from native_rules import BlockedRule, NativeEnvironment, case_coverage, evaluate, metric
-from waa_eval import CaseSuite
-from wsb_driver import SandboxSession, contained_output, fsq_command
 
-WAA = Path(os.environ.get("WAA_REPO", r"C:\Users\toyu\code\WindowsAgentArena"))
+from native_rules import BlockedRule, NativeEnvironment, case_coverage, evaluate, metric
+from waa_eval import DEFAULT_CASES_ROOT, CaseSuite, resolve_case_paths
+from wsb_driver import SandboxSession, contained_output, fsq_command
 
 
 @pytest.fixture(autouse=True)
@@ -25,7 +23,7 @@ def no_network(monkeypatch):
 
 @pytest.fixture
 def suite():
-    return CaseSuite(WAA)
+    return CaseSuite(DEFAULT_CASES_ROOT)
 
 
 def case(func="exact_match", **changes):
@@ -50,6 +48,18 @@ def test_complete_original_manifest_and_stage_coverage(suite):
         assert set(recorded["coverage"]["rules"]) == {"setup", "result", "expected", "metric"}
         assert recorded["coverage"]["fully_supported"] == (not recorded["coverage"]["gaps"])
     assert all(case_coverage(c.load())["fully_supported"] for c in suite.select(smoke=True))
+
+
+def test_bundled_cases_suite_requires_no_external_waa_repo():
+    suite = CaseSuite()
+    assert suite.cases_dir == DEFAULT_CASES_ROOT.resolve()
+    examples, assets = resolve_case_paths()
+    assert examples == suite.examples
+    assert assets is not None and (assets / "history_empty.sqlite").is_file()
+    inventory = suite.inventory()
+    assert inventory["case_count"] == 154
+    assert any(key.endswith("history_empty.sqlite") for key in inventory["reference_sources"])
+    assert any(key.endswith("test_all.json") for key in inventory["reference_sources"])
 
 
 @pytest.mark.parametrize(

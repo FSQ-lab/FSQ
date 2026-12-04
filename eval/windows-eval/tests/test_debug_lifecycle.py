@@ -281,7 +281,7 @@ def test_controller_failure_closes_only_after_verified_owned_automation_stop_fai
     args.site_packages = []
     args.python_base = tmp_path
     with pytest.raises(TimeoutError):
-        driver.execute_application(args, driver.CaseSuite(driver.DEFAULT_WAA).select(smoke=True), {}, tmp_path / "session")
+        driver.execute_application(args, driver.CaseSuite(driver.DEFAULT_CASES_ROOT).select(smoke=True), {}, tmp_path / "session")
     assert policies == [not verified_failure]
     lifecycle = json.loads((tmp_path / "session/lifecycle.json").read_bytes())
     if verified_failure:

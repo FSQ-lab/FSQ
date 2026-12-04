@@ -230,14 +230,14 @@ def test_app_host_uses_one_session_and_unique_case_requests(tmp_path, monkeypatc
 
     monkeypatch.setattr(driver, "SandboxSession", Session)
     monkeypatch.setattr(driver, "provision_notepad", lambda *a: calls.append("provision") or {})
-    suite = driver.CaseSuite(driver.DEFAULT_WAA, "examples")
+    suite = driver.CaseSuite(driver.DEFAULT_CASES_ROOT, "examples")
     cases = suite.select(smoke=True)
     args = SimpleNamespace(
         diagnose_applications=False,
         verify_session_reuse=False,
         site_packages=[],
         optional_site_packages=[],
-        waa_repo=driver.DEFAULT_WAA,
+        cases_dir=driver.DEFAULT_CASES_ROOT,
         fsq_timeout=10,
         asset_cache=None,
         allow_case_downloads=False,
@@ -558,18 +558,17 @@ def test_unsupported_host_domain_starts_nothing(tmp_path, monkeypatch):
         raise AssertionError("unsupported reset must not start a Sandbox")
 
     monkeypatch.setattr(driver, "SandboxSession", forbidden)
-    cases = driver.CaseSuite(driver.DEFAULT_WAA).select(domains=["settings"])[:2]
+    cases = driver.CaseSuite(driver.DEFAULT_CASES_ROOT).select(domains=["settings"])[:2]
     results = driver.execute_application(SimpleNamespace(diagnose_applications=False), cases, {}, tmp_path)
     assert all(r["status"] == "blocked_execution" and r["cleanup"] == "no_sandbox_started" for r in results)
 
 
 def test_original_supported_configs_and_edge_aliases_are_validated(monkeypatch):
     import guest_runner as guest
-    from run import DEFAULT_WAA
     from session_reset import require_case_reset
-    from waa_eval import CaseSuite
+    from waa_eval import DEFAULT_CASES_ROOT, CaseSuite
 
-    suite = CaseSuite(DEFAULT_WAA)
+    suite = CaseSuite(DEFAULT_CASES_ROOT)
     monkeypatch.setattr(guest, "CASES", suite.examples)
     checked = 0
     for case in suite.cases:

@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-from test_adapter import WAA
 from test_calc_retained import fake_process
 
 import guest_runner as guest
@@ -17,7 +16,7 @@ import image_rules
 import native_rules
 import process_rules
 import session_reset as reset
-from waa_eval import sha256
+from waa_eval import DEFAULT_CASES_ROOT, resolve_case_paths, sha256
 
 
 def cleanup_command(destination=r"C:\Users\Docker\Downloads\renamed-image.png", target="mspaint.exe", delay=2):
@@ -173,7 +172,7 @@ def test_targeted_cleanup_does_not_close_other_task_helpers(paint_processes):
 
 
 def test_all_original_paint_cases_have_id_independent_capability_results():
-    sources = WAA / "src" / "win-arena-container" / "client" / "evaluation_examples_windows" / "examples" / "microsoft_paint"
+    sources = resolve_case_paths(DEFAULT_CASES_ROOT)[0] / "examples" / "microsoft_paint"
     cases = [json.loads(path.read_bytes()) for path in sources.glob("*.json")]
     assert len(cases) == 3
     for config in cases:
@@ -288,7 +287,7 @@ def test_paint_unknown_scripts_do_not_bypass_preflight_without_literal_kill(comm
 
 
 def test_resize_postconfig_matches_original_and_never_executes_name_kill(tmp_path, monkeypatch):
-    sources = WAA / "src" / "win-arena-container" / "client" / "evaluation_examples_windows" / "examples" / "microsoft_paint"
+    sources = resolve_case_paths(DEFAULT_CASES_ROOT)[0] / "examples" / "microsoft_paint"
     source = next(path for path in sources.glob("*.json") if json.loads(path.read_bytes())["evaluator"]["result"]["type"] == "image_dimension_matches_input")
     case = json.loads(source.read_bytes())
     command = next(step["parameters"]["command"] for step in case["evaluator"]["postconfig"] if step["type"] == "execute")

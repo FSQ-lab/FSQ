@@ -68,7 +68,7 @@ def test_report_records_action_and_no_created_session(tmp_path, monkeypatch, cap
     site = root / "site"
     site.mkdir()
     args = SimpleNamespace(
-        waa_repo=driver.DEFAULT_WAA,
+        cases_dir=driver.DEFAULT_CASES_ROOT,
         variant="examples",
         smoke=True,
         domain=None,

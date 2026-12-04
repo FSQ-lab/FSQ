@@ -13,13 +13,13 @@ from case_control import finish_controller, load_bound_request, publish_request,
 from goal_context import CHROME_OVERRIDES
 from output_layout import write_json
 from session_reset import APP_LIFECYCLE, DEBUG_MODE, require_execution_support
-from waa_eval import sha256
+from waa_eval import resolve_case_paths, sha256
 from wsb_driver import EVAL_ROOT, SandboxSession
 
 
 def build_request(args, case, sources, sandbox_id):
-    examples = args.waa_repo.resolve() / "src" / "win-arena-container" / "client" / "evaluation_examples_windows"
-    seed = args.waa_repo / "src" / "win-arena-container" / "client" / "desktop_env" / "assets" / "history_empty.sqlite"
+    examples, assets_dir = resolve_case_paths(args.cases_dir)
+    seed = (assets_dir / "history_empty.sqlite") if assets_dir else None
     identity = case.identity()
     request = {
         "sandbox_id": sandbox_id,
@@ -34,7 +34,7 @@ def build_request(args, case, sources, sandbox_id):
         "config_snapshot_sha256": sha256(args.fsq_config_snapshot / "config.yaml") if args.fsq_config_snapshot else None,
         "has_assets": bool(args.asset_cache),
         "allow_case_downloads": args.allow_case_downloads,
-        "reference_seed_sha256": sha256(seed) if seed.is_file() else None,
+        "reference_seed_sha256": sha256(seed) if seed is not None and seed.is_file() else None,
         "application_catalogue_sha256": sha256(EVAL_ROOT.parents[1] / "fsq_agent" / "config" / "applications.windows.yaml"),
         "case_overrides_sha256": sha256(CHROME_OVERRIDES) if case.domain == "chrome" else None,
         "session_mode": DEBUG_MODE,

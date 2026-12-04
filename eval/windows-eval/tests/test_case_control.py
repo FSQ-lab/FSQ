@@ -322,7 +322,8 @@ def retained_inputs(tmp_path, monkeypatch):
     catalogue.parent.mkdir(parents=True)
     catalogue.write_text("fixture")
     monkeypatch.setattr(retained_case, "EVAL_ROOT", eval_root)
-    examples = root / "WAA" / "src" / "win-arena-container" / "client" / "evaluation_examples_windows"
+    cases_root = root / "cases_root"
+    examples = cases_root / "evaluation_examples_windows"
     source = examples / "examples" / "notepad" / "one.json"
     source.parent.mkdir(parents=True)
     source.write_text("{}")
@@ -333,7 +334,7 @@ def retained_inputs(tmp_path, monkeypatch):
     snapshot.mkdir()
     (snapshot / "config.yaml").write_text("PRIVATE_CONFIG_CONTENT")
     args = SimpleNamespace(
-        waa_repo=root / "WAA",
+        cases_dir=cases_root,
         site_packages=[root / "site"],
         optional_site_packages=[],
         python_base=python,

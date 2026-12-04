@@ -33,7 +33,8 @@ Use when `harness.platform` is macOS. This skill contains macOS-specific stabili
 
 - Call `ui_snapshot` after launch, navigation, modal/sheet changes, dynamic search results, or locator ambiguity/failure; it returns a compact single-string XML envelope (`format: "xml"`, `xml`, `coverage`, `compaction`) with `XCUIElementType*` tags and locator-aligned attributes (`identifier`, `label`, `title`, `value`, `role`, `x`, `y`, `width`, `height`) rather than nested JSON `root` dictionaries. Reuse unambiguous locators for consecutive deterministic controls on an unchanged view; keep required checkpoint and final assertions.
 - Use `inspect_element` (`inspectElement`) on a uniquely resolved `target` or `locator` to read unclipped `label`, `value`, `title`, `text`, `placeholder_value`, `bounds`, or exact boolean states (`enabled`, `focused`, `selected`, `hittable`, `displayed`) when `ui_snapshot` clips strings at 160 characters or omits default booleans. Note that `SecureTextField` `text` and `value` are intentionally withheld as `unavailable` (`protected_text`).
-- Use `scroll_on` (`scrollOn`) on a resolved scroll container/view or explicit `point` with finite `delta_y` and/or `delta_x` (under macOS CGEvent wheel semantics, negative `delta_y` scrolls content down toward lower items; positive `delta_y` scrolls content up) for long lists, tables, settings panes, and documents instead of misusing `drag_to`.
+- Use `scroll_on` (`scrollOn`) on a resolved scroll container/view (`locator` or `target` preferred; avoid explicit `point` when a container locator exists, since absolute `point` coordinates prevent automatic Case recording) with finite `delta_y` and/or `delta_x` (under macOS CGEvent wheel semantics, negative `delta_y` scrolls content down toward lower items; positive `delta_y` scrolls content up) for long lists, tables, settings panes, and documents instead of misusing `drag_to`.
+- For `drag_to`, prefer structural `locator` or semantic `target` endpoints for both `source` and `destination`; use explicit `point` only when no accessible endpoint exists, because absolute `point` coordinates prevent automatic Case recording.
 - Use `inspect_with_ai` (`inspectWithAI`) only for pixel-only content or targets unresolved after structural refinement. `extract` reads content; `locate` returns current SDK-validated coordinates on supported single-main-display topology. `pointer_mapping_unavailable` supplies no usable coordinates. Neither mode asserts or acts.
 - Do not probe AI visual tools without explicit Run eligibility. Per-frame authorization still applies; on `privacy_blocked` or `provider_unavailable`, stop AI visual calls and report unverified checks.
 - Measure exact RGB with authoritative application readback or local `sample_color`; prefer a small uniform interior region away from text and edges. Never use a model estimate as a color value.
@@ -60,7 +61,7 @@ Use when `harness.platform` is macOS. This skill contains macOS-specific stabili
 - Use `search_artifact` and `read_artifact_slice` only to inspect evidence and choose the next action; never treat helper reads, `inspect_element`, `inspect_with_ai`, screenshot paths, or `ui_snapshot` narration as completed verification.
 - Finish every required verification step with the matching assertion tool:
   - Prefer deterministic `assert` (`assert_state`) for exact or substring text (`equals` / `contains` over `attribute`) and boolean states (`enabled`, `focused`, `selected`, `hittable`, `displayed`), `assert_visible` for required element visibility, `assert_not_visible` for required element absence/hiding, and `assert_elements_order` for vertical or horizontal visual order.
-  - Reserve `assert_with_ai` strictly for pure visual appearance, custom-canvas, map, or image-content checks that accessible attributes do not expose, supplying `assertion`, `surface`, and either `region: {"kind": "image_rect", "rect": ...}` or `full_screen_reason`. Interpret tri-state `outcome` truthfully (`passed`, `failed`, or `inconclusive` / `incomplete` when unverified; never claim `inconclusive` passed or failed the assertion).
+  - Reserve `assert_with_ai` strictly for pure visual appearance, custom-canvas, map, or image-content checks that accessible attributes do not expose, supplying `assertion`, `surface`, and either `full_screen_reason` (preferred when automatic Case recording is desired) or `region: {"kind": "image_rect", "rect": ...}` (note that pixel `region` prevents automatic Case recording). Interpret tri-state `outcome` truthfully (`passed`, `failed`, or `inconclusive` / `incomplete` when unverified; never claim `inconclusive` passed or failed the assertion).
 
 ## Argument Rules
 
@@ -120,21 +121,13 @@ Use when `harness.platform` is macOS. This skill contains macOS-specific stabili
 }
 ```
 
-### Scoped `assertWithAI`
+### Recordable `assertWithAI` (full screen with reason)
 
 ```json
 {
   "assertion": "The preview canvas renders a blue bar chart with three bars.",
   "surface": "custom_canvas",
-  "region": {
-    "kind": "image_rect",
-    "rect": {
-      "left": 100,
-      "top": 120,
-      "right": 640,
-      "bottom": 480
-    }
-  }
+  "full_screen_reason": "Verify the rendered chart appearance without binding to pixel region coordinates so the Case remains recordable."
 }
 ```
 

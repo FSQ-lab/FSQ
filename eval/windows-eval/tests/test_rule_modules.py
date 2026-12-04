@@ -230,3 +230,27 @@ def test_explorer_png_exclusion_and_folder_move_projection(tmp_path):
     (home / "Downloads/Folder").mkdir()
     (home / "Downloads/Folder/note.txt").write_text("test")
     assert get("is_files_moved_downloads", {"folder_name": "Folder", "file_name": "note.txt"}, env) == "false"
+
+
+@pytest.mark.parametrize(
+    ("preferences", "expected"),
+    [
+        ({"default_search_provider": {"synced_guid": "485bf7d3-0215-45af-87dc-538868000092"}}, "DuckDuckGo"),
+        ({"default_search_provider": {"guid": "485bf7d3-0215-45af-87dc-538868000092", "reset_occurred": False}}, "DuckDuckGo"),
+        (
+            {"default_search_provider_data": {"mirrored_template_url_data": {"synced_guid": "485bf7d3-0215-45af-87dc-538868000003"}}},
+            "Google",
+        ),
+        (
+            {"default_search_provider_data": {"mirrored_template_url_data": {"short_name": "CustomEngine"}}},
+            "CustomEngine",
+        ),
+        ({}, "Unknown"),
+    ],
+)
+def test_edge_default_search_engine_supports_legacy_and_modern_preferences(tmp_path, preferences, expected):
+    env = NativeEnvironment(tmp_path / "cache", home=tmp_path / "home")
+    root = env.home / "AppData/Local/Microsoft/Edge/User Data/Default"
+    root.mkdir(parents=True)
+    (root / "Preferences").write_text(json.dumps(preferences), encoding="utf-8")
+    assert browser_get("default_search_engine_from_edge", {}, env) == expected

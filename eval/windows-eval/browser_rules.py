@@ -192,10 +192,17 @@ def get(kind, config, env):
             "485bf7d3-0215-45af-87dc-538868000002": "Yahoo!",
             "485bf7d3-0215-45af-87dc-538868000092": "DuckDuckGo",
         }
-        guid = data.get("default_search_provider", {}).get("synced_guid" if edge else "guid")
+        provider = data.get("default_search_provider") or {}
+        provider_data = data.get("default_search_provider_data") or {}
+        template_data = provider_data.get("template_url_data") or {}
         if edge:
             engines["485bf7d3-0215-45af-87dc-538868000015"] = "Yandex"
-        return engines.get(guid, "Unknown" if edge else data.get("default_search_provider_data", {}).get("template_url_data", {}).get("short_name", "Google"))
+            mirrored = provider_data.get("mirrored_template_url_data") or {}
+            guid = provider.get("synced_guid") or provider.get("guid") or mirrored.get("synced_guid") or template_data.get("synced_guid")
+            fallback = mirrored.get("short_name") or template_data.get("short_name") or "Unknown"
+            return engines.get(guid, fallback)
+        guid = provider.get("guid")
+        return engines.get(guid, template_data.get("short_name", "Google"))
     raise BlockedRule("browser_getter_not_implemented:" + kind)
 
 

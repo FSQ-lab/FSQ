@@ -50,6 +50,7 @@ WebMouseButton: TypeAlias = Literal["left", "right", "middle"]
 WebWaitUntil: TypeAlias = Literal["commit", "domcontentloaded", "load", "networkidle"]
 WebWaitForState: TypeAlias = Literal["visible", "hidden", "attached", "detached"]
 WindowsMouseButton: TypeAlias = Literal["left", "right", "middle"]
+WindowsOrderDirection: TypeAlias = Literal["vertical", "horizontal"]
 MacOSOrderDirection: TypeAlias = Literal["vertical", "horizontal"]
 IOSSwipeDirection: TypeAlias = Literal["up", "down", "left", "right"]
 
@@ -1129,6 +1130,25 @@ class WindowsAssertNotVisibleParams(_WindowsTargetParams):
     def _reject_index(self) -> "WindowsAssertNotVisibleParams":
         if self.locator.index is not None:
             raise ValueError("index is invalid for assert_not_visible")
+        return self
+
+
+class WindowsAssertElementsOrderParams(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "Assert the relative order of Windows controls along one axis using their current bounds, not screenshots."},
+    )
+
+    elements: list[_WindowsTargetParams] = Field(min_length=2, description="Control locators to compare, in expected order unless expected_order is supplied.")
+    direction: WindowsOrderDirection = Field(default="vertical", description="Horizontal is left to right; vertical is top to bottom.")
+    expected_order: list[int] | None = Field(default=None, description="Complete zero-based permutation of the elements; omit to use authored order.")
+    tolerance: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="Allowed adjacent reversal in pixels. Defaults to zero; equal centers are allowed.")
+    require_all: bool = Field(default=True, description="Require every control to resolve. If false, at least two comparable controls are still required.")
+
+    @model_validator(mode="after")
+    def _validate_expected_order(self) -> "WindowsAssertElementsOrderParams":
+        if self.expected_order is not None and sorted(self.expected_order) != list(range(len(self.elements))):
+            raise ValueError("expected_order must contain each zero-based element index exactly once")
         return self
 
 

@@ -164,6 +164,26 @@ def test_windows_title_re_is_a_standalone_locator_and_preserves_pattern() -> Non
     assert params.model_dump(mode="json", exclude_none=True) == {"locator": {"title_re": pattern}}
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"elements": [{"locator": {"title": "First"}}]},
+        {"elements": [{"locator": {"title": "First"}}, {"locator": {}}]},
+        {"elements": [{"locator": {"title": "First"}}, {"point": {"x": 1, "y": 2}}]},
+        {"expected_order": [0]},
+        {"expected_order": [1, 1]},
+        {"expected_order": [0, 2]},
+        {"direction": "diagonal"},
+        {"tolerance": -1},
+        {"tolerance": float("inf")},
+    ],
+)
+def test_windows_elements_order_rejects_invalid_assertions(overrides) -> None:
+    params = {"elements": [{"locator": {"title": "First"}}, {"locator": {"title": "Second"}}], **overrides}
+    with pytest.raises(ValidationError):
+        models.WindowsAssertElementsOrderParams.model_validate(params)
+
+
 def test_capability_parameter_schemas_include_llm_facing_guidance() -> None:
     wait_schema = WaitMsParams.model_json_schema()
     android_swipe_schema = AndroidSwipeParams.model_json_schema()

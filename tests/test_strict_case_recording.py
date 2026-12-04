@@ -734,7 +734,7 @@ def test_record_dynamic_rejects_absolute_coordinates_across_all_platforms(tmp_pa
     assert "recording.absolute_coordinates_unsupported" in recording.warnings
 
 
-def test_record_dynamic_windows_locator_and_whole_frame_assert_with_ai_still_publish(tmp_path: Path) -> None:
+def test_record_dynamic_windows_locator_and_assertions_still_publish(tmp_path: Path) -> None:
     run_dir = tmp_path / "runs" / "win-locator-ok"
     run_dir.mkdir(parents=True)
     events_path = run_dir / "events.jsonl"
@@ -751,6 +751,7 @@ def test_record_dynamic_windows_locator_and_whole_frame_assert_with_ai_still_pub
     settings = Settings(output=output_settings, harness=HarnessSettings(platform="windows"))
     literal_locator = {"title": "Progress [1] - 25%", "control_type": "MenuItem"}
     regex_locator = {"title_re": r" Progress \[(?P<job>\d+)\] - \d+% ", "control_type": "MenuItem"}
+    order_params = {"elements": [{"locator": literal_locator}, {"locator": regex_locator}], "direction": "horizontal", "expected_order": [1, 0], "tolerance": 2}
     events = [
         ("call-1", "click_on", "clickOn", {"locator": literal_locator}),
         ("call-2", "click_on", "clickOn", {"locator": regex_locator}),
@@ -760,6 +761,7 @@ def test_record_dynamic_windows_locator_and_whole_frame_assert_with_ai_still_pub
             "assertWithAI",
             {"assertion": "Verify About Microsoft Edge version is visible", "surface": "appearance", "full_screen_reason": "Verify whole-window About section"},
         ),
+        ("call-4", "assert_elements_order", "assertElementsOrder", order_params),
     ]
     for call_id, tool_name, alias, params in events:
         _write_event(
@@ -801,6 +803,7 @@ def test_record_dynamic_windows_locator_and_whole_frame_assert_with_ai_still_pub
     metadata, commands = yaml.safe_load_all(recording.published_case_path.read_text(encoding="utf-8"))
     assert metadata["schemaVersion"] == "fsq.ai-test/v1"
     assert commands[:2] == [{"clickOn": {"locator": literal_locator}}, {"clickOn": {"locator": regex_locator}}]
+    assert commands[-1] == {"assertElementsOrder": {**order_params, "require_all": True}}
 
 
 def test_publish_recorded_case_rejects_candidate_containing_absolute_point(tmp_path: Path) -> None:

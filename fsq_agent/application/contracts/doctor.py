@@ -18,7 +18,6 @@ class PlatformDiagnosticContext(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     platform: Literal["android", "web", "windows", "macos", "ios"]
     application_pending: bool = False
-    workspace_pending: bool = False
     require_explicit_selection: bool = False
     sandbox: SandboxBackend | None = None
     target_id: str | None = Field(
@@ -43,22 +42,9 @@ class PlatformDiagnosticContext(BaseModel):
 
 class DoctorRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    current_directory: Path
     sandbox: SandboxBackend | None = None
-
-
-class RegisteredPlatformDoctorRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    workspace_name: str = Field(min_length=1, max_length=200)
-    platform: Literal["android", "web", "windows", "macos", "ios"]
+    platform: Literal["android", "web", "windows", "macos", "ios"] | None = None
     user_config_root: Path | None = None
-    target_id: str | None = Field(default=None, min_length=1, max_length=256, pattern=r"^[A-Za-z0-9_.:@-]+$")
-
-    @model_validator(mode="after")
-    def _mobile_target_only(self):
-        if self.target_id is not None and self.platform not in {"android", "ios"}:
-            raise ValueError("target_id is supported only for Android and iOS.")
-        return self
 
 
 class DoctorStatusDetail(BaseModel):
@@ -111,17 +97,9 @@ class DoctorPlatformResult(BaseModel):
     checked_at: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-class DoctorWorkspaceSummary(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    name: str
-    root: Path
-    status: Literal["ready"] = "ready"
-
-
 class DoctorResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     status: SummaryStatus
-    workspace: DoctorWorkspaceSummary
     platforms: tuple[DoctorPlatformResult, ...]
     actions: tuple[str, ...]
     warnings: tuple[str, ...] = ()

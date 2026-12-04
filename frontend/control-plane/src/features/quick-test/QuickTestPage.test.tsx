@@ -9,8 +9,8 @@ const platforms = [{ id: 'android', label: 'Android' }, { id: 'web', label: 'Web
 const quickTestPlatforms = [...platforms, { id: 'ios', label: 'iOS' } as const];
 const bootstrap = { apiVersion: '1', platforms: [...platforms], quickTestPlatforms, busy: false, activeTask: null };
 const prep = {
-  requestId: 'q1', workflow: 'quick-test' as const, application: null, platformRevision: null,
-  workspaceName: null, targetId: null, runId: null, platform: 'macos' as const, mode: 'explore' as const, status: 'preparing' as const,
+  requestId: 'q1', workflow: 'quick-test' as const, application: null,
+  targetId: null, runId: null, platform: 'macos' as const, mode: 'explore' as const, status: 'preparing' as const,
   source: { goal: 'Open Notes and verify a new note' }, startedAt: '', completedAt: null, cancelRequested: false,
   events: [], activeStep: null, result: null, summary: 'Identifying application', screenshotRevision: 0,
   uiSnapshotRevision: 0, evidenceAvailable: false, reportAvailable: false, terminal: false, error: null,
@@ -27,7 +27,7 @@ beforeEach(() => {
   vi.spyOn(controlPlaneClient, 'runSnapshot').mockResolvedValue(prep);
 });
 afterEach(() => vi.restoreAllMocks());
-const props = { active: true, onCaseManager: vi.fn(), onOpenReport: vi.fn() };
+const props = { active: true };
 it.each(['android', 'macos'] as const)('F001: directly reuses %s pending diagnostics, copy, passed disclosure, guide and recheck', async platform => {
   const diagnostics = quickDiagnostics(platform, platform === 'android' ? 'serial' : null);
   const command = platform === 'android' ? 'adb start-server' : 'python -c "from appium_connect_agent.contracts import LocalSettings; from appium_connect_agent.runtime import Runtime; Runtime(LocalSettings()).ensure_managed_driver(\'mac2\')"';
@@ -160,14 +160,14 @@ it.each(['running', 'cancelled', 'error'] as const)('QT-IW-F001: keeps Preparing
   expect(screen.queryByText('Running', { exact: true })).not.toBeInTheDocument();
   expect(screen.queryByLabelText('What do you want to test?')).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Cancel run' })).not.toBeInTheDocument();
-  expect(screen.queryByRole('button', { name: 'Open report' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('link', { name: 'Open report' })).not.toBeInTheDocument();
   expect(controlPlaneClient.startQuickTest).toHaveBeenCalledTimes(1);
   for (const spy of [cancel, screenshot, tree, replay, frames]) expect(spy).not.toHaveBeenCalled();
 
   await act(async () => firstStatus.resolve({
     ...prep, status, terminal: status !== 'running',
     runId: status === 'cancelled' ? 'real-terminal-run' : null,
-    workspaceName: status === 'cancelled' ? 'quick-test' : null,
+
     error: status === 'error' ? { code: 'quick_test.inference_failed', message: 'Direct preparation error', action: 'Correct the prompt.' } : null,
   }));
   if (status === 'error') {
@@ -188,7 +188,7 @@ it.each([
 ] as const)('uses server %s status with runId %s rather than allocation or connection', async (status, runId, label) => {
   vi.spyOn(controlPlaneClient, 'replayVideo').mockResolvedValue({ available: false, videoUrl: null });
   vi.spyOn(controlPlaneClient, 'replayFrames').mockResolvedValue({ available: false, frames: [], message: 'No frames' });
-  vi.mocked(controlPlaneClient.runSnapshot).mockResolvedValue({ ...prep, status, runId, workspaceName: runId ? 'quick-test' : null, terminal: status === 'cancelled' });
+  vi.mocked(controlPlaneClient.runSnapshot).mockResolvedValue({ ...prep, status, runId, terminal: status === 'cancelled' });
   await compose();
   fireEvent.click(screen.getByRole('button', { name: 'Start Quick Test' }));
   await waitFor(() => expect(screen.getByLabelText('Run context').querySelector('.status-badge')).toHaveTextContent(label));
@@ -198,7 +198,7 @@ it.each([
 it('never shows the previous run source, application or status during a new pending start', async () => {
   vi.spyOn(controlPlaneClient, 'replayVideo').mockResolvedValue({ available: false, videoUrl: null });
   vi.spyOn(controlPlaneClient, 'replayFrames').mockResolvedValue({ available: false, frames: [], message: 'No frames' });
-  vi.mocked(controlPlaneClient.runSnapshot).mockResolvedValue({ ...prep, status: 'success', terminal: true, runId: 'old-run', workspaceName: 'quick-test', application: 'Old application', source: { goal: 'Old source' } });
+  vi.mocked(controlPlaneClient.runSnapshot).mockResolvedValue({ ...prep, status: 'success', terminal: true, runId: 'old-run', application: 'Old application', source: { goal: 'Old source' } });
   await compose();
   fireEvent.click(screen.getByRole('button', { name: 'Start Quick Test' }));
   fireEvent.click(await screen.findByRole('button', { name: 'New test' }));
@@ -241,7 +241,7 @@ it('shows five Quick Test platforms without workspace or strict controls; pendin
   await screen.findByText('Identifying application');
   expect(controlPlaneClient.startQuickTest).toHaveBeenCalledExactlyOnceWith({ platform: 'macos', goal: prep.source.goal });
 });
-it.each(['insufficient', 'application_missing', 'application_not_found', 'application_ambiguous', 'invalid_web_address', 'discovery_failed', 'inference_failed', 'prerequisites', 'workspace_conflict', 'preparation_failed'])('preserves input on %s without clarification or retry', async (code) => {
+it.each(['insufficient', 'application_missing', 'application_not_found', 'application_ambiguous', 'invalid_web_address', 'discovery_failed', 'inference_failed', 'prerequisites', 'preparation_failed'])('preserves input on %s without clarification or retry', async (code) => {
   vi.mocked(controlPlaneClient.runSnapshot).mockResolvedValue({ ...prep, status: 'error', terminal: true, error: { code: `quick_test.${code}`, message: `Failure: ${code}`, action: 'Correct the prompt and try explicitly.' } });
   await compose();
   fireEvent.click(screen.getByRole('button', { name: 'Start Quick Test' }));
@@ -257,26 +257,18 @@ it('restores Quick preparation without POST', async () => {
   await screen.findByText('Identifying application');
   expect(controlPlaneClient.startQuickTest).not.toHaveBeenCalled();
 });
-it('does not adopt a Case Manager task in the quick-test workspace', async () => {
-  vi.mocked(controlPlaneClient.bootstrap).mockResolvedValue({ ...bootstrap, busy: true, activeTask: { ...prep, workflow: 'case-manager', workspaceName: 'quick-test', targetId: 'app' } });
-  render(<QuickTestPage {...props} />);
-  await screen.findByRole('button', { name: 'Open FSQ Case Manager' });
-  expect(controlPlaneClient.runSnapshot).not.toHaveBeenCalled();
-  expect(controlPlaneClient.startQuickTest).not.toHaveBeenCalled();
-});
 
 it('uses shared terminal evidence and stable report identity; New test rechecks without rerunning', async () => {
   vi.spyOn(controlPlaneClient, 'replayVideo').mockResolvedValue({ available: false, videoUrl: null });
   vi.spyOn(controlPlaneClient, 'replayFrames').mockResolvedValue({ available: false, frames: [], message: 'No frames' });
-  vi.mocked(controlPlaneClient.runSnapshot).mockResolvedValue({ ...prep, status: 'failed', terminal: true, runId: 'run-stable', workspaceName: 'quick-test', application: 'Notes', summary: 'Assertion failed' });
+  vi.mocked(controlPlaneClient.runSnapshot).mockResolvedValue({ ...prep, status: 'failed', terminal: true, runId: 'run-stable', application: 'Notes', summary: 'Assertion failed' });
   await compose();
   fireEvent.click(screen.getByRole('button', { name: 'Start Quick Test' }));
   await screen.findByRole('button', { name: 'New test' });
   expect(screen.queryByRole('button', { name: 'Save yaml' })).not.toBeInTheDocument();
   expect(screen.queryByLabelText('What do you want to test?')).not.toBeInTheDocument();
   expect(screen.getByRole('tab', { name: 'Screen' })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole('button', { name: 'Open report' }));
-  expect(props.onOpenReport).toHaveBeenCalledWith('quick-test', 'macos', 'run-stable');
+  expect(screen.getByRole('link', { name: 'Open report' })).toHaveAttribute('href', '#runs?platform=macos&run=run-stable');
   fireEvent.click(screen.getByRole('button', { name: 'New test' }));
   await waitFor(() => expect(screen.getByRole('button', { name: 'Start Quick Test' })).toBeEnabled());
   expect(screen.getByLabelText('What do you want to test?')).toHaveValue(prep.source.goal);
@@ -323,7 +315,7 @@ it('auto-selects sole ready iOS device, enforces WDA signing, and preserves exac
   };
   const stale = deferred<QuickTestContext>();
   vi.mocked(controlPlaneClient.quickTestContext).mockImplementation(async (_platform, id) => makeContext(id ?? null));
-  const iosTask: RunSnapshot = { ...prep, platform: 'ios', targetId: simulator.id, status: 'success', terminal: true, runId: 'ios-report', workspaceName: 'quick-test' };
+  const iosTask: RunSnapshot = { ...prep, platform: 'ios', targetId: simulator.id, status: 'success', terminal: true, runId: 'ios-report' };
   vi.mocked(controlPlaneClient.runSnapshot).mockResolvedValue(iosTask);
   vi.spyOn(controlPlaneClient, 'replayVideo').mockResolvedValue({ available: false, videoUrl: null });
   vi.spyOn(controlPlaneClient, 'replayFrames').mockResolvedValue({ available: false, frames: [], message: 'No frames' });
@@ -356,8 +348,7 @@ it('auto-selects sole ready iOS device, enforces WDA signing, and preserves exac
   expect(device).toHaveValue(simulator.id);
   fireEvent.click(screen.getByRole('button', { name: 'Start Quick Test' }));
   expect(controlPlaneClient.startQuickTest).toHaveBeenCalledExactlyOnceWith({ platform: 'ios', targetId: simulator.id, goal: 'Inspect com.example.app' });
-  fireEvent.click(await screen.findByRole('button', { name: 'Open report' }));
-  expect(props.onOpenReport).toHaveBeenCalledWith('quick-test', 'ios', 'ios-report');
+  expect(await screen.findByRole('link', { name: 'Open report' })).toHaveAttribute('href', '#runs?platform=ios&run=ios-report');
 });
 
 it.each([false, true])('shows a withheld iOS goal only for the locally submitted task (recovered: %s)', async recovered => {

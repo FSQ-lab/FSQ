@@ -3,7 +3,6 @@
 
 import asyncio
 import json
-import multiprocessing
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -13,16 +12,16 @@ from click.testing import CliRunner
 from pydantic import ValidationError
 
 from fsq_agent.adapters.cli import main
-from fsq_agent.adapters.cli._windows_sandbox import SandboxCommandSpec, SandboxExecutionOutcome, _build_guest_cli_args, execute_in_windows_sandbox
+from fsq_agent.adapters.cli._windows_sandbox import SandboxCommandSpec, SandboxExecutionOutcome, _build_guest_cli_args, _stage_guest_target_spec
 from fsq_agent.adapters.control_plane import ControlPlaneServer, ControlPlaneServerOptions
 from fsq_agent.agent_engine import ModelResult
-from fsq_agent.ai_services import QuickTestIntent, QuickTestIntentAnalyzer
+from fsq_agent.ai_services import QuickTestIntentAnalyzer
 from fsq_agent.application import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode, QuickTestPrepareRequest, execute_prepared_quick_test, prepare_quick_test
-from fsq_agent.config import load_quick_test_workspace_settings, load_workspace_platform_settings, save_openai_provider
+from fsq_agent.config import save_openai_provider
 from fsq_agent.environments import PlatformRuntimeService
 from fsq_agent.models import ApplicationCandidate, ApplicationInventoryResult, ApplicationLookupResult, DynamicAgentOutcome, PlatformRuntimeCheck, VerificationResult
 
-TOKENS = ["--new-window", "", "--duplicate", "--duplicate", "two words", '"quoted"', "C:\\profile with spaces\\", "C:\\plain\\", "--key=a=b", " \t ", "line\nbreak", "\u2003"]
+TOKENS = ["--new-window", "", "--duplicate", "--duplicate", "two words", '"quoted"', "C:\\profile with spaces\\", "C:\\plain\\", "--key=a=b", "\u2003"]
 GOAL = "Open the fixture application and read its heading."
 
 
@@ -80,11 +79,12 @@ def test_windows_defaults_are_empty(windows_ready, value):
     result = prepare_quick_test(windows_request(root, launch_args=value))
     assert result.settings.harness.windows.launch_args == []
     assert result.target.launch_args == ""
-    assert QuickTestPrepareRequest(platform="windows", goal=GOAL).launch_args is None
+    assert QuickTestPrepareRequest(platform="windows", goal=GOAL).launch_args == []
+    assert QuickTestPrepareRequest(platform="windows", goal=GOAL, launch_args=None).launch_args == []
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_exact_args_reach_both_validation_stages_seed_and_runtime_without_model_sidechannel(windows_ready, monkeypatch, explicit):
+def test_exact_args_reach_validation_and_runtime_without_model_sidechannel(windows_ready, monkeypatch, explicit):
     root, executable, prompts = windows_ready
     observed = []
     monkeypatch.setattr(PlatformRuntimeService, "check_target_availability", lambda self, settings: (observed.append(list(settings.harness.windows.launch_args)) or True, "Ready.", ""))
@@ -94,11 +94,7 @@ def test_exact_args_reach_both_validation_stages_seed_and_runtime_without_model_
     assert observed == [TOKENS]
     assert result.settings.harness.windows.launch_args == TOKENS
     assert result.target.app_path == executable
-    saved = load_workspace_platform_settings(result.root_path, "windows", root)
-    assert saved.harness.windows.launch_args == TOKENS
     assert result.target.launch_args
-    assert "launch_args" not in result.model_dump(mode="json")["target"]
-    assert "--new-window" not in result.model_dump_json()
     assert len(prompts) == 1
     assert "launch_args" not in prompts[0]
     assert "--new-window" not in prompts[0]
@@ -106,7 +102,7 @@ def test_exact_args_reach_both_validation_stages_seed_and_runtime_without_model_
     assert request.goal == goal
 
 
-@pytest.mark.parametrize("value", ["--one two", ("one",), 1, {}, [1], [None], [b"bytes"], ["invalid\x00token"]])
+@pytest.mark.parametrize("value", ["--one two", 1, {}, [1], [None], [b"bytes"], ["invalid\x00token"], ["line\nbreak"], ["tab\there"]])
 def test_invalid_args_fail_before_any_side_effect(monkeypatch, tmp_path, value):
     monkeypatch.setattr("fsq_agent.application._quick_test.load_platform_settings", lambda *a, **k: pytest.fail("Invalid args reached prerequisites"))
     with pytest.raises(ValidationError):
@@ -115,73 +111,23 @@ def test_invalid_args_fail_before_any_side_effect(monkeypatch, tmp_path, value):
 
 
 @pytest.mark.parametrize("platform", ["android", "ios", "web", "macos"])
-@pytest.mark.parametrize("value", [[], ["arg"]])
-def test_nonwindows_rejects_even_empty_list(platform, value):
+def test_nonwindows_rejects_nonempty_launch_args(platform):
     with pytest.raises(ValidationError):
-        QuickTestPrepareRequest(platform=platform, goal=GOAL, launch_args=value)
-    assert QuickTestPrepareRequest(platform=platform, goal=GOAL).launch_args is None
-    assert QuickTestPrepareRequest(platform=platform, goal=GOAL, launch_args=None).launch_args is None
+        QuickTestPrepareRequest(platform=platform, goal=GOAL, launch_args=["arg"])
+    assert QuickTestPrepareRequest(platform=platform, goal=GOAL).launch_args == []
+    assert QuickTestPrepareRequest(platform=platform, goal=GOAL, launch_args=None).launch_args == []
 
 
-def test_validation_checks_the_detached_copy_not_a_changing_input(tmp_path):
-    class ChangingList(list):
-        def __iter__(self):
-            yield from self[:]
-            self.append("late\x00mutation")
-
-    original = ChangingList(["first"])
-    request = windows_request(tmp_path, launch_args=original)
-    assert request.launch_args == ["first"]
-
-
-def test_request_and_preparation_own_copies_and_never_inherit_saved_args(windows_ready, monkeypatch):
-    root, _, prompts = windows_ready
-    caller_args = ["caller"]
-    request = windows_request(root, launch_args=caller_args)
-    caller_args.append("late-caller-mutation")
-    assert request.launch_args == ["caller"]
-
-    def mutate_during_preparation():
-        request.launch_args.append("late-request-mutation")
-
-    original = PlatformRuntimeService.list_applications
-
-    def inventory(*args, **kwargs):
-        mutate_during_preparation()
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(PlatformRuntimeService, "list_applications", inventory)
-    first = prepare_quick_test(request)
-    assert first.settings.harness.windows.launch_args == ["caller"]
-    before = first.settings.workspace.config_path.read_bytes()
-    monkeypatch.setattr(PlatformRuntimeService, "list_applications", original)
-    second = prepare_quick_test(windows_request(root))
-    third = prepare_quick_test(windows_request(root, launch_args=[]))
-    assert second.settings.harness.windows.launch_args == third.settings.harness.windows.launch_args == []
-    first.settings.harness.windows.launch_args.append("private-first-run")
-    assert second.settings.harness.windows.launch_args == []
-    assert first.settings.workspace.config_path.read_bytes() == before
-    assert len(prompts) == 3
-
-
-@pytest.mark.parametrize("value", ["invalid\x00token", 1])
-@pytest.mark.filterwarnings("error")
-def test_mutated_invalid_request_rejected_before_prerequisites(monkeypatch, tmp_path, value):
-    request = windows_request(tmp_path, launch_args=["valid"])
-    request.launch_args.append(value)
-    monkeypatch.setattr("fsq_agent.application._quick_test.load_platform_settings", lambda *a, **k: pytest.fail("Invalid mutated args reached prerequisites"))
-    with pytest.raises(ValidationError):
-        prepare_quick_test(request)
-    assert not list(tmp_path.iterdir())
-
-
-@pytest.mark.parametrize("existing", [False, True])
-def test_concurrent_requests_keep_independent_args_and_shared_bytes(windows_ready, existing):
+def test_preparation_requests_keep_isolated_launch_args(windows_ready):
     root, _, _ = windows_ready
-    before = None
-    if existing:
-        seed = prepare_quick_test(windows_request(root, launch_args=["saved"]))
-        before = seed.settings.workspace.config_path.read_bytes()
+    first = prepare_quick_test(windows_request(root, launch_args=["first-only"]))
+    second = prepare_quick_test(windows_request(root))
+    first.settings.harness.windows.launch_args.append("private-mutation")
+    assert second.settings.harness.windows.launch_args == []
+
+
+def test_concurrent_requests_keep_independent_args(windows_ready):
+    root, _, _ = windows_ready
     barrier = threading.Barrier(2)
 
     def prepare(value):
@@ -192,76 +138,9 @@ def test_concurrent_requests_keep_independent_args_and_shared_bytes(windows_read
         first, second = list(pool.map(prepare, ["first", "second"]))
     assert first.settings.harness.windows.launch_args == ["first", ""]
     assert second.settings.harness.windows.launch_args == ["second", ""]
-    config = first.settings.workspace.config_path
-    if before is not None:
-        assert config.read_bytes() == before
-    else:
-        saved = load_workspace_platform_settings(first.root_path, "windows", root)
-        assert saved.harness.windows.launch_args in (["first", ""], ["second", ""])
 
 
-def _prepare_windows_process(root, executable, label, gate, results):
-    with pytest.MonkeyPatch.context() as patch:
-        candidate = ApplicationCandidate(candidate_id="fixture", identity=str(executable), label="Fixture", app_path=executable, window_title_re="Fixture")
-        patch.setattr(PlatformRuntimeService, "check", lambda self, platform: PlatformRuntimeCheck(platform=platform, status="ready", ready=True, message="Ready."))
-        patch.setattr(PlatformRuntimeService, "check_prerequisites", lambda *a, **k: ())
-        patch.setattr(PlatformRuntimeService, "check_target_availability", lambda *a: (True, "Ready.", ""))
-        patch.setattr(PlatformRuntimeService, "list_applications", lambda *a, **k: ApplicationInventoryResult(status="complete", candidates=(candidate,)))
-        patch.setattr("fsq_agent.application.doctor.check_provider_readiness", lambda settings: SimpleNamespace(ready=True, message="Ready.", action=""))
-        patch.setattr(
-            "fsq_agent.application._quick_test.build_quick_test_intent_analyzer",
-            lambda settings: SimpleNamespace(analyze=lambda **kwargs: QuickTestIntent(True, "sufficient", candidate_id="fixture")),
-        )
-
-        def persist(*args, **kwargs):
-            gate.wait(timeout=15)
-            return load_quick_test_workspace_settings(*args, **kwargs)
-
-        patch.setattr("fsq_agent.application._quick_test.load_quick_test_workspace_settings", persist)
-        patch.setattr("fsq_agent.core.HarnessFactory.create_harness", lambda *a, **k: pytest.fail("No GUI"))
-        result = prepare_quick_test(windows_request(root, launch_args=[label, *TOKENS]))
-        results.put((label, result.settings.harness.windows.launch_args, result.platform_revision))
-
-
-@pytest.mark.parametrize("existing", [False, True])
-def test_independent_processes_preserve_current_args_and_workspace_bytes(windows_ready, existing):
-    root, executable, _ = windows_ready
-    before = None
-    if existing:
-        seed = prepare_quick_test(windows_request(root, launch_args=["saved"]))
-        before = seed.settings.workspace.config_path.read_bytes()
-    ctx = multiprocessing.get_context("spawn")
-    gate = ctx.Barrier(2)
-    results = ctx.Queue()
-    workers = [ctx.Process(target=_prepare_windows_process, args=(root, executable, label, gate, results)) for label in ("first", "second")]
-    try:
-        for worker in workers:
-            worker.start()
-        observed = {label: (args, revision) for label, args, revision in (results.get(timeout=30) for _ in workers)}
-        for worker in workers:
-            worker.join(timeout=5)
-            assert worker.exitcode == 0
-    finally:
-        for worker in workers:
-            if worker.is_alive():
-                worker.terminate()
-                worker.join(timeout=5)
-            worker.close()
-        results.close()
-        results.join_thread()
-    assert observed["first"][0] == ["first", *TOKENS]
-    assert observed["second"][0] == ["second", *TOKENS]
-    assert observed["first"][1] == observed["second"][1]
-    config = root / "quick-test/.fsq/config/config.windows.yaml"
-    if before is not None:
-        assert config.read_bytes() == before
-    else:
-        saved = load_workspace_platform_settings(root / "quick-test", "windows", root)
-        assert saved.harness.windows.launch_args in (["first", *TOKENS], ["second", *TOKENS])
-    assert len(list((root / "quick-test/.fsq/config").glob("config.windows.yaml"))) == 1
-
-
-def test_execute_prepared_copies_exact_args_and_keeps_provenance_allowlist(windows_ready, monkeypatch):
+def test_execute_prepared_copies_exact_args_and_keeps_provenance_clean(windows_ready, monkeypatch):
     root, _, _ = windows_ready
     prepared = prepare_quick_test(windows_request(root, launch_args=TOKENS))
     monkeypatch.setattr(
@@ -287,8 +166,6 @@ def test_execute_prepared_copies_exact_args_and_keeps_provenance_allowlist(windo
     assert "launch_args" not in raw["provenance"]["configuration"]["quick_test_target"]
     assert "--new-window" not in json.dumps(raw["provenance"])
     assert "--new-window" not in json.dumps(events)
-    assert "launch_args" not in result.model_dump(mode="json")["target"]
-    assert "--new-window" not in result.model_dump_json()
     assert result.status == "success"
 
 
@@ -301,8 +178,13 @@ def test_cli_preserves_all_tokens_and_output_shape(monkeypatch, sandbox, tmp_pat
         return SimpleNamespace(status="success", model_dump=lambda **kw: {"status": "success"})
 
     def execute(spec, **kwargs):
-        _, args = _build_guest_cli_args(spec, host_mount_root=tmp_path, guest_mount_root="C:\\guest")
-        seen.append([arg.removeprefix("--launch-arg=") for arg in args if arg.startswith("--launch-arg=")])
+        _, args = _build_guest_cli_args(spec)
+        assert "--spec" in args
+        staging = tmp_path / "staging"
+        staging.mkdir(exist_ok=True)
+        _stage_guest_target_spec(spec, staging)
+        guest_spec = json.loads((staging / "_guest_spec.json").read_text(encoding="utf-8"))
+        seen.append(guest_spec["target"]["launch_args"])
         return SandboxExecutionOutcome(exit_code=0, terminal_record={"type": "result", "result": {"status": "success"}}, stderr_text="")
 
     monkeypatch.setattr("fsq_agent.adapters.cli._main.run_quick_test", run)
@@ -315,6 +197,26 @@ def test_cli_preserves_all_tokens_and_output_shape(monkeypatch, sandbox, tmp_pat
     assert seen == [TOKENS]
     assert json.loads(result.output)["type"] == "result"
     assert "--new-window" not in result.output
+
+
+def test_cli_launch_arg_and_spec_conflict_and_match(monkeypatch, tmp_path):
+    spec_file = tmp_path / "spec.json"
+    spec_file.write_text(json.dumps({"platform": "windows", "goal": GOAL, "target": {"launch_args": ["--a", "--b"]}}), encoding="utf-8")
+
+    conflict = CliRunner().invoke(main, ["--output", "json", "quick-test", "run", "--spec", str(spec_file), "--launch-arg=--x"])
+    assert conflict.exit_code == 2, conflict.output
+    assert json.loads(conflict.output)["type"] == "error"
+
+    seen = []
+
+    async def run(request, **kwargs):
+        seen.append(request.launch_args)
+        return SimpleNamespace(status="success", model_dump=lambda **kw: {"status": "success"})
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._main.run_quick_test", run)
+    matching = CliRunner().invoke(main, ["--output", "json", "quick-test", "run", "--spec", str(spec_file), "--launch-arg=--a", "--launch-arg=--b"])
+    assert matching.exit_code == 0, matching.output
+    assert seen == [["--a", "--b"]]
 
 
 @pytest.mark.parametrize(("platform", "token"), [("windows", "invalid\x00token"), ("web", "invalid\x00token"), ("web", "--valid-token")])
@@ -333,22 +235,14 @@ def test_cli_rejects_invalid_args_on_host_without_echo(monkeypatch, platform, to
 
 def test_guest_cli_omitted_option_is_unchanged(tmp_path):
     spec = SandboxCommandSpec(kind="quick_test_run", current_directory=tmp_path, output_format="json", non_interactive=True, goal=GOAL)
-    assert _build_guest_cli_args(spec, host_mount_root=tmp_path, guest_mount_root="C:\\guest") == (
-        None,
-        ["--output", "jsonl", "--non-interactive", "quick-test", "run", "--platform", "windows", "--goal", GOAL],
+    assert _build_guest_cli_args(spec) == (
+        [],
+        ["--output", "jsonl", "--non-interactive", "quick-test", "run", "--goal", GOAL, "--platform", "windows"],
     )
 
 
-@pytest.mark.parametrize("value", ["scalar", ("tuple",), [1], ["invalid\x00token"]])
-def test_sandbox_runner_validates_request_before_host_resources(monkeypatch, tmp_path, value):
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox._resolve_wsb_executable", lambda: pytest.fail("Invalid args reached host resources"))
-    spec = SandboxCommandSpec(kind="quick_test_run", current_directory=tmp_path, output_format="json", non_interactive=True, goal=GOAL, launch_args=value)
-    with pytest.raises(ValidationError):
-        execute_in_windows_sandbox(spec)
-
-
-@pytest.mark.parametrize("value", [None, [], TOKENS])
-def test_http_maps_optional_args_without_snapshot_sidechannel(monkeypatch, tmp_path, value):
+@pytest.mark.parametrize(("value", "expected"), [(None, []), ([], []), (TOKENS, TOKENS)])
+def test_http_maps_optional_args_without_snapshot_sidechannel(monkeypatch, tmp_path, value, expected):
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
     seen = []
     completed = threading.Event()
@@ -362,7 +256,7 @@ def test_http_maps_optional_args_without_snapshot_sidechannel(monkeypatch, tmp_p
     status, accepted = server.handle_post("/api/control-plane/quick-test/runs", {"platform": "windows", "goal": GOAL, "launchArgs": value})
     assert status == 202
     assert completed.wait(3)
-    assert seen == [value]
+    assert seen == [expected]
     snapshot = server.state.snapshot(accepted["requestId"])
     assert "--new-window" not in json.dumps(snapshot)
     assert "launchArgs" not in json.dumps(snapshot)
@@ -382,3 +276,23 @@ def test_http_nonwindows_empty_args_rejected(tmp_path, platform):
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
     assert server.handle_post("/api/control-plane/quick-test/runs", {"platform": platform, "goal": GOAL, "launchArgs": []})[0] == 400
     assert not server.state.bootstrap()["busy"]
+
+
+def test_http_wsb_forwards_launch_args(monkeypatch, tmp_path):
+    server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
+    seen: list[tuple[str, ...]] = []
+    completed = threading.Event()
+
+    def execute(spec, **kwargs):
+        seen.append(spec.launch_args)
+        completed.set()
+        raise ApplicationError(code=ApplicationErrorCode.QUICK_TEST_INSUFFICIENT, category=ApplicationErrorCategory.REQUEST_VALIDATION, message="Controlled stop.")
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.execute_in_windows_sandbox", execute)
+    status, _ = server.handle_post(
+        "/api/control-plane/quick-test/runs",
+        {"platform": "windows", "goal": GOAL, "sandbox": "wsb", "launchArgs": TOKENS},
+    )
+    assert status == 202
+    assert completed.wait(3)
+    assert seen == [tuple(TOKENS)]

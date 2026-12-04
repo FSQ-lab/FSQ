@@ -9,6 +9,9 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,6 +22,27 @@ from fsq_agent.report import RunReportService
 _TERMINAL = {"success", "failed", "inconclusive", "cancelled", "error"}
 _START_TIMES: dict[Path, float] = {}
 _WRITE_LOCK = threading.RLock()
+_SANDBOX_REUSED: ContextVar[bool | None] = ContextVar("sandbox_reused", default=None)
+
+
+@contextmanager
+def sandbox_run_provenance(reused: bool | None) -> Iterator[None]:
+    """Scope the host-declared execution fact to the private CLI Sandbox guest invocation.
+
+    Only the trusted guest bootstrap supplies this value; native invocations leave it unset.
+    """
+    if reused is not None and type(reused) is not bool:
+        raise TypeError("Sandbox reuse must be a boolean or None.")
+    token = _SANDBOX_REUSED.set(reused)
+    try:
+        yield
+    finally:
+        _SANDBOX_REUSED.reset(token)
+
+
+def _initial_provenance() -> dict[str, bool]:
+    reused = _SANDBOX_REUSED.get()
+    return {} if reused is None else {"sandbox_reused": reused}
 
 
 def allocate_run(
@@ -35,7 +59,9 @@ def allocate_run(
     moment = (now or datetime.now(UTC)).astimezone(UTC)
     slug = re.sub(r"[^a-z0-9]+", "-", source_id.casefold()).strip("-")[:60] or "run"
     runs_root = workspace / ".fsq" / "runs"
-    target_root = (platform_runs_dir or runs_root / platform).resolve()
+    target_root = (platform_runs_dir or runs_root / platform).absolute()
+    if target_root.resolve() != target_root or any(path.is_symlink() for path in (target_root, *target_root.parents)):
+        raise ValueError("Run allocation requires a non-redirected output directory.")
     target_root.mkdir(parents=True, exist_ok=True)
     for _ in range(5):
         run_id = f"{slug}-{moment.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
@@ -46,7 +72,7 @@ def allocate_run(
             run_dir.mkdir()
         except FileExistsError:
             continue
-        metadata = RunMetadata(run_id=run_id, workspace={"name": workspace_name}, platform=platform, mode=mode, status="preparing", started_at=moment, source=source)
+        metadata = RunMetadata(run_id=run_id, workspace={"name": workspace_name}, platform=platform, mode=mode, status="preparing", started_at=moment, source=source, provenance=_initial_provenance())
         try:
             write_run_metadata(run_dir, metadata)
             _START_TIMES[run_dir.resolve()] = time.perf_counter()
@@ -152,6 +178,7 @@ __all__ = [
     "RunStepCounts",
     "allocate_run",
     "load_run_metadata",
+    "sandbox_run_provenance",
     "transition_run",
     "write_run_metadata",
 ]
@@ -174,7 +201,14 @@ class RunLifecycleService:
         if any((run_dir / name).exists() for name in ("execution-result.json", "evidence-events.jsonl", "evidence-manifest.json")):
             raise ValueError("Existing Run evidence cannot be adopted as a new execution.")
         metadata = RunMetadata(
-            run_id=run_id, workspace={"name": workspace_name or run_dir.parent.name or "local"}, platform=platform, mode=mode, status="preparing", started_at=datetime.now(UTC), source=source
+            run_id=run_id,
+            workspace={"name": workspace_name or run_dir.parent.name or "local"},
+            platform=platform,
+            mode=mode,
+            status="preparing",
+            started_at=datetime.now(UTC),
+            source=source,
+            provenance=_initial_provenance(),
         )
         write_run_metadata(run_dir, metadata)
         _START_TIMES[run_dir] = time.perf_counter()
@@ -438,6 +472,7 @@ class RunLifecycleService:
         if entries:
             source_update = source_update.model_copy(update={"snapshot_path": entries[0]["path"], "digest": entries[0]["sha256"]})
         provenance = {
+            **persisted.provenance,
             "sources": entries,
             "producer": {
                 "fsq_version": producer,

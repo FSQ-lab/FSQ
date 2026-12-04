@@ -370,97 +370,35 @@ def diagnosis(ready=True, provider=True, target="two"):
     )
 
 
-def test_start_preflight_provider_free_strict_and_failure(monkeypatch):
-    from fsq_agent.adapters.control_plane._readiness import AndroidPreflightError, require_android_preflight
+def test_selected_android_context_projects_shared_diagnosis_without_workspace(monkeypatch, tmp_path):
+    from fsq_agent.application import QuickTestContextResult
+    from fsq_agent.control_plane import ControlPlaneServer, ControlPlaneServerOptions
 
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._readiness.diagnose_platform_settings", lambda _, **_kwargs: diagnosis(provider=False))
-    require_android_preflight(settings("two"), "strict")
-    with pytest.raises(AndroidPreflightError):
-        require_android_preflight(settings("two"), "strict", requires_provider=True)
-    with pytest.raises(AndroidPreflightError):
-        require_android_preflight(settings("two"), "explore")
+    def context(request):
+        assert request.platform == "android"
+        assert request.user_config_root == tmp_path
+        assert request.target_id == "two"
+        return QuickTestContextResult(
+            platform="android",
+            target_id=request.target_id,
+            can_start=False,
+            choices=(),
+            checks=(),
+            diagnosis=diagnosis(provider=False),
+        )
 
-
-def test_registered_diagnosis_selection_is_private_copy(monkeypatch, tmp_path):
-    from fsq_agent.application import RegisteredPlatformDoctorRequest, diagnose_registered_platform
-    from fsq_agent.config import Settings
-
-    original = Settings()
-    original.harness.platform = "android"
-    original.harness.android.serial = None
-    platform = SimpleNamespace(platform="android", status="available", message="", action="")
-    monkeypatch.setattr("fsq_agent.application.doctor.inspect_registered_workspace", lambda *args, **kwargs: SimpleNamespace(name="test", root_path=tmp_path, platforms=[platform]))
-    monkeypatch.setattr("fsq_agent.application.doctor.load_workspace_platform_settings", lambda *args: original)
-    seen = []
-    monkeypatch.setattr("fsq_agent.application.doctor.diagnose_platform_settings", lambda value: seen.append(value.harness.android.serial) or diagnosis(target=value.harness.android.serial))
-    result = diagnose_registered_platform(RegisteredPlatformDoctorRequest(workspace_name="test", platform="android", target_id="two"))
-    assert seen == ["two"]
-    assert result.platforms[0].target_id == "two"
-    assert original.harness.android.serial is None
-
-
-def test_selected_post_diagnosis_contract_and_origin(monkeypatch):
-    from fsq_agent.control_plane import ControlPlaneServer
-
-    server = ControlPlaneServer()
-    seen = []
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._server.readiness", lambda name, platform, user, **kwargs: seen.append((name, kwargs)) or {"targetId": kwargs["target_id"]})
-    body = {"workspaceName": "test", "platform": "android", "targetId": "two"}
-    status, payload = server.handle_post("/api/control-plane/readiness", body)
+    monkeypatch.setattr("fsq_agent.adapters.control_plane._quick_test.get_quick_test_context", context)
+    server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
+    path = "/api/control-plane/quick-test/context"
+    query = {"platform": ["android"], "targetId": ["two"]}
+    status, payload, _ = server.handle_get(path, query)
     assert status == 200
-    assert payload["targetId"] == "two"
-    assert seen == [("test", {"target_id": "two"})]
-    status, _ = server.handle_post("/api/control-plane/readiness", body, origin="http://evil.example", host="127.0.0.1:8879")
-    assert status == 403
-    assert len(seen) == 1
-
-
-def test_android_start_failure_releases_reservation_without_run(monkeypatch, tmp_path):
-    from fsq_agent.config import Settings
-    from fsq_agent.control_plane import ControlPlaneServer
-
-    server = ControlPlaneServer()
-    current = Settings(harness={"platform": "android"})
-    current.workspace.config_path = tmp_path / "config.yaml"
-    current.workspace.config_path.write_text("test", encoding="utf-8")
-    current.cases.dir = tmp_path / "cases"
-    current.harness.android.app_id = "com.example.app"
-    seen = []
-    monkeypatch.setattr(server, "_load_settings", lambda *args: current)
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._readiness.diagnose_platform_settings", lambda value: seen.append(value.harness.android.serial) or diagnosis(ready=False))
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._server.start_execution", lambda *args: pytest.fail("No execution before preflight"))
-    status, payload = server._start_run({"workspaceName": "test", "platform": "android", "mode": "explore", "targetId": "two", "goal": "Open app"})
-    assert status == 400
-    assert payload["code"] == "android_preflight_failed"
-    assert seen == ["two"]
-    assert current.harness.android.serial is None
-    assert not server.state.bootstrap()["busy"]
-    assert list(tmp_path.iterdir()) == [current.workspace.config_path]
-
-
-@pytest.mark.parametrize("workspace_app,expected", [("com.workspace.app", "com.workspace.app"), (None, "com.case.app")])
-def test_strict_preflight_uses_effective_app_on_selected_device(monkeypatch, tmp_path, workspace_app, expected):
-    from fsq_agent.adapters.control_plane._execution import prepare_run
-    from fsq_agent.config import Settings
-
-    current = Settings(harness={"platform": "android"})
-    current.harness.android.app_id = workspace_app
-    current.workspace.config_path = tmp_path / "config.yaml"
-    current.workspace.config_path.write_text("platform: android", encoding="utf-8")
-    current.cases.dir = tmp_path
-    case = tmp_path / "flow.fsq.yaml"
-    case.write_text("schemaVersion: fsq.ai-test/v1\nname: flow\nplatform: android\nappId: com.case.app\n---\n- waitMs:\n    duration_ms: 1\n", encoding="utf-8")
-    seen = []
-    monkeypatch.setattr(
-        "fsq_agent.adapters.control_plane._readiness.diagnose_platform_settings",
-        lambda value, **kwargs: seen.append((value.harness.android.serial, value.harness.android.app_id, kwargs.get("provider_checks"))) or diagnosis(provider=False),
-    )
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._execution.require_provider", lambda *_args: pytest.fail("Provider-free Strict must not require Provider"))
-    prepared = prepare_run(request_id="qa", settings=current, body={"workspaceName": "test", "platform": "android", "targetId": "two", "mode": "strict", "casePath": "flow.fsq.yaml"})
-    assert seen == [("two", expected, False)]
-    assert prepared.settings.harness.android.app_id == expected
-    assert current.harness.android.app_id == workspace_app
-    assert current.harness.android.serial is None
+    projected = payload["diagnostics"]
+    assert projected["targetId"] == "two"
+    assert projected["commands"]["caseTest"]["status"] == "ready"
+    assert projected["commands"]["caseCreate"]["status"] == "unavailable"
+    assert {"workspaceName", "workspace"}.isdisjoint(projected)
+    assert server.handle_get(path, query, peer_host="192.0.2.1")[0] == 403
 
 
 def test_prerequisite_device_binding_rejects_invalid_or_wrong_scope():

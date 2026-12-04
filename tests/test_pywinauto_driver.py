@@ -8,6 +8,8 @@ import ctypes
 import json
 import os
 import subprocess
+import sys
+import warnings
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any
@@ -526,6 +528,180 @@ def test_press_key_checks_foreground_again_at_dispatch_without_waiting(monkeypat
         with pytest.raises(RuntimeError, match="foreground window"):
             driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
         assert events == [f"set_focus:{hwnd}:iconic=False"]
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize(
+    ("phase", "focus_available", "process_name", "window_class", "expected_process", "expected_class"),
+    [
+        ("activation_wait", True, "msedge.exe", "Chrome_WidgetWin_1", "msedge.exe", "Chrome_WidgetWin_1"),
+        ("pre_dispatch", True, "My 应用.exe", "#32770", "My%20%E5%BA%94%E7%94%A8.exe", "#32770"),
+        ("pre_dispatch", True, "My\u00a0App.exe", "#32770", "My%C2%A0App.exe", "#32770"),
+        ("pre_dispatch", False, "classified.exe", "App_classified", "None", "None"),
+        ("pre_dispatch", True, "explorer.exe", "unsafe\nfg_pid=123", "explorer.exe", "None"),
+    ],
+)
+def test_press_key_foreground_failure_reports_safe_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, phase: str, focus_available: bool, process_name: str, window_class: str, expected_process: str, expected_class: str
+) -> None:
+    hwnd, competing_hwnd, owner_hwnd = 7001, 7003, 7004
+    target_pid, competing_pid = 8800, 9900
+    events: list[str] = []
+    window = _FakeInteractiveWindow(hwnd, target_pid, events, {"iconic": False, "focused": False})
+    if not focus_available:
+        monkeypatch.setattr(window, "set_focus", None)
+    foreground = iter([hwnd, competing_hwnd] if phase == "pre_dispatch" else [])
+    subsequent_hwnd = hwnd if phase == "pre_dispatch" else competing_hwnd
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    driver.configure_snapshot_redaction(("classified",))
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda handle: handle == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _handle: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: next(foreground, subsequent_hwnd))
+    monkeypatch.setattr(driver, "_window_process_id", {hwnd: target_pid, competing_hwnd: competing_pid}.__getitem__)
+    monkeypatch.setattr(driver, "_process_executable_path", {competing_pid: f"C:\\Users\\private-profile\\{process_name}"}.__getitem__)
+    monkeypatch.setattr(driver, "_window_class_name", {competing_hwnd: window_class}.__getitem__)
+    monkeypatch.setattr(driver, "_window_owner_handle", {competing_hwnd: owner_hwnd}.__getitem__)
+    sleeps: list[float] = []
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+
+    try:
+        with pytest.raises(RuntimeError, match="foreground window") as exc_info:
+            driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
+        prefix = f"Could not verify the Windows target or an owned popup as the foreground window (hwnd={hwnd}). "
+        message = str(exc_info.value)
+        assert message.startswith(prefix)
+        assert dict(field.split("=", 1) for field in message[len(prefix) :].split()) == {
+            "phase": phase,
+            "target_pid": str(target_pid),
+            "target_iconic": "False",
+            "fg_hwnd": str(competing_hwnd),
+            "fg_source": "gate",
+            "fg_pid": str(competing_pid),
+            "fg_process": expected_process,
+            "fg_class": expected_class,
+            "fg_owner_hwnd": str(owner_hwnd),
+            "set_focus_error": "not_raised" if focus_available else "not_called",
+        }
+        assert "private-profile" not in message
+        assert "classified" not in message
+        assert "\n" not in message
+        assert sum(sleeps) == pytest.approx(0.250 if phase == "activation_wait" else 0.0)
+        assert events == ([f"set_focus:{hwnd}:iconic=False"] if focus_available else [])
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize("foreground_snapshot", [7003, 0, None], ids=["metadata-errors", "no-foreground", "foreground-probe-error"])
+def test_press_key_foreground_diagnostic_probe_errors_preserve_runtime_error(monkeypatch: pytest.MonkeyPatch, foreground_snapshot: int | None) -> None:
+    hwnd, competing_hwnd = 7001, 7003
+    events: list[str] = []
+    window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
+    iconic = iter([False, False, True, True])  # The target minimizes after activation, before the dispatch check samples HWND.
+    foreground = iter([hwnd, foreground_snapshot])
+
+    def _fail_probe(*_args: object) -> None:
+        raise OSError(r"probe failed at C:\Users\private-profile")
+
+    def _foreground() -> int:
+        handle = next(foreground)
+        if handle is None:
+            raise OSError(r"GetForegroundWindow failed at C:\Users\private-profile")
+        return handle
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda handle: handle == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _handle: next(iconic))
+    monkeypatch.setattr(driver, "_foreground_window_handle", _foreground)
+    monkeypatch.setattr(driver, "_window_process_id", {hwnd: 8800, competing_hwnd: 9900}.__getitem__)
+    monkeypatch.setattr(driver, "_process_executable_path", _fail_probe)
+    monkeypatch.setattr(driver, "_window_owner_handle", _fail_probe)
+    monkeypatch.setattr(driver, "_window_class_name", _fail_probe)
+
+    try:
+        with pytest.raises(RuntimeError, match="foreground window") as exc_info:
+            driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
+        message = str(exc_info.value)
+        assert message.startswith(f"Could not verify the Windows target or an owned popup as the foreground window (hwnd={hwnd}). phase=pre_dispatch ")
+        assert "target_pid=8800" in message
+        assert f"fg_hwnd={foreground_snapshot}" in message
+        assert "fg_source=diagnostic" in message
+        assert f"fg_pid={9900 if foreground_snapshot else None}" in message
+        assert "fg_process=None fg_class=None fg_owner_hwnd=None" in message
+        assert "private-profile" not in message
+        assert events == [f"set_focus:{hwnd}:iconic=False"]
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize(
+    ("phase", "warning_action", "deny_profiler_removal"),
+    [
+        ("activation_wait", "always", False),
+        ("activation_wait", "ignore", False),
+        ("activation_wait", "error", False),
+        ("pre_dispatch", "always", False),
+        ("activation_wait", "always", True),
+        ("activation_wait", "error", True),
+    ],
+)
+def test_foreground_diagnostic_observes_uia_warning_without_changing_warning_policy(monkeypatch: pytest.MonkeyPatch, phase: str, warning_action: str, deny_profiler_removal: bool) -> None:
+    def _set_focus() -> None:
+        warnings.warn("The window has not been focused due to COMError: private-uia-error", RuntimeWarning, stacklevel=1)
+
+    # Model the pinned UIA wrapper's direct warning without initializing COM on the test thread.
+    monkeypatch.setattr(_set_focus, "__module__", "pywinauto.controls.uiawrapper")
+
+    if deny_profiler_removal:
+
+        def _setprofile(callback: Any) -> None:
+            if callback is None:
+                raise PermissionError("Runtime audit hook denied profiler removal")
+            sys.setprofile(callback)
+
+        monkeypatch.setattr(_pywinauto, "sys", SimpleNamespace(getprofile=sys.getprofile, setprofile=_setprofile))
+
+    hwnd = 7001
+    events: list[str] = []
+    window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
+    warning_target = window if phase == "activation_wait" else window._wrapper
+    monkeypatch.setattr(warning_target, "set_focus", _set_focus)
+    foreground = iter([hwnd, hwnd, hwnd] if phase == "pre_dispatch" else [])
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda handle: handle == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _handle: False)
+    monkeypatch.setattr(driver, "_window_process_id", lambda _handle: None)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: next(foreground, 0))
+    sleeps: list[float] = []
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+
+    def _invoke_action() -> None:
+        if phase == "activation_wait":
+            driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
+        else:
+            driver.type_text(WindowsTypeTextParams(target="Search", locator={"title": "Search"}, text="input", clear=False))
+
+    try:
+        with warnings.catch_warnings(record=True) as emitted:
+            warnings.simplefilter(warning_action, RuntimeWarning)
+            if warning_action == "error":
+                with pytest.raises(RuntimeWarning, match="The window has not been focused"):
+                    driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
+                assert not sleeps
+            else:
+                with pytest.raises(RuntimeError, match="foreground window") as exc_info:
+                    _invoke_action()
+                message = str(exc_info.value)
+                assert f"phase={phase}" in message
+                assert "set_focus_error=warning" in message
+                assert "private-uia-error" not in message
+                if phase == "pre_dispatch":
+                    assert not sleeps
+                    assert events == [f"set_focus:{hwnd}:iconic=False", "child_window:iconic=False:focused=True", "click:left:iconic=False:focused=True"]
+        assert [item.category for item in emitted] == ([RuntimeWarning] if warning_action == "always" else [])
     finally:
         driver.close()
 

@@ -248,8 +248,9 @@ async def test_real_core_capture_failure_retains_precedence_through_terminal(tmp
     from fsq_agent._capability_bootstrap import build_capability_registry
     from fsq_agent.adapters.control_plane._execution import PreparedRun, _run_explore
     from fsq_agent.adapters.control_plane._state import ControlPlaneState
+    from fsq_agent.application import QuickTestPrepareResult
     from fsq_agent.core import StepRunner
-    from fsq_agent.models import HarnessActionResult, HarnessContext
+    from fsq_agent.models import HarnessActionResult, HarnessContext, WebTarget
 
     class Harness:
         def get_context(self):
@@ -284,8 +285,14 @@ async def test_real_core_capture_failure_retains_precedence_through_terminal(tmp
 
     settings = _settings(tmp_path)
     state = ControlPlaneState()
-    request_id = state.reserve(workspace_name="quick-test", platform="web", target_id="chrome", mode="explore", source={"goal": "Search FSQ"})
-    prepared = PreparedRun(request_id, settings, "quick-test", "revision", "explore", "chrome", goal="Search FSQ", requires_web_search_evidence=required)
+    request_id = state.reserve(platform="web", target_id="chrome", mode="explore", source={"goal": "Search FSQ"})
+    resolved = QuickTestPrepareResult(
+        platform="web", target_id="chrome", target=WebTarget(browser_executable_path="chrome"), application="Chrome", settings=settings, requires_web_search_evidence=required
+    )
+    prepared = PreparedRun(request_id, resolved, goal="Search FSQ")
+    ready = SimpleNamespace(commands=SimpleNamespace(case_create=SimpleNamespace(status="ready")))
+    monkeypatch.setattr("fsq_agent.application._quick_test_execution.diagnose_platform_settings", lambda _settings: ready)
+    monkeypatch.setattr("fsq_agent.application._quick_test_execution.validate_runtime_settings", lambda _settings: None)
     returned = []
     coordinated = []
     execute = DynamicExecutionService.execute
@@ -862,21 +869,18 @@ async def test_dynamic_summary_redacts_before_metadata_length_limit(tmp_path: Pa
     assert result.task_result.verification.summary == summary
 
 
-async def test_dynamic_workspace_identity_uses_configured_user_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_dynamic_run_ignores_registry_and_persists_unified_namespace(tmp_path: Path) -> None:
     settings = _settings(tmp_path / "different-directory-name")
     selected_root = tmp_path / "selected-config"
     settings.agent_runtime.user_config_root = selected_root
-    observed_roots = []
-
-    def list_registry(user_config_root=None):
-        observed_roots.append(user_config_root)
-        return [SimpleNamespace(root_path=settings.workspace.root_dir, name="checkout" if user_config_root == selected_root else "wrong-default-name")]
-
-    monkeypatch.setattr("fsq_agent.execution.dynamic.list_workspace_registry", list_registry)
+    selected_root.mkdir()
+    document = selected_root / "config.yaml"
+    legacy = b"version: 2\nprovider: null\nworkspaces: malformed\n"
+    document.write_bytes(legacy)
     result = await DynamicExecutionService(agent=_Agent(settings)).execute(DynamicExecutionRequest(task=Task(description="Task"), settings=settings))
     metadata = load_run_metadata(settings.output.runs_dir / result.task_result.report.run_id)
-    assert metadata.workspace == {"name": "checkout"}
-    assert observed_roots == [selected_root]
+    assert metadata.workspace == {"name": "quick-test"}
+    assert document.read_bytes() == legacy
 
 
 @pytest.mark.parametrize("claim", ["success", "failed"])
@@ -1271,7 +1275,6 @@ def test_terminal_exit_mapping_and_runs_logs_preserve_primary_failure_and_exit_c
 
     from fsq_agent.adapters.cli import main
     from fsq_agent.application import ReadRunLogsRequest, read_run_logs
-    from fsq_agent.config import WindowsWorkspaceTarget, WorkspacePlatformCreateInput, create_workspace_at_root
     from fsq_agent.execution.dynamic import _terminal_exit_mapping
 
     assert _terminal_exit_mapping("failed") == (1, "case_failed")
@@ -1280,17 +1283,7 @@ def test_terminal_exit_mapping_and_runs_logs_preserve_primary_failure_and_exit_c
     assert _terminal_exit_mapping("cancelled") == (130, "interrupted")
 
     user_root = tmp_path / "user_cfg"
-    fake_app = tmp_path / "app.exe"
-    fake_app.write_text("stub", encoding="utf-8")
-    ws_root = tmp_path / "ws"
-    ws_root.mkdir(parents=True, exist_ok=True)
-    create_workspace_at_root(
-        name="demo",
-        root_path=ws_root,
-        platforms=[WorkspacePlatformCreateInput(platform="windows", target=WindowsWorkspaceTarget(app_path=str(fake_app), window_title_re=".*Demo.*"))],
-        user_config_root=user_root,
-    )
-    run_dir = ws_root / ".fsq" / "runs" / "windows" / "run-fail-1"
+    run_dir = user_root / "quick-test" / ".fsq" / "runs" / "windows" / "run-fail-1"
     run_dir.mkdir(parents=True)
     (run_dir / "events.jsonl").write_text(
         json.dumps(
@@ -1312,7 +1305,7 @@ def test_terminal_exit_mapping_and_runs_logs_preserve_primary_failure_and_exit_c
         + "\n",
         encoding="utf-8",
     )
-    logs = read_run_logs(ReadRunLogsRequest(current_directory=ws_root, run_id="run-fail-1", platform="windows", user_config_root=user_root))
+    logs = read_run_logs(ReadRunLogsRequest(run_id="run-fail-1", platform="windows", user_config_root=user_root))
     assert len(logs.events) == 1
     evt = logs.events[0]
     assert evt.exit_code == 1
@@ -1329,17 +1322,15 @@ def test_terminal_exit_mapping_and_runs_logs_preserve_primary_failure_and_exit_c
 async def test_execute_prepared_quick_test_start_failure_includes_stage_and_exception_type(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from fsq_agent.application._quick_test_execution import execute_prepared_quick_test
     from fsq_agent.application.contracts import ApplicationError, QuickTestPrepareResult
-    from fsq_agent.config import Settings, WebWorkspaceTarget
+    from fsq_agent.models import WebTarget
 
     settings = Settings(harness={"platform": "web"})
     settings.workspace.root_dir = tmp_path
     settings.output.runs_dir = tmp_path / ".fsq" / "runs" / "web"
     prepared = QuickTestPrepareResult(
-        workspace_name="quick-test",
-        root_path=tmp_path,
-        platform_revision="rev-1",
+        platform="web",
         target_id="chrome",
-        target=WebWorkspaceTarget(browser_executable_path="chrome"),
+        target=WebTarget(browser_executable_path="chrome"),
         application="Chrome",
         settings=settings,
     )

@@ -23,7 +23,7 @@ def record(**updates):
 
 def test_bundled_catalogue_is_loadable_without_installed_apps():
     entries = load_windows_application_catalogue()
-    assert [entry.id for entry in entries] == ["edge", "notepad", "chrome", "edge-beta", "edge-canary", "calculator", "libreoffice-calc", "paint", "settings"]
+    assert [entry.id for entry in entries] == ["edge", "notepad", "chrome", "edge-beta", "edge-dev", "edge-canary", "calculator", "libreoffice-calc", "paint", "settings"]
     assert len(entries[0].path_candidates) == 2
     assert "ProgramFiles" in entries[0].path_candidates[0]
     assert "ProgramFiles(x86)" in entries[0].path_candidates[1]

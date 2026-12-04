@@ -16,32 +16,49 @@ from fsq_agent.adapters.cli import main
 from fsq_agent.application import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
 
 
+@pytest.mark.parametrize(("command", "operation", "save_case"), [(("quick-test", "run"), "quick-test.run", None), (("case", "create"), "case.create", True)])
 @pytest.mark.parametrize(("platform", "target"), [("web", "chrome"), ("android", "device-1"), ("ios", "ios-udid"), ("macos", None), ("windows", None)])
-def test_standalone_run_maps_request_and_streams_one_terminal(monkeypatch, tmp_path, platform, target):
+def test_standalone_run_maps_request_and_streams_one_terminal(monkeypatch, platform, target, command, operation, save_case):
     seen = []
 
     async def run(request, *, agent_factory, event_sink, **kwargs):
         seen.append(request)
         event_sink({"phase": "preparing", "message": "Preparing Quick Test."})
         event_sink({"phase": "running", "message": "Running the goal."})
-        return SimpleNamespace(status="success", model_dump=lambda **kw: {"status": "success", "run_id": "exact-run", "root_path": str(tmp_path / "quick-test")})
+        return SimpleNamespace(status="success", model_dump=lambda **kw: {"status": "success", "run_id": "exact-run"})
 
     monkeypatch.setattr("fsq_agent.adapters.cli._main.run_quick_test", run)
     monkeypatch.setattr("fsq_agent.adapters.cli._main.run_control_plane", lambda *a: pytest.fail("No HTTP service"))
-    monkeypatch.setattr("fsq_agent.adapters.cli._main.require_initialized_workspace", lambda *a: pytest.fail("No current-directory Workspace"))
-    argv = ["--output", "jsonl", "--non-interactive", "quick-test", "run", "--platform", platform, "--goal", "Verify the exact application outcome."]
+    argv = ["--output", "jsonl", "--non-interactive", *command, "--platform", platform, "--goal", "Verify the exact application outcome."]
     if target is not None:
         argv += ["--target-id", target]
     result = CliRunner().invoke(main, argv)
     assert result.exit_code == 0, result.output
     records = [json.loads(line) for line in result.output.splitlines()]
     assert [r["type"] for r in records] == ["event", "event", "result"]
-    assert {r["operation"] for r in records} == {"quick-test.run"}
+    assert {r["operation"] for r in records} == {operation}
     assert {r["schema_version"] for r in records} == {"fsq.machine/v1"}
     assert len(seen) == 1
     assert seen[0].platform == platform
     assert seen[0].target_id == target
     assert seen[0].url is None
+    assert seen[0].save_case is save_case
+
+
+@pytest.mark.parametrize("save_flags", [[], ["--save=false"]])
+def test_case_create_spec_can_opt_out_of_default_publication(monkeypatch, save_flags):
+    seen = []
+
+    async def run(request, **_):
+        seen.append((request.platform, request.goal, request.save_case))
+        return SimpleNamespace(status="success", model_dump=lambda **_: {"status": "success"})
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._main.run_quick_test", run)
+    spec = {"platform": "web", "goal": "Verify test page", **({} if save_flags else {"save_case": False})}
+    result = CliRunner().invoke(main, ["--output", "json", "case", "create", "--spec", "-", *save_flags], input=json.dumps(spec))
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["operation"] == "case.create"
+    assert seen == [("web", "Verify test page", False)]
 
 
 @pytest.mark.parametrize("mode", ["json", "jsonl"])
@@ -141,20 +158,33 @@ def test_preparation_error_retains_classified_facts_without_run(monkeypatch):
     assert json.loads(result.output)["error"]["code"] == "quick_test.prerequisites"
 
 
-@pytest.mark.parametrize(
-    ("code", "exit_code"),
-    [("quick_test.prerequisites", 4), ("quick_test.inference_failed", 4), ("quick_test.discovery_failed", 4), ("quick_test.workspace_conflict", 3), ("quick_test.persistence_failed", 5)],
-)
-def test_real_preparation_codes_use_operation_exit_categories(monkeypatch, code, exit_code):
+@pytest.mark.parametrize("kind", ["prerequisites", "inference_failed", "discovery_failed"])
+def test_real_preparation_codes_use_operation_exit_categories(monkeypatch, kind):
+    from fsq_agent.application import _quick_test as preparation
     from fsq_agent.application import _quick_test_execution as operation
 
     def fail(*a, **kw):
-        raise ApplicationError(code=ApplicationErrorCode(code), category=ApplicationErrorCategory.REQUEST_VALIDATION, message="Classified preparation failure.")
+        raise preparation._error(kind)
 
     monkeypatch.setattr(operation, "prepare_quick_test", fail)
     result = CliRunner().invoke(main, ["--output", "json", "quick-test", "run", "--platform", "macos", "--goal", "Calculator: verify 1+1=2"])
-    assert result.exit_code == exit_code
-    assert json.loads(result.output)["error"]["code"] == code
+    assert result.exit_code == 4
+    assert json.loads(result.output)["error"]["code"] == f"quick_test.{kind}"
+
+
+def test_unsafe_run_store_reports_unavailable_with_no_run(monkeypatch, tmp_path):
+    from fsq_agent.application import _quick_test as preparation
+    from fsq_agent.application import _quick_test_execution as operation
+
+    (tmp_path / "quick-test").touch()
+    monkeypatch.setattr(operation, "prepare_quick_test", lambda *_args, **_kwargs: preparation._run_store_root(tmp_path))
+    result = CliRunner().invoke(main, ["--output", "json", "case", "create", "--platform", "web", "--goal", "Verify test page"])
+
+    assert result.exit_code == 4, result.output
+    error = json.loads(result.output)["error"]
+    assert error["code"] == "quick_test.persistence_failed"
+    assert error["category"] == "unavailable"
+    assert error["details"]["reason"] == "unsafe_run_store"
 
 
 def test_cli_finalization_failure_exits_internal_without_losing_successful_verification(monkeypatch, tmp_path):
@@ -162,18 +192,16 @@ def test_cli_finalization_failure_exits_internal_without_losing_successful_verif
     from fsq_agent.application import _quick_test_execution as operation
     from fsq_agent.config import Settings
     from fsq_agent.execution import RunLifecycleService
-    from fsq_agent.models import DynamicAgentOutcome, VerificationResult, WebWorkspaceTarget
+    from fsq_agent.models import DynamicAgentOutcome, VerificationResult, WebTarget
 
     root = tmp_path / "quick-test"
     settings = Settings(harness={"platform": "web"})
     settings.workspace.root_dir = root
     settings.output.runs_dir = root / ".fsq/runs/web"
     item = QuickTestPrepareResult(
-        workspace_name="quick-test",
-        root_path=root,
-        platform_revision="exact",
+        platform="web",
         target_id="chrome",
-        target=WebWorkspaceTarget(browser_channel="chrome", browser_executable_path=root / "browser"),
+        target=WebTarget(browser_channel="chrome", browser_executable_path=root / "browser"),
         application="https://example.test",
         settings=settings,
     )
@@ -209,13 +237,13 @@ from fsq_agent.adapters.cli import _main
 from fsq_agent.application import QuickTestPrepareResult
 from fsq_agent.application import _quick_test_execution as operation
 from fsq_agent.config import Settings
-from fsq_agent.models import RunEvent, WebWorkspaceTarget
+from fsq_agent.models import RunEvent, WebTarget
 root = Path(sys.argv[1]) / 'quick-test'
 settings = Settings(harness={'platform': 'web'})
 settings.workspace.root_dir = root
 settings.output.runs_dir = root / '.fsq/runs/web'
 settings.cases.dir = root / 'cases/web'
-prepared = QuickTestPrepareResult(workspace_name='quick-test', root_path=root, platform_revision='exact', target_id='chrome', target=WebWorkspaceTarget(browser_channel='chrome', browser_executable_path=root/'browser'), application='https://example.test', settings=settings)
+prepared = QuickTestPrepareResult(platform='web', target_id='chrome', target=WebTarget(browser_channel='chrome', browser_executable_path=root/'browser'), application='https://example.test', settings=settings)
 operation.prepare_quick_test = lambda *a, **kw: prepared
 operation.diagnose_platform_settings = lambda settings: SimpleNamespace(commands=SimpleNamespace(case_create=SimpleNamespace(status='ready')))
 operation.validate_runtime_settings = lambda settings: None

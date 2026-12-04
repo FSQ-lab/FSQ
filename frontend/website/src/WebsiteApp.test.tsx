@@ -13,7 +13,7 @@ function clipboard(writeText = vi.fn().mockResolvedValue(undefined)) {
 
 describe('WebsiteApp', () => {
   afterEach(() => vi.restoreAllMocks());
-  it('keeps the headline and gives equal unnumbered Quick Test entries', () => {
+  it('keeps the headline and gives equal unnumbered setup entries', () => {
     render(<WebsiteApp />);
     expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Describe a goal. Test the real app.');
@@ -27,7 +27,7 @@ describe('WebsiteApp', () => {
     }
     expect(screen.getByTestId('setup-choices')).not.toHaveTextContent(/\b[12][.)]\s*(Coding Agent|FSQ UI)/);
     expect(screen.getByText(/Python 3.11\+/)).toHaveTextContent(/configured Provider and selected model/);
-    expect(screen.getByText(/no manual project Workspace/i)).toBeInTheDocument();
+    expect(screen.getByText(/No project registration or platform initialization/i)).toBeInTheDocument();
     expect(screen.getByText(/Never paste Provider credentials into Coding Agent chat/)).toBeInTheDocument();
   });
   it('does not load external media before activation and exposes both viewing links', () => {
@@ -76,14 +76,14 @@ describe('WebsiteApp', () => {
   it('offers the full scenario with local copy feedback and progressive capabilities', async () => {
     const writeText = clipboard();
     render(<WebsiteApp />);
-    const scenario = screen.getByLabelText('First Quick Test goal');
+    const scenario = screen.getByLabelText('First test goal');
     for (const text of ['FSQ-lab/FSQ', 'About', 'Describe a goal.', 'Test the real app.', 'Do not sign in']) expect(scenario).toHaveTextContent(text);
     await userEvent.click(screen.getByRole('button', { name: 'Copy test goal' }));
     expect(writeText).toHaveBeenCalledWith(scenario.textContent);
     expect(screen.getByText('Test goal copied.')).toBeInTheDocument();
     expect(screen.queryByText('Commands copied.')).toBeNull();
     expect(screen.getByText(/recorded demonstration uses Android/)).toBeInTheDocument();
-    expect(screen.getByText(/does not save a formal Case or perform Strict Replay/)).toBeInTheDocument();
+    expect(screen.getByText(/replay is always a separate action/i)).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Star FSQ/ })).toHaveAttribute('href', 'https://github.com/FSQ-lab/FSQ');
     expect(screen.getByRole('link', { name: /Share your experience/ })).toHaveAttribute('href', 'https://github.com/FSQ-lab/FSQ/issues/new/choose');
     expect(screen.getByRole('link', { name: /中文快速开始/ })).toBeInTheDocument();
@@ -98,10 +98,10 @@ describe('WebsiteApp', () => {
     clipboard(vi.fn().mockRejectedValue(new Error('denied')));
     await userEvent.click(screen.getByRole('button', { name: 'Copy test goal' }));
     expect(screen.getByText('Could not copy automatically. Select and copy the test goal above.')).toBeInTheDocument();
-    expect(screen.getByLabelText('First Quick Test goal')).toHaveTextContent('FSQ-lab/FSQ');
+    expect(screen.getByLabelText('First test goal')).toHaveTextContent('FSQ-lab/FSQ');
   });
   it('keeps essential guidance and current demo without JavaScript or automatic embeds', () => {
-    for (const text of ['Describe a goal. Test the real app.', 'Coding Agent', 'FSQ UI', 'Python 3.11+', 'Quick Test', 'Alpha and privacy', '中文快速开始', youtube]) expect(indexHtml).toContain(text);
+    for (const text of ['Describe a goal. Test the real app.', 'Coding Agent', 'FSQ UI', 'Python 3.11+', 'fsq case create', 'Create / Run', 'Alpha and privacy', '中文快速开始', youtube]) expect(indexHtml).toContain(text);
     expect(indexHtml).not.toMatch(/<iframe|autoplay|preconnect|localStorage|sessionStorage|google-analytics/i);
     const { container } = render(<WebsiteApp />);
     expect(container.querySelector('iframe, form, input')).toBeNull();

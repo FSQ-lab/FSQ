@@ -1,5 +1,6 @@
+import { PLATFORM_IDS } from './types';
 import type {
-  QuickTestContext, QuickTestPayload, QuickDiagnostics,
+  QuickTestContext, QuickTestPayload, QuickDiagnostics, QuickTestNameSuggestionResponse, QuickTestSaveCasePayload, QuickTestSaveCaseResponse, QuickTestCasesResponse, QuickTestReplayPayload, QuickTestReplayBatchPayload, QuickTestReplayBatchSnapshot,
   HistoryResponse, RunReportResponse, ReportExportResponse, ReportFormat,
   ApiErrorBody,
   AzureConfigPayload,
@@ -10,7 +11,6 @@ import type {
   KimiModelsPayload,
   OpenAIModelsResponse,
   BootstrapResponse,
-  CasesResponse,
   ConfigResponse,
   ConnectionTestResponse,
   GitHubDeviceFlowResponse,
@@ -18,27 +18,12 @@ import type {
   ProviderStatusResponse,
   PlatformId,
   QuickTestPlatformId,
-  ReadinessResponse,
   ReplayFramesResponse,
   ReplayVideoResponse,
-  SaveYamlResponse,
-  SaveYamlPayload,
   RunSnapshot,
-  StartRunPayload,
   StartRunResponse,
-  TargetsResponse,
   StepArtifactsResponse,
   UiSnapshotResponse,
-  WorkspaceDetail,
-  WorkspaceEntriesResponse,
-  WorkspaceFileResponse,
-  WorkspaceListResponse,
-  WorkspaceParentDirectoryPickerResponse,
-  CreateWorkspacePayload,
-  AddWorkspacePlatformPayload,
-  UpdateWorkspacePlatformPayload,
-  WorkspacePlatformDetail,
-  WorkspacePlatformMutationResponse,
 } from './types';
 
 import { historyValid, publicReportValid, exportValid, diff as reportDiffValid } from './reportValidation';
@@ -50,7 +35,7 @@ function validateHistory(value: unknown): HistoryResponse {
   return value;
 }
 function validateRunReport(value: unknown): RunReportResponse {
-  if (!record(value) || !string(value.workspace) || !string(value.run_id) || !quickTestPlatform(value.platform) || !publicReportValid(value.report) || !arrayOf(value.warnings,string)) invalidResponse('report', 'Invalid report fields.');
+  if (!record(value) || 'workspace' in value || !string(value.run_id) || !platform(value.platform) || !publicReportValid(value.report) || !arrayOf(value.warnings,string)) invalidResponse('report', 'Invalid report fields.');
   if (value.report.run.run_id !== value.run_id || value.report.run.platform !== value.platform) invalidResponse('report', 'Mismatched report identity.');
   return value as unknown as RunReportResponse;
 }
@@ -58,7 +43,17 @@ function validateReportExport(value: unknown): ReportExportResponse {
   if (!exportValid(value)) invalidResponse('export', 'Invalid report download mapping.');
   return value;
 }
-const platforms = new Set<PlatformId>(['android', 'web', 'windows', 'macos']);
+function validateQuickTestReplayBatch(value: unknown): QuickTestReplayBatchSnapshot {
+  if (!record(value) || !string(value.batchId) || !platform(value.platform)
+    || !string(value.status) || !bool(value.terminal) || !bool(value.cancelRequested)
+    || typeof value.total !== 'number' || typeof value.completed !== 'number'
+    || typeof value.passed !== 'number' || typeof value.failed !== 'number'
+    || !Array.isArray(value.cases)) {
+    invalidResponse('quick-test replay-batch', 'Invalid batch replay snapshot fields.');
+  }
+  return value as unknown as QuickTestReplayBatchSnapshot;
+}
+const platforms = new Set<PlatformId>(PLATFORM_IDS);
 const modes = new Set(['explore', 'strict']);
 const statuses = new Set(['preparing', 'running', 'finalizing', 'success', 'failed', 'inconclusive', 'cancelled', 'error']);
 const readinessStatuses = new Set(['ready', 'unavailable', 'error']);
@@ -114,7 +109,6 @@ function bool(value: unknown): value is boolean { return typeof value === 'boole
 function finiteNumber(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value); }
 function nonNegativeInteger(value: unknown): value is number { return finiteNumber(value) && Number.isInteger(value) && value >= 0; }
 function platform(value: unknown): value is PlatformId { return string(value) && platforms.has(value as PlatformId); }
-function quickTestPlatform(value: unknown): value is QuickTestPlatformId { return value === 'ios' || platform(value); }
 function iosUdid(value: unknown): value is string { return string(value) && value === value.trim() && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value); }
 function arrayOf(value: unknown, predicate: (item: unknown) => boolean): boolean { return Array.isArray(value) && value.every(predicate); }
 function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
@@ -127,21 +121,11 @@ function hasNoUnknownKeys(value: Record<string, unknown>, keys: readonly string[
 }
 
 function activeTask(value: unknown): boolean {
-  if (!record(value) || !string(value.requestId) || !nullableString(value.runId) || !quickTestPlatform(value.platform)
-    || !string(value.mode) || !modes.has(value.mode) || !string(value.status) || !statuses.has(value.status)) return false;
-  if (value.workflow !== 'quick-test' && value.workflow !== 'case-manager') return false;
-  if (!nullableString(value.application) || !nullableString(value.platformRevision)) return false;
-  if (value.workflow === 'quick-test') {
-    const desktop = value.platform === 'windows' || value.platform === 'macos';
-    const bound = value.runId !== null || value.workspaceName !== null;
-    const validTarget = value.targetId === null
-      ? !bound || desktop
-      : value.platform === 'ios' ? iosUdid(value.targetId) : string(value.targetId) && value.targetId.length > 0;
-    return value.mode === 'explore' && nullableString(value.workspaceName) && nullableString(value.targetId)
-      && (value.runId === null || (string(value.workspaceName) && value.workspaceName.length > 0))
-      && validTarget;
-  }
-  return platform(value.platform) && string(value.workspaceName) && string(value.targetId);
+  if (!record(value) || !string(value.requestId) || !value.requestId || !nullableString(value.runId) || !platform(value.platform)
+    || !string(value.mode) || !modes.has(value.mode) || !string(value.status) || !statuses.has(value.status)
+    || value.workflow !== 'quick-test' || !nullableString(value.application) || 'workspaceName' in value || 'platformRevision' in value) return false;
+  if (value.targetId === null) return value.runId === null || value.mode === 'strict' || value.platform === 'windows' || value.platform === 'macos';
+  return value.platform === 'ios' ? iosUdid(value.targetId) : string(value.targetId) && value.targetId.length > 0;
 }
 
 const diagnosticStatuses = new Set(['ready', 'unavailable', 'error', 'not_applicable', 'pending']);
@@ -150,8 +134,8 @@ function diagnosticDetail(value: unknown, nullableText = false): boolean {
     && (nullableText ? nullableString(value.message) && nullableString(value.action) : string(value.message) && string(value.action));
 }
 function quickDiagnostics(value: unknown): value is QuickDiagnostics {
-  if (!record(value) || value.workspaceName !== null || !quickTestPlatform(value.platformId)
-    || !['workspace', 'platform', 'provider', 'target', 'strict'].every(key => diagnosticDetail(value[key]))
+  if (!record(value) || 'workspaceName' in value || 'workspace' in value || !platform(value.platformId)
+    || !['platform', 'provider', 'target', 'strict'].every(key => diagnosticDetail(value[key]))
     || !arrayOf(value.prerequisites, item => record(item) && string(item.identifier) && nullableString(item.code)
       && string(item.status) && diagnosticStatuses.has(item.status) && string(item.message) && nullableString(item.action) && arrayOf(item.commands, string))
     || !record(value.commands) || !hasOnlyKeys(value.commands, ['caseCreate', 'caseTest', 'caseTestSuggest', 'prepare'])
@@ -173,22 +157,21 @@ function quickTestChoice(item: unknown, ios: boolean): boolean {
     && (!ios || iosUdid(item.id) && hasNoUnknownKeys(item, ['id', 'label', 'selectable', 'status', 'kind', 'state']));
 }
 function quickTestContext(value: unknown): value is QuickTestContext {
-  if (!record(value) || !quickTestPlatform(value.platform) || !nullableString(value.targetId) || !bool(value.canStart)
+  if (!record(value) || !platform(value.platform) || !nullableString(value.targetId) || !bool(value.canStart)
     || (value.platform === 'ios' && value.targetId !== null && !iosUdid(value.targetId))
     || !arrayOf(value.choices, item => quickTestChoice(item, value.platform === 'ios'))
     || !arrayOf(value.checks, item => record(item) && string(item.id) && string(item.message) && string(item.action) && string(item.status) && diagnosticStatuses.has(item.status))) return false;
   if (value.diagnostics === null) return true;
   return quickDiagnostics(value.diagnostics) && value.diagnostics.platformId === value.platform
     && (value.diagnostics.targetId === undefined || value.diagnostics.targetId === value.targetId)
-    // iOS independently verifies the choice inventory as well as shared preparation readiness.
-    && ((value.platform === 'ios' && !value.canStart) || value.canStart === (value.diagnostics.commands.prepare.status === 'ready'));
+    // Preparation can be ready before an exact device or browser is selected.
+    && ((!value.canStart && (value.platform === 'android' || value.platform === 'ios' || value.platform === 'web')
+      && !(value.choices as QuickTestContext['choices']).some(choice => choice.id === value.targetId && choice.selectable && choice.status === 'ready'))
+      || value.canStart === (value.diagnostics.commands.prepare.status === 'ready'));
 }
 function validateQuickTestContext(value: unknown): QuickTestContext {
   if (!quickTestContext(value)) invalidResponse('quick-test context', 'Invalid choices, checks or context-bound diagnostics.');
   return value;
-}
-function readinessRecord(value: unknown): boolean {
-  return record(value) && string(value.status) && readinessStatuses.has(value.status) && string(value.message) && string(value.action);
 }
 function timelineEvent(value: unknown): boolean {
   if (!record(value) || !nonNegativeInteger(value.sequence)) return false;
@@ -201,7 +184,7 @@ export function validateRunSnapshot(value: unknown, path = 'run snapshot'): RunS
   if (!activeTask(value) || !record(value)) invalidResponse(path, 'Invalid task identity or discriminants.');
   const source = value.source;
   const activeStep = value.activeStep;
-  const mayWithholdGoal = value.workflow === 'quick-test' && value.platform === 'ios' && value.workspaceName === null;
+  const mayWithholdGoal = value.platform === 'ios' && value.runId === null;
   const validSource = record(source)
     && (source.goal === undefined || string(source.goal))
     && (source.casePath === undefined || string(source.casePath))
@@ -233,34 +216,9 @@ function strictCaseStep(value: unknown): boolean {
 function validateBootstrap(value: unknown): BootstrapResponse {
   if (!record(value) || !string(value.apiVersion)
     || !arrayOf(value.platforms, (item) => record(item) && platform(item.id) && string(item.label))
-    || (value.quickTestPlatforms !== undefined && !arrayOf(value.quickTestPlatforms, item => record(item) && quickTestPlatform(item.id) && string(item.label)))
+    || (value.quickTestPlatforms !== undefined && !arrayOf(value.quickTestPlatforms, item => record(item) && platform(item.id) && string(item.label)))
     || !bool(value.busy) || !(value.activeTask === null || activeTask(value.activeTask))) invalidResponse('bootstrap', 'Invalid bootstrap fields.');
   return value as unknown as BootstrapResponse;
-}
-function validateReadiness(value: unknown): ReadinessResponse {
-  if (!record(value) || !string(value.workspaceName) || !platform(value.platformId)
-    || !readinessRecord(value.workspace) || !readinessRecord(value.platform) || !readinessRecord(value.provider)
-    || !readinessRecord(value.target) || !readinessRecord(value.strict)) invalidResponse('readiness', 'Invalid readiness fields.');
-  if ((value.platformId === 'macos' || value.platformId === 'android') && (!arrayOf(value.prerequisites, item => record(item) && string(item.identifier)
-    && ['ready','unavailable','error','not_applicable'].includes(String(item.status)) && string(item.message)
-    && (item.action == null || string(item.action)) && arrayOf(item.commands, item => string(item) && item.length <= 2000))
-    || !record(value.commands) || !readinessRecord(value.commands.caseCreate) || !readinessRecord(value.commands.caseTest)
-    || !string(value.checkedAt) || !Number.isFinite(Date.parse(value.checkedAt)))) invalidResponse('readiness', 'Invalid environment diagnostics.');
-  if (value.platformId === 'android' && !(value.targetId === null || string(value.targetId))) invalidResponse('readiness', 'Invalid Android device binding.');
-  return value as unknown as ReadinessResponse;
-}
-function validateTargets(value: unknown): TargetsResponse {
-  const target = (item: unknown) => record(item) && string(item.id) && string(item.label) && string(item.description)
-    && string(item.status) && bool(item.selectable) && bool(item.isDefault) && record(item.metadata);
-  if (!record(value) || !platform(value.platform) || !string(value.targetLabel) || !arrayOf(value.targets, target)) invalidResponse('targets', 'Invalid target fields.');
-  return value as unknown as TargetsResponse;
-}
-function validateCases(value: unknown): CasesResponse {
-  const caseRecord = (item: unknown) => record(item) && string(item.path) && string(item.id) && string(item.name)
-    && (item.platform === null || platform(item.platform)) && nonNegativeInteger(item.commandCount) && bool(item.requiresAiAssertion)
-    && string(item.validationStatus) && bool(item.selectable) && arrayOf(item.diagnostics, string);
-  if (!record(value) || !platform(value.platform) || !arrayOf(value.cases, caseRecord) || !bool(value.truncated)) invalidResponse('cases', 'Invalid case fields.');
-  return value as unknown as CasesResponse;
 }
 function validateStart(value: unknown): StartRunResponse {
   if (!record(value) || !string(value.requestId) || !value.requestId) invalidResponse('start run', 'Missing requestId.');
@@ -298,13 +256,6 @@ function validateReplayVideo(value: unknown): ReplayVideoResponse {
   if (!record(value) || !bool(value.available) || !nullableString(value.videoUrl)
     || (value.mimeType !== undefined && !string(value.mimeType)) || (value.sizeBytes !== undefined && !nonNegativeInteger(value.sizeBytes))) invalidResponse('replay video', 'Invalid replay video fields.');
   return value as unknown as ReplayVideoResponse;
-}
-function validateSaveYaml(value: unknown): SaveYamlResponse {
-  if (!record(value) || !hasOnlyKeys(value, ['savedPath', 'message', 'outcome', 'draft']) || !string(value.savedPath) || !value.savedPath || !string(value.message) || !value.message
-    || (value.outcome !== undefined && value.outcome !== 'created' && value.outcome !== 'unchanged') || (value.draft !== undefined && !bool(value.draft))) {
-    invalidResponse('save yaml', 'Invalid Save yaml response fields.');
-  }
-  return value as unknown as SaveYamlResponse;
 }
 function validateConfig(value: unknown): ConfigResponse {
   if (!record(value) || !hasOnlyKeys(value, ['configured', 'provider']) || !bool(value.configured)) invalidResponse('config', 'Invalid configured state.');
@@ -398,110 +349,38 @@ function validateConnectionTest(value: unknown): ConnectionTestResponse {
   return value as unknown as ConnectionTestResponse;
 }
 
-function workspaceTarget(value: unknown, platformId: PlatformId): boolean {
-  if (!record(value)) return false;
-  if (platformId === 'android') return hasOnlyKeys(value, ['appId']) && string(value.appId) && Boolean(value.appId);
-  if (platformId === 'web') return hasOnlyKeys(value, ['browserChannel', 'browserExecutablePath'])
-    && string(value.browserChannel) && ['chromium', 'chrome', 'chrome-beta', 'chrome-dev', 'chrome-canary', 'msedge', 'msedge-beta', 'msedge-dev', 'msedge-canary'].includes(value.browserChannel)
-    && string(value.browserExecutablePath) && Boolean(value.browserExecutablePath);
-  if (platformId === 'windows') {
-    return hasOnlyKeys(value, ['appPath', 'launchArgs']) || hasOnlyKeys(value, ['appPath', 'windowTitleRe', 'launchArgs'])
-      ? string(value.appPath) && Boolean(value.appPath) && string(value.launchArgs)
-        && (value.windowTitleRe === undefined || string(value.windowTitleRe))
-      : false;
+function validateQuickTestNameSuggestion(value: unknown): QuickTestNameSuggestionResponse {
+  if (!record(value) || !bool(value.suggested) || !string(value.module) || !string(value.slug) || !string(value.path)
+    || (value.title !== undefined && value.title !== null && !string(value.title))
+    || (value.reason !== undefined && !string(value.reason))) {
+    invalidResponse('quick test name suggestion', 'Invalid Case naming suggestion fields.');
   }
-  const keys = Object.keys(value);
-  return keys.every((key) => key === 'bundleId' || key === 'appPath')
-    && keys.length > 0
-    && (value.bundleId === undefined || string(value.bundleId))
-    && (value.appPath === undefined || string(value.appPath))
-    && Boolean(value.bundleId || value.appPath);
+  return value as unknown as QuickTestNameSuggestionResponse;
 }
 
-function workspacePlatformStatus(value: unknown, summary: boolean): boolean {
-  if (!record(value) || !platform(value.platform) || !string(value.configPath) || !string(value.status) || !string(value.message)) return false;
-  if (value.status === 'unavailable') {
-    return hasNoUnknownKeys(value, ['platform', 'configPath', 'status', 'message', 'action', 'diagnosticAvailable', 'repairAvailable']) && string(value.action)
-      && (value.diagnosticAvailable === undefined || (value.platform === 'macos' && bool(value.diagnosticAvailable)))
-      && (value.repairAvailable === undefined || (value.platform === 'macos' && bool(value.repairAvailable)));
+function validateQuickTestSaveCase(value: unknown): QuickTestSaveCaseResponse {
+  if (!record(value) || (value.status !== 'created' && value.status !== 'unchanged')
+    || !string(value.path) || !string(value.module) || !string(value.slug) || !platform(value.platform)
+    || !bool(value.projectConfigUpdated) || !string(value.message)) {
+    invalidResponse('quick test save case', 'Invalid Save Case response fields.');
   }
-  if (value.status !== 'available') return false;
-  if (!summary) return hasOnlyKeys(value, ['platform', 'configPath', 'status', 'message']);
-  return hasOnlyKeys(value, ['platform', 'configPath', 'status', 'message', 'target', 'env', 'revision'])
-    && workspaceTarget(value.target, value.platform)
-    && arrayOf(value.env, (item) => record(item) && hasOnlyKeys(item, ['name', 'configured']) && string(item.name) && item.configured === true)
-    && string(value.revision) && value.revision.startsWith('sha256:');
+  return value as unknown as QuickTestSaveCaseResponse;
 }
 
-function workspaceStatus(value: unknown, summary: boolean): value is WorkspaceDetail {
-  if (!record(value) || !string(value.name) || !string(value.rootPath) || !string(value.status)
-    || !['available', 'partial', 'unavailable'].includes(value.status) || !string(value.message)
-    || !arrayOf(value.platforms, (item) => workspacePlatformStatus(item, summary))) return false;
-  const keys = value.action === undefined
-    ? ['name', 'rootPath', 'status', 'message', 'platforms']
-    : ['name', 'rootPath', 'status', 'message', 'action', 'platforms'];
-  return hasOnlyKeys(value, keys) && (value.action === undefined || string(value.action));
-}
-
-function validateWorkspaceList(value: unknown): WorkspaceListResponse {
-  if (!record(value) || !arrayOf(value.workspaces, (item) => workspaceStatus(item, false))) invalidResponse('workspaces', 'Invalid workspace registry fields.');
-  return value as unknown as WorkspaceListResponse;
-}
-
-function validateWorkspaceDetail(value: unknown): WorkspaceDetail {
-  if (!workspaceStatus(value, true)) invalidResponse('workspace detail', 'Invalid workspace summary fields.');
-  return value;
-}
-
-function validateWorkspaceParentDirectoryPicker(value: unknown): WorkspaceParentDirectoryPickerResponse {
-  if (!record(value) || !string(value.status)) {
-    invalidResponse('workspace parent directory picker', 'Invalid folder selection response.');
+function validateQuickTestCases(value: unknown): QuickTestCasesResponse {
+  const projectCase = (item: unknown) => record(item) && string(item.path)
+    && (item.platform === null || platform(item.platform))
+    && string(item.module) && string(item.slug) && string(item.name)
+    && nullableString(item.description) && nullableString(item.appId)
+    && nonNegativeInteger(item.commandCount) && bool(item.requiresAiAssertion)
+    && (item.validationStatus === 'validated' || item.validationStatus === 'invalid')
+    && bool(item.selectable) && arrayOf(item.diagnostics, string)
+    && nullableString(item.yamlPreview);
+  const group = (item: unknown) => record(item) && string(item.platform) && string(item.module) && arrayOf(item.cases, projectCase);
+  if (!record(value) || !string(value.root) || !arrayOf(value.cases, projectCase) || !arrayOf(value.groups, group) || !bool(value.truncated)) {
+    invalidResponse('quick test cases', 'Invalid Quick Test cases fields.');
   }
-  if (value.status === 'cancelled' && hasOnlyKeys(value, ['status'])) {
-    return value as { status: 'cancelled' };
-  }
-  if (value.status === 'selected' && hasOnlyKeys(value, ['status', 'selectedPath', 'isEmpty']) && string(value.selectedPath) && value.selectedPath && typeof value.isEmpty === 'boolean') {
-    return value as { status: 'selected'; selectedPath: string; isEmpty: boolean };
-  }
-  invalidResponse('workspace parent directory picker', 'Invalid folder selection response.');
-}
-
-function validateWorkspacePlatformDetail(value: unknown): WorkspacePlatformDetail {
-  if (!record(value) || !hasOnlyKeys(value, ['name', 'rootPath', 'configPath', 'platform', 'target', 'env', 'revision'])
-    || !string(value.name) || !string(value.rootPath) || !string(value.configPath) || !platform(value.platform)
-    || !workspaceTarget(value.target, value.platform)
-    || !record(value.env) || !Object.entries(value.env).every(([name, secret]) => Boolean(name) && string(secret))
-    || !string(value.revision) || !value.revision.startsWith('sha256:')) {
-    invalidResponse('workspace platform detail', 'Invalid workspace platform configuration fields.');
-  }
-  return value as unknown as WorkspacePlatformDetail;
-}
-
-function validateWorkspacePlatformMutation(value: unknown): WorkspacePlatformMutationResponse {
-  if (!record(value) || !hasOnlyKeys(value, ['workspace', 'platform']) || !workspaceStatus(value.workspace, true)) {
-    invalidResponse('workspace platform mutation', 'Invalid workspace platform mutation fields.');
-  }
-  return { workspace: value.workspace, platform: validateWorkspacePlatformDetail(value.platform) };
-}
-
-function validateWorkspaceEntries(value: unknown): WorkspaceEntriesResponse {
-  const entry = (item: unknown) => record(item) && string(item.path) && string(item.name)
-    && (item.kind === 'directory' || item.kind === 'file')
-    && (item.size === null || nonNegativeInteger(item.size)) && string(item.modifiedTime);
-  if (!record(value) || !string(value.path) || !arrayOf(value.entries, entry) || !bool(value.truncated)) {
-    invalidResponse('workspace entries', 'Invalid workspace directory fields.');
-  }
-  return value as unknown as WorkspaceEntriesResponse;
-}
-
-function validateWorkspaceFile(value: unknown): WorkspaceFileResponse {
-  if (!record(value) || !string(value.path) || !string(value.name) || !string(value.mediaType)
-    || (value.presentation !== 'markdown' && value.presentation !== 'code')
-    || !nonNegativeInteger(value.size) || !nonNegativeInteger(value.lineCount)
-    || !string(value.modifiedTime) || !string(value.content)) {
-    invalidResponse('workspace file', 'Invalid workspace file fields.');
-  }
-  return value as unknown as WorkspaceFileResponse;
+  return value as unknown as QuickTestCasesResponse;
 }
 
 async function jsonRequest<T>(path: string, validate: (value: unknown) => T, init?: RequestInit): Promise<T> {
@@ -527,29 +406,31 @@ export function toApiError(error: unknown): ApiErrorBody {
 }
 
 export const controlPlaneClient = {
-  history: (workspaceName: string, filters: Record<string, string> = {}, signal?: AbortSignal) => {
-    const query = new URLSearchParams({ workspace: workspaceName });
-    for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
-    return jsonRequest(`/history?${query}`, validateHistory, { signal }).then(value => { if (value.workspace !== workspaceName) invalidResponse('history', 'Mismatched Workspace.'); return value; });
+  history: (filters: Record<string, string> = {}, signal?: AbortSignal) => {
+    const query = new URLSearchParams();
+    for (const key of ['platform', 'status', 'mode', 'case', 'since', 'limit']) if (filters[key]) query.set(key, filters[key]);
+    return jsonRequest(`/history${query.size ? `?${query}` : ''}`, validateHistory, { signal });
   },
-  runReport: (workspaceName: string, platformId: QuickTestPlatformId, runId: string, baselineRunId?: string, signal?: AbortSignal, relatedRunIds: string[] = []) => {
-    const query = new URLSearchParams({ workspace: workspaceName });
+  runReport: (platformId: PlatformId, runId: string, baselineRunId?: string, signal?: AbortSignal, relatedRunIds: string[] = []) => {
+    const query = new URLSearchParams();
     if (baselineRunId) query.set('baselineRunId', baselineRunId);
     relatedRunIds.forEach(id => query.append('relatedRunId', id));
-    return jsonRequest(`/history/${encodeURIComponent(platformId)}/${encodeURIComponent(runId)}?${query}`, validateRunReport, { signal }).then(value => { if (value.workspace !== workspaceName || value.platform !== platformId || value.run_id !== runId) invalidResponse('report', 'Mismatched requested Run.'); return value; });
+    return jsonRequest(`/history/${encodeURIComponent(platformId)}/${encodeURIComponent(runId)}${query.size ? `?${query}` : ''}`, validateRunReport, { signal }).then(value => {
+      if (value.platform !== platformId || value.run_id !== runId) invalidResponse('report', 'Mismatched requested Run.');
+      return value;
+    });
   },
-  exportReport: (workspaceName: string, platformId: PlatformId, runId: string, format: ReportFormat, baselineRunId?: string, signal?: AbortSignal, relatedRunIds: string[] = []) => jsonRequest(`/history/${encodeURIComponent(platformId)}/${encodeURIComponent(runId)}/exports`, validateReportExport, { method: 'POST', body: JSON.stringify({ workspaceName, format, ...(baselineRunId ? { baselineRunId } : {}), ...(relatedRunIds.length ? { relatedRunIds } : {}) }), signal }).then(value => {
+  exportReport: (platformId: PlatformId, runId: string, format: ReportFormat, baselineRunId?: string, signal?: AbortSignal, relatedRunIds: string[] = []) => jsonRequest(`/history/${encodeURIComponent(platformId)}/${encodeURIComponent(runId)}/exports`, validateReportExport, { method: 'POST', body: JSON.stringify({ format, ...(baselineRunId ? { baselineRunId } : {}), ...(relatedRunIds.length ? { relatedRunIds } : {}) }), signal }).then(value => {
     if (value.run_id !== runId || value.platform !== platformId || value.format !== format) invalidResponse('export', 'Mismatched export identity.');
     for (const file of value.files) {
       const expected = `${API_BASE}/history/${encodeURIComponent(platformId)}/${encodeURIComponent(runId)}/exports/${encodeURIComponent(value.export_id)}/files/${encodeURIComponent(file.file_id)}`;
-      const url = new URL(file.download_url, window.location.origin);
-      if (!file.download_url.startsWith('/') || url.origin !== window.location.origin || url.pathname !== expected || url.searchParams.getAll('workspace').length !== 1 || url.searchParams.get('workspace') !== workspaceName || [...url.searchParams.keys()].some(key => key !== 'workspace') || url.hash) invalidResponse('export', 'Download mapping escapes requested scope.');
+      if (file.download_url !== expected) invalidResponse('export', 'Download mapping escapes requested Run.');
     }
     return value;
   }),
-  historyArtifactUrl: (workspaceName: string, platformId: QuickTestPlatformId, runId: string, artifactId: string) => `${API_BASE}/history/${encodeURIComponent(platformId)}/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}?workspace=${encodeURIComponent(workspaceName)}`,
-  historyArtifactImage: async (workspaceName: string, platformId: QuickTestPlatformId, runId: string, artifactId: string, signal?: AbortSignal) => {
-    const response = await fetch(controlPlaneClient.historyArtifactUrl(workspaceName, platformId, runId, artifactId), { signal });
+  historyArtifactUrl: (platformId: PlatformId, runId: string, artifactId: string) => `${API_BASE}/history/${encodeURIComponent(platformId)}/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}`,
+  historyArtifactImage: async (platformId: PlatformId, runId: string, artifactId: string, signal?: AbortSignal) => {
+    const response = await fetch(controlPlaneClient.historyArtifactUrl(platformId, runId, artifactId), { signal });
     if (!response.ok) throw await responseError(response);
     const mime = response.headers.get('Content-Type')?.split(';')[0];
     if (!mime || !['image/png','image/jpeg','image/webp'].includes(mime)) invalidResponse('artifact image', 'Unsupported image content type.');
@@ -559,28 +440,37 @@ export const controlPlaneClient = {
     if (!blob.size || blob.size > 16 * 1024 * 1024) invalidResponse('artifact image', 'Image exceeds the display limit.');
     return blob;
   },
-  historyArtifactText: async (workspaceName: string, platformId: QuickTestPlatformId, runId: string, artifactId: string, signal?: AbortSignal) => {
-    const response = await fetch(controlPlaneClient.historyArtifactUrl(workspaceName, platformId, runId, artifactId), { signal });
+  historyArtifactText: async (platformId: PlatformId, runId: string, artifactId: string, signal?: AbortSignal) => {
+    const response = await fetch(controlPlaneClient.historyArtifactUrl(platformId, runId, artifactId), { signal });
     if (!response.ok) throw await responseError(response);
     const length = Number(response.headers.get('Content-Length'));
     if (!Number.isFinite(length) || length > 512 * 1024) throw new Error('This artifact exceeds the 512 KiB display limit. Download the original artifact to inspect it.');
     return response.text();
   },
   bootstrap: (signal?: AbortSignal) => jsonRequest('/bootstrap', validateBootstrap, { signal }),
-  quickTestContext: (platform: QuickTestPlatformId, targetId?: string, signal?: AbortSignal) => {
+  quickTestContext: (platform: QuickTestPlatformId, targetId?: string, signal?: AbortSignal, sandbox?: 'wsb') => {
     const params = new URLSearchParams({ platform });
     if ((platform === 'android' || platform === 'ios' || platform === 'web') && targetId) params.set('targetId', targetId);
+    if (platform === 'windows' && sandbox) params.set('sandbox', sandbox);
     return jsonRequest(`/quick-test/context?${params}`, validateQuickTestContext, { signal });
   },
   startQuickTest: (payload: QuickTestPayload) => jsonRequest('/quick-test/runs', validateStart, { method: 'POST', body: JSON.stringify(payload) }),
-  readiness: (workspaceName: string, platform: PlatformId, signal?: AbortSignal, targetId?: string | null) =>
-    platform === 'android' ? jsonRequest('/readiness', validateReadiness, { method: 'POST', body: JSON.stringify({workspaceName, platform, targetId: targetId || null}), signal })
-      : jsonRequest(`/readiness?workspace=${encodeURIComponent(workspaceName)}&platform=${encodeURIComponent(platform)}`, validateReadiness, { signal }),
-  targets: (workspaceName: string, platform: PlatformId, signal?: AbortSignal) =>
-    jsonRequest(`/targets?workspace=${encodeURIComponent(workspaceName)}&platform=${encodeURIComponent(platform)}`, validateTargets, { signal }),
-  cases: (workspaceName: string, platform: PlatformId, signal?: AbortSignal) =>
-    jsonRequest(`/cases?workspace=${encodeURIComponent(workspaceName)}&platform=${encodeURIComponent(platform)}`, validateCases, { signal }),
-  startRun: (payload: StartRunPayload) => jsonRequest('/runs', validateStart, { method: 'POST', body: JSON.stringify(payload) }),
+  suggestQuickTestCaseName: (payload: { runId?: string; requestId?: string }, signal?: AbortSignal) =>
+    jsonRequest('/quick-test/name-suggestion', validateQuickTestNameSuggestion, { method: 'POST', body: JSON.stringify(payload), signal }),
+  saveQuickTestCase: (payload: QuickTestSaveCasePayload, signal?: AbortSignal) =>
+    jsonRequest('/quick-test/save-case', validateQuickTestSaveCase, { method: 'POST', body: JSON.stringify(payload), signal }),
+  quickTestCases: (platform?: QuickTestPlatformId, signal?: AbortSignal) => {
+    const query = platform ? `?platform=${encodeURIComponent(platform)}` : '';
+    return jsonRequest(`/quick-test/cases${query}`, validateQuickTestCases, { signal });
+  },
+  replayQuickTestCase: (payload: QuickTestReplayPayload, signal?: AbortSignal) =>
+    jsonRequest('/quick-test/replay', validateStart, { method: 'POST', body: JSON.stringify(payload), signal }),
+  replayQuickTestBatch: (payload: QuickTestReplayBatchPayload, signal?: AbortSignal) =>
+    jsonRequest('/quick-test/replay-batch', validateQuickTestReplayBatch, { method: 'POST', body: JSON.stringify(payload), signal }),
+  getQuickTestReplayBatch: (batchId: string, signal?: AbortSignal) =>
+    jsonRequest(`/quick-test/replay-batch/${encodeURIComponent(batchId)}`, validateQuickTestReplayBatch, { signal }),
+  cancelQuickTestReplayBatch: (batchId: string, signal?: AbortSignal) =>
+    jsonRequest(`/quick-test/replay-batch/${encodeURIComponent(batchId)}/cancel`, validateQuickTestReplayBatch, { method: 'POST', signal }),
   cancelRun: (requestId: string) => jsonRequest(`/runs/${encodeURIComponent(requestId)}/cancel`, (value) => validateRunSnapshot(value, 'cancel run'), { method: 'POST' }),
   runSnapshot: (requestId: string, signal?: AbortSignal) => jsonRequest(`/runs/${encodeURIComponent(requestId)}`, validateRunSnapshot, { signal }),
   streamUrl: (requestId: string, afterSequence: number) =>
@@ -606,8 +496,6 @@ export const controlPlaneClient = {
     jsonRequest(`/runs/${encodeURIComponent(requestId)}/replay-video`, validateReplayVideo, { signal }),
   uploadReplayVideo: (requestId: string, mimeType: string, videoBase64: string, signal?: AbortSignal) =>
     jsonRequest(`/runs/${encodeURIComponent(requestId)}/replay-video`, validateReplayVideo, { method: 'POST', body: JSON.stringify({ mimeType, videoBase64 }), signal }),
-  saveYaml: (requestId: string, payload: SaveYamlPayload, signal?: AbortSignal) =>
-    jsonRequest(`/runs/${encodeURIComponent(requestId)}/save-yaml`, validateSaveYaml, { method: 'POST', body: JSON.stringify(payload), signal }),
   config: (signal?: AbortSignal) => jsonRequest('/config', validateConfig, { signal }),
   configStatus: (signal?: AbortSignal) => jsonRequest('/config/status', validateProviderStatus, { signal }),
   openaiModels: (apiKey: string, signal?: AbortSignal) =>
@@ -644,23 +532,6 @@ export const controlPlaneClient = {
     jsonRequest(`/config/github/device-flow/${encodeURIComponent(authRequestId)}`, validateDeviceFlow, { method: 'DELETE', signal }),
   testConnection: (signal?: AbortSignal) =>
     jsonRequest('/config/test-connection', validateConnectionTest, { method: 'POST', signal }),
-  workspaces: (signal?: AbortSignal) => jsonRequest('/workspaces', validateWorkspaceList, { signal }),
-  workspace: (name: string, signal?: AbortSignal) =>
-    jsonRequest(`/workspaces/${encodeURIComponent(name)}`, validateWorkspaceDetail, { signal }),
-  workspacePlatform: (name: string, platformId: PlatformId, signal?: AbortSignal) =>
-    jsonRequest(`/workspaces/${encodeURIComponent(name)}/platforms/${encodeURIComponent(platformId)}`, validateWorkspacePlatformDetail, { signal }),
-  pickWorkspaceParentDirectory: () =>
-    jsonRequest('/workspaces/pick-parent-directory', validateWorkspaceParentDirectoryPicker, { method: 'POST', body: '{}' }),
-  createWorkspace: (payload: CreateWorkspacePayload, signal?: AbortSignal) =>
-    jsonRequest('/workspaces', validateWorkspaceDetail, { method: 'POST', body: JSON.stringify(payload), signal }),
-  addWorkspacePlatform: (name: string, payload: AddWorkspacePlatformPayload, signal?: AbortSignal) =>
-    jsonRequest(`/workspaces/${encodeURIComponent(name)}/platforms`, validateWorkspacePlatformMutation, { method: 'POST', body: JSON.stringify(payload), signal }),
-  updateWorkspacePlatform: (name: string, platformId: PlatformId, payload: UpdateWorkspacePlatformPayload, signal?: AbortSignal) =>
-    jsonRequest(`/workspaces/${encodeURIComponent(name)}/platforms/${encodeURIComponent(platformId)}`, validateWorkspacePlatformMutation, { method: 'PUT', body: JSON.stringify(payload), signal }),
-  workspaceEntries: (name: string, path: string, signal?: AbortSignal) =>
-    jsonRequest(`/workspaces/${encodeURIComponent(name)}/entries?path=${encodeURIComponent(path)}`, validateWorkspaceEntries, { signal }),
-  workspaceFile: (name: string, path: string, signal?: AbortSignal) =>
-    jsonRequest(`/workspaces/${encodeURIComponent(name)}/file?path=${encodeURIComponent(path)}`, validateWorkspaceFile, { signal }),
 };
 
 export type ControlPlaneClient = typeof controlPlaneClient;

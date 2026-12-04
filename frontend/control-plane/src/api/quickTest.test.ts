@@ -17,8 +17,8 @@ it.each([null, [], { code: 'failure', message: { unexpected: 'shape' }, action: 
 });
 const context = { platform: 'macos', targetId: null, canStart: true, choices: [], checks: [{ id: 'application', status: 'pending', message: 'Awaiting identification', action: '' }], diagnostics: quickDiagnostics() };
 const preparation = {
-  requestId: 'q1', workflow: 'quick-test', application: null, platformRevision: null,
-  workspaceName: null, targetId: null, runId: null, platform: 'macos', mode: 'explore', status: 'preparing',
+  requestId: 'q1', workflow: 'quick-test', application: null,
+  targetId: null, runId: null, platform: 'macos', mode: 'explore', status: 'preparing',
   source: { goal: 'Open Notes and verify a new note' }, startedAt: '', completedAt: null, cancelRequested: false,
   events: [], activeStep: null, result: null, summary: 'Identifying application', screenshotRevision: 0,
   uiSnapshotRevision: 0, evidenceAvailable: false, reportAvailable: false, terminal: false, error: null,
@@ -28,7 +28,7 @@ it('accepts unresolved Quick preparation without invented identities', () => {
   expect(validateRunSnapshot(preparation)).toEqual(preparation);
   expect(() => validateRunSnapshot({ ...preparation, workflow: 'other' })).toThrow();
   expect(() => validateRunSnapshot({ ...preparation, workflow: undefined })).toThrow();
-  expect(() => validateRunSnapshot({ ...preparation, workflow: undefined, workspaceName: 'quick-test', targetId: 'app' })).toThrow();
+  expect(() => validateRunSnapshot({ ...preparation, platformRevision: 'old-revision' })).toThrow();
   expect(() => validateRunSnapshot({ ...preparation, error: { code: 3 } })).toThrow();
 });
 
@@ -60,7 +60,7 @@ it.each([['android', 'serial:5555'], ['ios', 'Exact-iOS-UDID'], ['web', 'chrome-
   expect(JSON.parse(String(fetch.mock.calls[1][1]?.body))).toEqual({ platform, targetId, goal: 'Check the application' });
 });
 
-it('accepts Quick bootstrap provenance but never treats unknown workflow as Manager', async () => {
+it('accepts Quick bootstrap provenance but rejects unknown workflows', async () => {
   const body = { apiVersion: '1', platforms: [{ id: 'macos', label: 'macOS' }], busy: true, activeTask: preparation };
   const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(body)));
   expect((await controlPlaneClient.bootstrap()).activeTask?.workflow).toBe('quick-test');
@@ -92,16 +92,16 @@ it('retains shared iOS diagnostics when target inventory independently blocks St
   expect(await controlPlaneClient.quickTestContext('ios', targetId)).toEqual(reply);
 });
 
-it('validates iOS task recovery separately from runnable Case Manager platforms', async () => {
+it('recovers iOS preparation and validates identities after a Run is allocated', async () => {
   const task = { ...preparation, platform: 'ios', targetId: 'physical-udid' };
-  const body = { apiVersion: '1', platforms: context.choices, quickTestPlatforms: [{ id: 'ios', label: 'iOS' }], busy: true, activeTask: task };
+  const body = { apiVersion: '1', platforms: [{ id: 'ios', label: 'iOS' }], busy: true, activeTask: task };
   vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(body)));
   expect((await controlPlaneClient.bootstrap()).activeTask).toEqual(task);
   expect(validateRunSnapshot(task)).toEqual(task);
   expect(validateRunSnapshot({ ...task, source: {} }).source).toEqual({});
-  expect(() => validateRunSnapshot({ ...task, source: {}, workspaceName: 'quick-test' })).toThrow();
+  expect(() => validateRunSnapshot({ ...task, runId: 'ios-run', source: {} })).toThrow();
   expect(() => validateRunSnapshot({ ...preparation, source: {} })).toThrow();
-  expect(() => validateRunSnapshot({ ...task, workflow: 'case-manager', workspaceName: 'quick-test' })).toThrow();
+  expect(() => validateRunSnapshot({ ...task, workspaceName: 'quick-test' })).toThrow();
   expect(() => validateRunSnapshot({ ...task, targetId: '' })).toThrow();
 });
 
@@ -113,6 +113,6 @@ it.each(['android', 'ios', 'web'] as const)('accepts null targetId while %s auto
   expect((await controlPlaneClient.bootstrap()).activeTask).toEqual(task);
   expect(validateRunSnapshot(task)).toEqual(task);
   // Once a runId is allocated, a non-empty valid targetId is required.
-  expect(() => validateRunSnapshot({ ...task, runId: 'run-1', workspaceName: 'quick-test' })).toThrow();
+  expect(() => validateRunSnapshot({ ...task, runId: 'run-1' })).toThrow();
   expect(() => validateRunSnapshot({ ...task, targetId: '' })).toThrow();
 });

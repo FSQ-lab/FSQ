@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from fsq_agent.agent_engine import EngineError, ModelRequest, OutputContract
 from fsq_agent.ai_services._web_addresses import validate_quick_test_web_url
-from fsq_agent.models import IOSWorkspaceTarget
+from fsq_agent.models import IOSTarget
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -325,7 +325,7 @@ def _is_well_formed_native_reference(platform: str, value: str) -> bool:
         if value.startswith("/"):
             return value.casefold().endswith(".app")
         try:
-            return IOSWorkspaceTarget(bundle_id=value).bundle_id == value
+            return IOSTarget(bundle_id=value).bundle_id == value
         except ValueError:
             return False
     if platform == "macos":

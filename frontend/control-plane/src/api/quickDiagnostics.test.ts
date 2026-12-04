@@ -28,6 +28,20 @@ it('accepts full pending diagnostics, nullable raw facts and not-applicable comp
   vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(body)));
   expect(await controlPlaneClient.quickTestContext('macos')).toEqual(body);
 });
+it.each(['android', 'ios', 'web'] as const)('accepts a ready %s context that still needs a target selection', async platform => {
+  const body = { ...context, platform, canStart: false, diagnostics: quickDiagnostics(platform) };
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(body)));
+  expect(await controlPlaneClient.quickTestContext(platform)).toEqual(body);
+});
+
+it('rejects a blocked Web start when preparation and the selected browser are both ready', async () => {
+  const diagnostics = quickDiagnostics('web');
+  const choice = { id: 'msedge', label: 'Edge', selectable: true, status: 'ready' };
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+    ...context, platform: 'web', targetId: choice.id, canStart: false, diagnostics, choices: [choice],
+  })));
+  await expect(controlPlaneClient.quickTestContext('web', choice.id)).rejects.toMatchObject({ body: { code: 'invalid_response' } });
+});
 it.each([
   ['missing diagnostics', { ...context, diagnostics: undefined }],
   ['missing command', { ...context, diagnostics: { ...diagnostics, commands: { ...diagnostics.commands, prepare: undefined } } }],

@@ -120,7 +120,7 @@ export function WebsiteApp() {
         <section className="section shell setup" id="setup" aria-labelledby="setup-title">
           <p className="section-label">{content.setup.label}</p><h2 id="setup-title">{content.setup.title}</h2>
           <p className="section-intro">{content.setup.introduction} <a href={content.links.prerequisites} {...externalLinkProps}>Check prerequisites <Arrow /></a></p>
-          <p className="section-intro">{content.setup.quickTest}</p>
+          <p className="section-intro">{content.setup.firstRun}</p>
           <div className="setup-grid" data-testid="setup-choices">
             {[content.setup.codingAgent, content.setup.fsqUi].map((path, index) => (
               <article className="setup-card" key={path.title}>

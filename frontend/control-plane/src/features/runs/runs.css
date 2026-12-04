@@ -7,7 +7,7 @@
 .runs-safe-result textarea { box-sizing: border-box; width: 100%; min-height: 11rem; resize: vertical; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--cp-border-strong); border-radius: 6px; background: var(--cp-surface-soft); padding: 10px; color: var(--cp-text); font: 12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; }
 .runs-heading h1 { margin: 4px 0; font-size: 25px; overflow-wrap: anywhere; }
 .runs-eyebrow { color: var(--cp-muted); margin: 0; font-size: 12px; }
-.runs-controls,.runs-workspaces,.runs-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+.runs-controls,.runs-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
 .runs-controls label,.runs-filters label { display: grid; gap: 5px; font-size: 12px; color: var(--cp-muted); }
 .runs-filters input,.runs-filters select,.runs-controls input,.runs-controls select { border: 1px solid var(--cp-border-strong); border-radius: 6px; background: var(--cp-surface); min-height: var(--cp-control-height); padding: 6px 9px; max-width: 260px; }
 .runs-panel,.runs-result,.runs-table-wrap { background: var(--cp-surface); border: 1px solid var(--cp-border); border-radius: var(--cp-card-radius); padding: 20px; min-width: 0; }

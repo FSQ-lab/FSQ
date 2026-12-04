@@ -9,6 +9,7 @@ import shutil
 import site
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from fsq_agent.environments.providers._runtime import RuntimeProvider
@@ -23,12 +24,19 @@ _REQUIRED_SANDBOX_RUNTIME_DLLS = (
     "vcruntime140_1.dll",
 )
 _WSB_LIST_TIMEOUT_SECONDS = 15.0
+_WSB_LIST_COLD_START_RETRY_DELAY_SECONDS = 1.0
 _MAX_WSB_LIST_STDOUT_BYTES = 256 * 1024
+_WINDOWS_24H2_MIN_BUILD = 26100
 _ENABLE_SANDBOX_POWERSHELL_COMMAND = 'Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online'
 _ENABLE_SANDBOX_ACTION = (
     "Enable 'Windows Sandbox' in Windows Features or run as Administrator in PowerShell: "
-    f"`{_ENABLE_SANDBOX_POWERSHELL_COMMAND}`, then restart Windows. "
+    f"`{_ENABLE_SANDBOX_POWERSHELL_COMMAND}`, restart Windows, then launch Windows Sandbox once from the Start menu (or run `WindowsSandbox.exe`) so Windows finishes initializing the CLI and close it before retrying. "
     "On a Cloud PC or VM, verify nested virtualization is supported and the host runs Windows 11 24H2 or newer."
+)
+_UNINITIALIZED_SANDBOX_COMMAND = "WindowsSandbox.exe"
+_UNINITIALIZED_SANDBOX_ACTION = (
+    "Launch Windows Sandbox once from the Start menu (or run `WindowsSandbox.exe`) so Windows 11 installs and registers the Windows Sandbox CLI (`wsb.exe`), "
+    "wait for initialization to complete, close Windows Sandbox, and recheck."
 )
 _LEGACY_SANDBOX_ACTION = "Upgrade the host to Windows 11 24H2 or newer so the Windows Sandbox CLI (`wsb.exe`) is available for `--sandbox wsb`."
 
@@ -62,7 +70,17 @@ def _blocked(identifier: str, dependency: str) -> PlatformPrerequisiteCheck:
     )
 
 
-def _locate_windows_system_executable(exe_name: str, bare_name: str) -> Path | None:
+def _windows_build_number() -> int | None:
+    get_version = getattr(sys, "getwindowsversion", None)
+    if get_version is None:
+        return None
+    try:
+        return int(get_version().build)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _locate_windows_system_executable(exe_name: str, bare_name: str, *, include_windows_apps: bool = False) -> Path | None:
     found = shutil.which(exe_name) or shutil.which(bare_name)
     if found:
         try:
@@ -71,18 +89,24 @@ def _locate_windows_system_executable(exe_name: str, bare_name: str) -> Path | N
                 return resolved
         except OSError:
             pass
+    candidates: list[Path] = []
+    if include_windows_apps:
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "Microsoft" / "WindowsApps" / exe_name)
     windir = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
-    candidate = Path(windir) / "System32" / exe_name
-    try:
-        if candidate.is_file():
-            return candidate.resolve()
-    except OSError:
-        return None
+    candidates.append(Path(windir) / "System32" / exe_name)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate.resolve()
+        except OSError:
+            continue
     return None
 
 
 def _locate_wsb_executable() -> Path | None:
-    return _locate_windows_system_executable("wsb.exe", "wsb")
+    return _locate_windows_system_executable("wsb.exe", "wsb", include_windows_apps=True)
 
 
 def _locate_legacy_windows_sandbox_executable() -> Path | None:
@@ -90,36 +114,43 @@ def _locate_legacy_windows_sandbox_executable() -> Path | None:
 
 
 def _probe_wsb_list(wsb_executable: Path) -> tuple[PlatformPrerequisiteCheck, PlatformPrerequisiteCheck]:
-    try:
-        completed = subprocess.run(  # noqa: S603
-            [str(wsb_executable), "list", "--raw"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_WSB_LIST_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        service = _fact(
-            "windows_sandbox_service",
-            "error",
-            "Windows Sandbox status query timed out.",
-            code="windows.sandbox_timeout",
-            action="Ensure the Windows host desktop is unlocked, virtualization is healthy, and recheck.",
-        )
-        return service, _blocked("windows_sandbox_slot", "windows_sandbox_service")
-    except OSError:
-        service = _fact(
-            "windows_sandbox_service",
-            "unavailable",
-            "Unable to invoke Windows Sandbox CLI (wsb.exe).",
-            code="windows.sandbox_invoke_failed",
-            action="Verify Windows Sandbox is enabled and accessible from the current interactive user session.",
-        )
-        return service, _blocked("windows_sandbox_slot", "windows_sandbox_service")
+    completed: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(2):
+        try:
+            completed = subprocess.run(  # noqa: S603
+                [str(wsb_executable), "list", "--raw"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_WSB_LIST_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            service = _fact(
+                "windows_sandbox_service",
+                "error",
+                "Windows Sandbox status query timed out.",
+                code="windows.sandbox_timeout",
+                action="Ensure the Windows host desktop is unlocked, virtualization is healthy, and recheck.",
+            )
+            return service, _blocked("windows_sandbox_slot", "windows_sandbox_service")
+        except OSError:
+            service = _fact(
+                "windows_sandbox_service",
+                "unavailable",
+                "Unable to invoke Windows Sandbox CLI (wsb.exe).",
+                code="windows.sandbox_invoke_failed",
+                action="Verify Windows Sandbox is enabled and accessible from the current interactive user session.",
+            )
+            return service, _blocked("windows_sandbox_slot", "windows_sandbox_service")
 
-    if completed.returncode != 0:
+        if completed.returncode == 0:
+            break
+        if attempt == 0:
+            time.sleep(_WSB_LIST_COLD_START_RETRY_DELAY_SECONDS)
+
+    if completed is None or completed.returncode != 0:
         service = _fact(
             "windows_sandbox_service",
             "unavailable",
@@ -128,7 +159,6 @@ def _probe_wsb_list(wsb_executable: Path) -> tuple[PlatformPrerequisiteCheck, Pl
             action="Enable the Windows Sandbox optional feature and host virtualization, ensure the Windows session is unlocked, and recheck.",
         )
         return service, _blocked("windows_sandbox_slot", "windows_sandbox_service")
-
     raw_stdout = completed.stdout or ""
     if len(raw_stdout.encode("utf-8", errors="replace")) > _MAX_WSB_LIST_STDOUT_BYTES:
         service = _fact(
@@ -292,13 +322,24 @@ def windows_sandbox_prerequisites() -> tuple[PlatformPrerequisiteCheck, ...]:
         except Exception:  # noqa: BLE001 - isolate unexpected filesystem errors
             legacy_sandbox = None
         if legacy_sandbox is not None:
-            cli_fact = _fact(
-                "windows_sandbox_cli",
-                "unavailable",
-                "Legacy Windows Sandbox (WindowsSandbox.exe) is installed, but the Windows Sandbox CLI (wsb.exe) is missing on this host.",
-                code="windows.sandbox_legacy_without_cli",
-                action=_LEGACY_SANDBOX_ACTION,
-            )
+            build_number = _windows_build_number()
+            if build_number is not None and build_number >= _WINDOWS_24H2_MIN_BUILD:
+                cli_fact = _fact(
+                    "windows_sandbox_cli",
+                    "unavailable",
+                    "Windows Sandbox is enabled, but the Windows Sandbox CLI (wsb.exe) is not yet initialized on this host.",
+                    code="windows.sandbox_not_initialized",
+                    action=_UNINITIALIZED_SANDBOX_ACTION,
+                    commands=(_UNINITIALIZED_SANDBOX_COMMAND,),
+                )
+            else:
+                cli_fact = _fact(
+                    "windows_sandbox_cli",
+                    "unavailable",
+                    "Legacy Windows Sandbox (WindowsSandbox.exe) is installed, but the Windows Sandbox CLI (wsb.exe) is missing on this host.",
+                    code="windows.sandbox_legacy_without_cli",
+                    action=_LEGACY_SANDBOX_ACTION,
+                )
         else:
             cli_fact = _fact(
                 "windows_sandbox_cli",

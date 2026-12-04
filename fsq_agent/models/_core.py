@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -883,7 +884,18 @@ class WindowsLocator(BaseModel):
         json_schema_extra={"description": "Windows control locator. Provide at least one populated lookup field."},
     )
 
-    title: str | None = Field(default=None, description="Window or control title to match.")
+    title: str | None = Field(default=None, description="Exact literal control title. Mutually exclusive with title_re.")
+    title_re: str | None = Field(
+        default=None,
+        description=(
+            "Python regex searched within the control title (re.search). Mutually exclusive with title. "
+            "When a control lacks a stable unique ID and its title contains volatile or data-driven text, "
+            "match only the minimal invariant identifying features "
+            "(for example, stable tokens connected with '.*' so repeated-run variations still match). "
+            "Omit transient suffixes or decorative labels entirely instead of listing them, "
+            "and avoid anchoring the end with '$' when trailing text may vary."
+        ),
+    )
     control_type: str | None = Field(default=None, description="Windows control type to match.")
     automation_id: str | None = Field(default=None, description="Automation id to match.")
     class_name: str | None = Field(default=None, description="Control class name to match.")
@@ -892,8 +904,21 @@ class WindowsLocator(BaseModel):
     parent_control_type: str | None = Field(default=None, description="Optional parent control type constraint.")
     parent_automation_id: str | None = Field(default=None, description="Optional parent automation id constraint.")
 
+    @model_validator(mode="after")
+    def _validate_titles(self) -> "WindowsLocator":
+        if self.title is not None and self.title_re is not None:
+            raise ValueError("title and title_re are mutually exclusive")
+        if any(value is not None and not value.strip() for value in (self.title, self.title_re)):
+            raise ValueError("title and title_re must be nonblank when supplied")
+        if self.title_re is not None:
+            try:
+                re.compile(self.title_re)
+            except (re.error, OverflowError, RecursionError) as exc:
+                raise ValueError("title_re must be a valid Python regular expression") from exc
+        return self
+
     def has_value(self) -> bool:
-        return any(isinstance(value, str) and value.strip() for value in (self.title, self.control_type, self.automation_id, self.class_name))
+        return any(isinstance(value, str) and value.strip() for value in (self.title, self.title_re, self.control_type, self.automation_id, self.class_name))
 
 
 class _WindowsTargetParams(BaseModel):
@@ -1055,6 +1080,26 @@ class WindowsDragToParams(BaseModel):
 
 class WindowsAssertVisibleParams(_WindowsTargetParams):
     optional: bool | None = Field(default=None, description="When true, treat assertion uncertainty as optional.")
+
+
+class WindowsAssertNotVisibleParams(_WindowsTargetParams):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "description": (
+                "Assert that no visible Windows control matches the locator within the resolved scope. "
+                "Provide a non-empty locator without index; optional parent_* fields scope the search to a unique visible parent."
+            )
+        },
+    )
+
+    optional: bool | None = Field(default=None, description="When true, treat assertion uncertainty as optional.")
+
+    @model_validator(mode="after")
+    def _reject_index(self) -> "WindowsAssertNotVisibleParams":
+        if self.locator.index is not None:
+            raise ValueError("index is invalid for assert_not_visible")
+        return self
 
 
 class WindowsUiSnapshotParams(BaseModel):

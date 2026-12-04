@@ -10,7 +10,7 @@ import pytest
 from fsq_agent import application
 from fsq_agent.application import QuickTestPrepareRequest, QuickTestPrepareResult
 from fsq_agent.config import Settings
-from fsq_agent.models import DynamicAgentOutcome, ExecutableStep, ReportArtifact, RunEvent, RunnerEvent, RunnerStepResult, TaskResult, VerificationResult, WebWorkspaceTarget
+from fsq_agent.models import DynamicAgentOutcome, ExecutableStep, ReportArtifact, RunEvent, RunnerEvent, RunnerStepResult, TaskResult, VerificationResult, WebTarget
 
 
 def prepared(tmp_path, *, search=False):
@@ -21,11 +21,9 @@ def prepared(tmp_path, *, search=False):
     settings.cases.dir = root / "cases/web"
     settings.runtime_secrets.set_values({"PRIVATE": "UNIT_PRIVATE"})
     return QuickTestPrepareResult(
-        workspace_name="quick-test",
-        root_path=root,
-        platform_revision="revision",
+        platform="web",
         target_id="chrome",
-        target=WebWorkspaceTarget(browser_channel="chrome", browser_executable_path=tmp_path / "browser"),
+        target=WebTarget(browser_channel="chrome", browser_executable_path=tmp_path / "browser"),
         application="https://example.test",
         settings=settings,
         requires_web_search_evidence=search,
@@ -76,15 +74,11 @@ async def test_shared_execution_freezes_inputs_and_never_publishes(monkeypatch, 
 
 @pytest.mark.asyncio
 async def test_quick_test_ios_provenance_records_udid_and_app_but_not_signing(monkeypatch, tmp_path):
-    from fsq_agent.config import create_workspace_at_root
-    from fsq_agent.models import IOSWorkspaceTarget, WorkspacePlatformCreateInput
+    from fsq_agent.models import IOSTarget
 
     root = tmp_path / "quick-test"
-    app = IOSWorkspaceTarget(bundle_id="com.example.app", app_path=tmp_path / "Example.app")
+    app = IOSTarget(bundle_id="com.example.app", app_path=tmp_path / "Example.app")
     app.app_path.mkdir()
-    create_workspace_at_root(
-        root_path=root, name="quick-test", platforms=[WorkspacePlatformCreateInput(platform="ios", target=IOSWorkspaceTarget(bundle_id="com.example.default"), env={})], user_config_root=tmp_path
-    )
     settings = Settings(harness={"platform": "ios"})
     settings.workspace.root_dir = root
     settings.output.runs_dir = root / ".fsq/runs/ios"
@@ -97,7 +91,7 @@ async def test_quick_test_ios_provenance_records_udid_and_app_but_not_signing(mo
     ios.xcode_org_id = "TESTTEAM01"
     ios.xcode_signing_id = "Fixture Identity"
     ios.updated_wda_bundle_id = "com.example.privatewda"
-    item = QuickTestPrepareResult(workspace_name="quick-test", root_path=root, platform_revision="revision", target_id=ios.udid, target=app, application="Example", settings=settings)
+    item = QuickTestPrepareResult(platform="ios", target_id=ios.udid, target=app, application="Example", settings=settings)
     monkeypatch.setattr(
         "fsq_agent.application._quick_test_execution.diagnose_platform_settings", lambda settings: SimpleNamespace(commands=SimpleNamespace(case_create=SimpleNamespace(status="ready")))
     )
@@ -123,20 +117,16 @@ async def test_quick_test_runs_keep_distinct_target_provenance_and_report_links(
     from click.testing import CliRunner
 
     from fsq_agent.adapters.cli import main
-    from fsq_agent.config import create_workspace_at_root
     from fsq_agent.control_plane import ControlPlaneServer, ControlPlaneServerOptions
-    from fsq_agent.models import WorkspacePlatformCreateInput
 
     user_root = tmp_path / ".fsq"
     user_root.mkdir()
     original = prepared(user_root)
-    root = original.root_path
+    root = original.settings.workspace.root_dir
     browser = tmp_path / "Google Chrome" / "chrome"
     browser.parent.mkdir()
     browser.write_bytes(b"not launched")
     browser.chmod(0o755)
-    default = WebWorkspaceTarget(browser_channel="chrome", browser_executable_path=browser)
-    create_workspace_at_root(root_path=root, name="quick-test", platforms=[WorkspacePlatformCreateInput(platform="web", target=default, env={})], user_config_root=user_root)
     monkeypatch.setattr(
         "fsq_agent.application._quick_test_execution.diagnose_platform_settings", lambda settings: SimpleNamespace(commands=SimpleNamespace(case_create=SimpleNamespace(status="ready")))
     )
@@ -165,7 +155,7 @@ async def test_quick_test_runs_keep_distinct_target_provenance_and_report_links(
         settings.harness.web.base_url = url
         settings.agent_runtime.user_config_root = user_root
         item = original.model_copy(
-            update={"target_id": channel, "target": WebWorkspaceTarget(browser_channel=channel, browser_executable_path=browser), "settings": settings, "requires_web_search_evidence": url is None}
+            update={"target_id": channel, "target": WebTarget(browser_channel=channel, browser_executable_path=browser), "settings": settings, "requires_web_search_evidence": url is None}
         )
         result = await application.execute_prepared_quick_test(item, "Open the fixture and read the heading.", agent_factory=agent_factory)
         assert result.status == ("inconclusive" if url is None else "success")
@@ -190,14 +180,14 @@ async def test_quick_test_runs_keep_distinct_target_provenance_and_report_links(
 
     assert len({run_id for run_id, _, _ in persisted}) == len(runs)
     server = ControlPlaneServer(ControlPlaneServerOptions(open_browser=False, user_config_root=user_root))
-    status, detail, _ = server.handle_get("/api/control-plane/workspaces/quick-test/platforms/web")
+    browser.unlink()  # Historical reads do not depend on a Run's browser still being usable.
+    status, listed, _ = server.handle_get("/api/control-plane/history", {"platform": ["web"]})
     assert status == 200
-    assert detail["target"]["browserChannel"] == "chrome"
-
-    browser.unlink()  # Historical reads do not depend on the saved default still being usable.
+    assert "workspace" not in listed
+    assert {item["run_id"] for item in listed["runs"]} == {run_id for run_id, _, _ in persisted}
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    monkeypatch.chdir(root)
+    monkeypatch.chdir(tmp_path)
     opened = []
 
     def open_report(address):
@@ -206,9 +196,11 @@ async def test_quick_test_runs_keep_distinct_target_provenance_and_report_links(
 
     monkeypatch.setattr("fsq_agent.adapters.cli._main.webbrowser.open", open_report)
     for run_id, metadata_path, raw in persisted:
-        status, _, _ = server.handle_get(f"/api/control-plane/history/web/{run_id}", {"workspace": ["quick-test"]})
+        status, history, _ = server.handle_get(f"/api/control-plane/history/web/{run_id}")
         assert status == 200
-        shown = application.show_run(application.ShowRunRequest(current_directory=root, user_config_root=user_root, platform="web", run_id=run_id))
+        assert "workspace" not in history
+        assert (history["run_id"], history["platform"]) == (run_id, "web")
+        shown = application.show_run(application.ShowRunRequest(user_config_root=user_root, platform="web", run_id=run_id))
         assert shown.run.run_id == run_id
         cli = CliRunner().invoke(main, ["runs", "show", run_id, "--platform", "web", "--open"])
         assert cli.exit_code == 0, cli.output
@@ -220,7 +212,7 @@ async def test_quick_test_runs_keep_distinct_target_provenance_and_report_links(
 
 @pytest.mark.asyncio
 async def test_quick_test_windows_target_provenance_distinguishes_same_basename(monkeypatch, tmp_path):
-    from fsq_agent.models import WindowsWorkspaceTarget
+    from fsq_agent.models import WindowsTarget
 
     monkeypatch.setattr(
         "fsq_agent.application._quick_test_execution.diagnose_platform_settings", lambda settings: SimpleNamespace(commands=SimpleNamespace(case_create=SimpleNamespace(status="ready")))
@@ -247,12 +239,12 @@ async def test_quick_test_windows_target_provenance_distinguishes_same_basename(
     for directory, label, expected_label in cases:
         settings = original.settings.model_copy(deep=True)
         settings.harness.platform = "windows"
-        settings.output.runs_dir = original.root_path / ".fsq/runs/windows"
+        settings.output.runs_dir = original.settings.workspace.root_dir / ".fsq/runs/windows"
         exe = tmp_path / "Private" / directory / "msedge.exe"
         if directory == "PrivatePathValue":
             settings.runtime_secrets.set_values({"PRIVATE": str(exe).replace("/", "\\").upper()})
         settings.harness.windows.app_path = exe
-        item = original.model_copy(update={"target_id": "windows-app", "target": WindowsWorkspaceTarget(app_path=exe), "application": label, "settings": settings})
+        item = original.model_copy(update={"target_id": "windows-app", "target": WindowsTarget(app_path=exe), "application": label, "settings": settings})
         result = await application.execute_prepared_quick_test(item, "Open the fixture and read the heading.", agent_factory=lambda settings: Agent())
         raw = (settings.output.runs_dir / result.run_id / "run.json").read_text(encoding="utf-8")
         facts = json.loads(raw)["provenance"]["configuration"]["quick_test_target"]
@@ -299,16 +291,16 @@ async def test_real_execution_cancellation_preserves_allocated_run(monkeypatch, 
     assert result.status == "cancelled"
     assert result.run_id
     assert result.execution_result_path.is_file()
-    assert result.root_path == item.root_path
+    assert result.execution_result_path.parent.parent == item.settings.output.runs_dir
     assert not item.settings.cases.dir.exists()
 
 
 def test_quick_test_exports_share_canonical_identity():
-    from fsq_agent.application import contracts, workspace
+    from fsq_agent.application import contracts, quick_test
 
-    assert workspace.run_quick_test is application.run_quick_test
-    assert workspace.execute_prepared_quick_test is application.execute_prepared_quick_test
-    assert workspace.QuickTestRunResult is contracts.QuickTestRunResult is application.QuickTestRunResult
+    assert quick_test.run_quick_test is application.run_quick_test
+    assert quick_test.execute_prepared_quick_test is application.execute_prepared_quick_test
+    assert quick_test.QuickTestRunResult is contracts.QuickTestRunResult is application.QuickTestRunResult
 
 
 @pytest.mark.asyncio
@@ -510,15 +502,10 @@ async def test_browser_shared_execution_keeps_recording_failure_diagnostic(monke
 
     item = prepared(tmp_path)
     state = ControlPlaneState()
-    request_id = state.reserve(workspace_name="quick-test", platform="web", target_id="chrome", mode="explore", source={"goal": "Verify page"}, workflow="quick-test")
-    request = PreparedRun(
-        request_id=request_id, settings=item.settings, workspace_name="quick-test", platform_revision="exact", target_id="chrome", mode="explore", goal="Verify page", quick_test_preparation=item
-    )
+    request_id = state.reserve(platform="web", target_id="chrome", mode="explore", source={"goal": "Verify page"})
+    request = PreparedRun(request_id=request_id, quick_test_preparation=item, goal="Verify page")
     result = application.QuickTestRunResult(
-        workspace_name="quick-test",
-        root_path=item.root_path,
         platform="web",
-        platform_revision="exact",
         target_id="chrome",
         target=item.target,
         application=item.application,
@@ -556,7 +543,7 @@ async def test_browser_processing_error_consumes_application_details_without_ear
 
     item = prepared(tmp_path)
     metadata = allocate_run(
-        workspace=item.root_path,
+        workspace=item.settings.workspace.root_dir,
         workspace_name="quick-test",
         platform="web",
         source_id="goal",
@@ -573,10 +560,8 @@ async def test_browser_processing_error_consumes_application_details_without_ear
         duration_ms=123,
     )
     state = ControlPlaneState()
-    request_id = state.reserve(workspace_name="quick-test", platform="web", target_id="chrome", mode="explore", source={"goal": "Verify page"}, workflow="quick-test")
-    request = PreparedRun(
-        request_id=request_id, settings=item.settings, workspace_name="quick-test", platform_revision="exact", target_id="chrome", mode="explore", goal="Verify page", quick_test_preparation=item
-    )
+    request_id = state.reserve(platform="web", target_id="chrome", mode="explore", source={"goal": "Verify page"})
+    request = PreparedRun(request_id=request_id, quick_test_preparation=item, goal="Verify page")
 
     async def fail(*a, **kw):
         details = {"run_id": metadata.run_id, "platform": "web", "execution_status": "success"}
@@ -651,8 +636,8 @@ async def test_case_manager_live_summary_delivers_answer_without_upgrading_verdi
 
     item = prepared(tmp_path)
     state = ControlPlaneState()
-    request_id = state.reserve(workspace_name="quick-test", platform="web", target_id="chrome", mode="explore", source={"goal": "Read distance"})
-    request = PreparedRun(request_id=request_id, settings=item.settings, workspace_name="quick-test", platform_revision="exact", target_id="chrome", mode="explore", goal="Read distance")
+    request_id = state.reserve(platform="web", target_id="chrome", mode="explore", source={"goal": "Read distance"})
+    request = PreparedRun(request_id=request_id, quick_test_preparation=item, goal="Read distance")
     raw = AgentFinalOutput(status="inconclusive", summary="6510").model_dump_json()
     task_result = TaskResult(
         task_id="distance",
@@ -666,7 +651,9 @@ async def test_case_manager_live_summary_delivers_answer_without_upgrading_verdi
         return SimpleNamespace(task_result=task_result, recording=None)
 
     monkeypatch.setattr("fsq_agent.adapters.control_plane._execution.FsqAgent.from_settings", lambda *a: object())
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._execution.DynamicExecutionService.execute", execute)
+    monkeypatch.setattr("fsq_agent.application._quick_test_execution.DynamicExecutionService.execute", execute)
+    monkeypatch.setattr("fsq_agent.application._quick_test_execution.diagnose_platform_settings", lambda _: SimpleNamespace(commands=SimpleNamespace(case_create=SimpleNamespace(status="ready"))))
+    monkeypatch.setattr("fsq_agent.application._quick_test_execution.validate_runtime_settings", lambda _: None)
     await _run_explore(request, state)
     snapshot = state.snapshot(request_id)
     assert snapshot["summary"] == "6510"

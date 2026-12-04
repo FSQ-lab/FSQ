@@ -7,18 +7,25 @@ import base64
 import hashlib
 import json
 import mimetypes
+import os
 import re
+import stat
 from datetime import datetime
 from pathlib import Path
+from threading import Event, Lock
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
+from pydantic import TypeAdapter
+
 from fsq_agent.execution import RunLifecycleService
-from fsq_agent.models import ReportGenerationError
+from fsq_agent.models import ExecutableStep, ReportGenerationError, RunnerEvent, RunnerStepResult
 from fsq_agent.report import RunReportService
 
 if TYPE_CHECKING:
-    from fsq_agent.models import RunEvent, RunnerEvent, RunnerStepResult
+    from collections.abc import Callable
+
+    from fsq_agent.models import RunEvent
 
     from ._state import ControlPlaneState
 
@@ -29,6 +36,7 @@ _SECRET_PATTERN = re.compile(r"(?i)((?:bearer|basic)\s+|(?:api[_ -]?key|access[_
 _WINDOWS_PATH_PATTERN = re.compile(r"(?i)(?<![\w])(?:[a-z]:[\\/]|\\\\)[^\r\n\t\"'<>|]+")
 _POSIX_PATH_PATTERN = re.compile(r"(?<![:\w])/(?:[^/\s]+/)+[^\s,;:)\]}]*")
 _HTTP_URL_PATTERN = re.compile(r"(?i)(?<![\w+./\\-])https?://[^\s<>\"'`]*")
+_STRICT_SOURCE_STEPS = TypeAdapter(list[ExecutableStep])
 
 
 def configured_secret_values(settings: Any | None) -> tuple[str, ...]:
@@ -87,6 +95,27 @@ def safe_exception_message(exc: BaseException, *, settings: Any | None = None, u
     return safe_text(message, secret_values=configured_secret_values(settings), limit=limit)
 
 
+class _LiveSandboxMedia:
+    def __init__(self, runs_dir: Path) -> None:
+        self.runs_dir = runs_dir
+        self._closed = Event()
+        self._read_lock = Lock()
+
+    def close(self) -> None:
+        # Refuse new opens before waiting for a bounded read to close its Windows handle.
+        self._closed.set()
+        with self._read_lock:
+            pass
+
+    def read(self, path: Path, limit: int, too_large: str) -> bytes | None:
+        if self._closed.is_set():
+            return None
+        with self._read_lock:
+            if not self._closed.is_set():
+                return _read_sandbox_media(path, limit, too_large)
+        return None
+
+
 class EvidenceProjection:
     def __init__(self, state: ControlPlaneState, request_id: str, runs_dir: Path, secret_values: tuple[str, ...] = ()) -> None:
         self.state = state
@@ -95,6 +124,17 @@ class EvidenceProjection:
         self.secret_values = tuple(sorted({value for value in secret_values if value}, key=len, reverse=True))
         self.run_dir: Path | None = None
         self._seen_artifacts: set[tuple[str, Path]] = set()
+        self._live_media: _LiveSandboxMedia | None = None
+
+    def bind_live_runs(self, runs_dir: Path) -> Callable[[], None]:
+        media = _LiveSandboxMedia(runs_dir)
+        self._live_media = media
+
+        def close() -> None:
+            media.close()
+            self._live_media = None
+
+        return close
 
     def project_run_event(self, event: RunEvent) -> None:
         if event.run_id:
@@ -127,6 +167,44 @@ class EvidenceProjection:
             projected["stepId"] = step_id
         self.state.add_event(self.request_id, projected)
         self._consume_run_artifacts(event)
+
+    def project_strict_event(self, event: dict[str, Any], *, platform: str) -> bool:
+        run_id = event.get("run_id")
+        if event.get("event_type"):
+            if self.run_dir is not None and self.run_dir.name == run_id:
+                if event["event_type"] == "step_result":
+                    self.project_step_result(RunnerStepResult.model_validate(event.get("result")))
+                else:
+                    # The suite transport adds Case/suite identity to the runner event.
+                    self.project_runner_event(RunnerEvent.model_validate(event, extra="ignore"))
+            return True
+        if event.get("phase") == "running" and event.get("platform") == platform and isinstance(run_id, str) and "source_steps" in event:
+            source_steps = _STRICT_SOURCE_STEPS.validate_python(event["source_steps"])
+            first_binding = self.run_dir is None
+            self.bind_run(run_id)
+            if first_binding and self.run_dir is not None:
+                self.state.update_source(
+                    self.request_id,
+                    {
+                        "caseSteps": [
+                            {
+                                "stepId": step.step_id,
+                                "sourceStepId": step.source_step_id or step.step_id,
+                                "index": step.source_ref.step_index + 1 if step.source_ref and step.source_ref.step_index is not None else index,
+                                "authoredActionName": self.safe_text(step.metadata.get("authored_action_name") or step.action_name, limit=200),
+                                "actionName": self.safe_text(step.action_name, limit=200),
+                                "kind": step.kind,
+                            }
+                            for index, step in enumerate(source_steps, start=1)
+                        ]
+                    },
+                )
+                self.state.transition(self.request_id, "running", summary="Running strict replay.")
+            return True
+        if event.get("phase") == "finalizing":
+            self.state.transition(self.request_id, "finalizing", summary="Finalizing strict replay evidence and report.")
+            return True
+        return False
 
     def project_runner_event(self, event: RunnerEvent) -> None:
         payload = event.payload or {}
@@ -165,8 +243,12 @@ class EvidenceProjection:
                 self._consider_artifact(ref.model_dump(mode="json"), step_id=result.step_id, timestamp=(ref.created_at.isoformat()))
 
     def bind_run(self, run_id: str) -> None:
-        candidate = (self.runs_dir / run_id).resolve()
-        if not _is_relative_to(candidate, self.runs_dir):
+        if self.run_dir is not None:
+            return
+        if Path(run_id).name != run_id or "/" in run_id or "\\" in run_id or run_id in {"", ".", ".."}:
+            return
+        candidate = self.runs_dir / run_id
+        if candidate.resolve() != candidate:
             return
         self.run_dir = candidate
         self.state.bind_run(self.request_id, run_id, candidate)
@@ -320,17 +402,62 @@ class EvidenceProjection:
         artifact_key = (str(kind), candidate)
         if artifact_key in self._seen_artifacts:
             return
+        artifact = {
+            "path": candidate,
+            "mimeType": _optional_str(ref.get("mime_type")) or mimetypes.guess_type(candidate.name)[0] or ("image/png" if kind == "screenshot" else "application/json"),
+            "timestamp": timestamp,
+            "stepId": step_id,
+        }
+        if (live_media := self._live_media) is not None:
+            relative = candidate.relative_to(self.run_dir)
+            directory, suffix, mime = ("screenshots", ".png", "image/png") if kind == "screenshot" else ("ui-snapshots", ".json", "application/json")
+            if len(relative.parts) != 3 or relative.parts[:2] != ("artifacts", directory) or relative.suffix != suffix or ":" in relative.name:
+                return
+            staged = live_media.runs_dir / self.run_dir.name / relative
+            try:
+                _sandbox_media_stat(staged)
+            except (OSError, ValueError, RuntimeError):
+                return
+            artifact.update(stagedPath=staged, liveMedia=live_media, mimeType=mime)
+            if step_id is not None and not all(" " <= character <= "~" for character in step_id):
+                artifact["stepId"] = None
         self._seen_artifacts.add(artifact_key)
-        self.state.set_artifact(
-            self.request_id,
-            str(kind),
-            {
-                "path": candidate,
-                "mimeType": _optional_str(ref.get("mime_type")) or mimetypes.guess_type(candidate.name)[0] or ("image/png" if kind == "screenshot" else "application/json"),
-                "timestamp": timestamp,
-                "stepId": step_id,
-            },
-        )
+        self.state.set_artifact(self.request_id, str(kind), artifact)
+
+
+def _sandbox_media_stat(path: Path) -> os.stat_result:
+    if path.resolve(strict=True) != path:
+        raise FileNotFoundError("Sandbox evidence path changed.")
+    entry = path.lstat()
+    if not stat.S_ISREG(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise FileNotFoundError("Sandbox evidence must be a regular file.")
+    return entry
+
+
+def _read_sandbox_media(path: Path, limit: int, too_large: str) -> bytes | None:
+    try:
+        expected = _sandbox_media_stat(path)
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(expected, opened) or not os.path.samestat(opened, _sandbox_media_stat(path)):
+                return None
+            if opened.st_size > limit:
+                raise OverflowError(too_large)
+            data = stream.read(limit + 1)
+            if len(data) > limit:
+                raise OverflowError(too_large)
+            return data
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _read_live_or_harvested(artifact: dict[str, Any], persisted: Path, limit: int, too_large: str) -> bytes:
+    data = artifact["liveMedia"].read(artifact["stagedPath"], limit, too_large)
+    if data is None:
+        data = _read_sandbox_media(persisted, limit, too_large)
+    if data is None:
+        raise FileNotFoundError("Sandbox evidence is unavailable.")
+    return data
 
 
 def read_screenshot(artifact: dict[str, Any] | None) -> tuple[bytes, dict[str, str]]:
@@ -339,7 +466,7 @@ def read_screenshot(artifact: dict[str, Any] | None) -> tuple[bytes, dict[str, s
     path = artifact.get("path")
     if not isinstance(path, Path):
         raise FileNotFoundError("Screenshot evidence is unavailable.")
-    data = path.read_bytes()
+    data = _read_live_or_harvested(artifact, path, _SCREENSHOT_LIMIT_BYTES, "Screenshot exceeds the 8 MiB display limit.") if "liveMedia" in artifact else path.read_bytes()
     headers = {
         "Content-Type": str(artifact.get("mimeType") or "image/png"),
         "ETag": f'"{artifact.get("revision", 0)}"',
@@ -356,10 +483,13 @@ def read_ui_snapshot(artifact: dict[str, Any] | None) -> tuple[dict[str, Any], d
     path = artifact.get("path")
     if not isinstance(path, Path):
         raise FileNotFoundError("UI snapshot evidence is unavailable.")
-    size = path.stat().st_size
-    if size > UI_SNAPSHOT_LIMIT_BYTES:
-        raise OverflowError("UI snapshot exceeds the 512 KiB display limit.")
-    text = path.read_text(encoding="utf-8")
+    too_large = "UI snapshot exceeds the 512 KiB display limit."
+    if "liveMedia" in artifact:
+        text = _read_live_or_harvested(artifact, path, UI_SNAPSHOT_LIMIT_BYTES, too_large).decode("utf-8")
+    else:
+        if path.stat().st_size > UI_SNAPSHOT_LIMIT_BYTES:
+            raise OverflowError(too_large)
+        text = path.read_text(encoding="utf-8")
     mime = str(artifact.get("mimeType") or "application/json")
     payload = {
         "revision": artifact.get("revision", 0),

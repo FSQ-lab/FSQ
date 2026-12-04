@@ -28,6 +28,15 @@
     - '%LOCALAPPDATA%\Microsoft\Edge Beta\Application\msedge.exe'
   window_title_re: '.*Microsoft.*Edge Beta'
 
+- id: edge-dev
+  name: Microsoft Edge Dev
+  description: The Dev preview channel of Microsoft Edge, distinct from stable Edge, Edge Beta, and Edge Canary.
+  path_candidates:
+    - '%ProgramFiles(x86)%\Microsoft\Edge Dev\Application\msedge.exe'
+    - '%ProgramFiles%\Microsoft\Edge Dev\Application\msedge.exe'
+    - '%LOCALAPPDATA%\Microsoft\Edge Dev\Application\msedge.exe'
+  window_title_re: '.*Microsoft.*Edge Dev'
+
 - id: edge-canary
   name: Microsoft Edge Canary
   description: The Canary preview channel of Microsoft Edge, distinct from stable Edge and Edge Beta.

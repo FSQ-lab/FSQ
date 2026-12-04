@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import io
+import sys
 from types import SimpleNamespace
 from typing import Any
 
@@ -30,6 +31,7 @@ from fsq_agent.models import (
     HarnessContext,
     SampleColorParams,
     VisualImageBounds,
+    WindowsAssertNotVisibleParams,
     WindowsAssertVisibleParams,
     WindowsAssertWithAIParams,
     WindowsClickOnParams,
@@ -125,6 +127,10 @@ class FakeWindowsDriver(AIAssertionBackendToolMixin):
     def assert_visible(self, params: WindowsAssertVisibleParams) -> dict[str, object]:
         return self._record("assert_visible", params)
 
+    @_windows_driver_tool("assertNotVisible", description="Assert that a Windows control is absent or not visible.")
+    def assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]:
+        return self._record("assert_not_visible", params)
+
     @_windows_driver_tool("assertWithAI", description="Evaluate an explicit Windows visual assertion with AI.")
     def assert_with_ai(self, params: WindowsAssertWithAIParams) -> dict[str, object]:
         return self._run_ai_assertion_tool(params)
@@ -182,6 +188,7 @@ def test_windows_harness_dispatches_fsq_action_names_to_driver() -> None:
             "drag_to",
         ),
         ("assertVisible", {"target": "Verify Save is visible", "locator": {"title": "Save"}}, "assert_visible"),
+        ("assertNotVisible", {"target": "Verify deleted item is absent", "locator": {"title": "Google", "parent_title": "Favorites bar"}}, "assert_not_visible"),
         ("uiSnapshot", {}, "ui_snapshot"),
         ("killApp", {}, "kill_app"),
     ]
@@ -209,6 +216,7 @@ def test_windows_harness_action_space_returns_catalog_backed_schemas() -> None:
 
     assert "click_on" in schemas
     assert "ui_snapshot" in schemas
+    assert "assert_not_visible" in schemas
     assert "inspect_with_ai" in schemas
     assert "sample_color" in schemas
     assert "assert_with_ai" in schemas
@@ -2281,44 +2289,79 @@ def test_pywinauto_driver_context_tolerates_window_closed_after_resolution() -> 
     assert context["screen_size"] is None
 
 
-def test_pywinauto_driver_control_falls_back_from_exact_title_to_title_regex() -> None:
+def test_pywinauto_driver_title_never_retries_as_regex(monkeypatch) -> None:
     from fsq_agent.core.harness._pywinauto_driver import PywinautoWindowsDriver
 
-    class FakeWrapper:
-        pass
+    clicked = []
 
-    class FakeControl:
-        def __init__(self, exists: bool) -> None:
-            self._exists = exists
-            self.wrapper = FakeWrapper()
+    def child_window(**query):
+        return SimpleNamespace(
+            exists=lambda: query.get("title") == "Progress.*" or "title_re" in query,
+            wrapper_object=lambda: SimpleNamespace(click_input=lambda **_: clicked.append(True)),
+        )
 
-        def exists(self) -> bool:
-            return self._exists
-
-        def wrapper_object(self) -> FakeWrapper:
-            return self.wrapper
-
-    class FakeWindow:
-        def __init__(self) -> None:
-            self.calls: list[dict[str, object]] = []
-
-        def child_window(self, **kwargs: object) -> FakeControl:
-            self.calls.append(kwargs)
-            return FakeControl(exists="title_re" in kwargs)
-
-    window = FakeWindow()
     driver = PywinautoWindowsDriver()
-    driver._resolve_main_window = lambda **kwargs: window  # type: ignore[method-assign]
+    monkeypatch.setattr(driver, "_require_window", lambda: SimpleNamespace(child_window=child_window))
+    try:
+        assert driver.click_on(WindowsClickOnParams(locator={"title": "Progress.*"}))["status"] == "passed"
+        with pytest.raises(LookupError, match="Windows control was not found"):
+            driver.click_on(WindowsClickOnParams(locator={"title": "Prog.*"}))
+        assert clicked == [True]
+    finally:
+        driver.close()
 
-    control = driver._control_from_kwargs(  # type: ignore[attr-defined]
-        {"title": "Document.*Notepad", "control_type": "Edit", "automation_id": "15", "index": 2}
-    )
 
-    assert isinstance(control, FakeWrapper)
-    assert window.calls == [
-        {"title": "Document.*Notepad", "control_type": "Edit", "auto_id": "15", "found_index": 1},
-        {"control_type": "Edit", "auto_id": "15", "found_index": 1, "title_re": "Document.*Notepad"},
-    ]
+@pytest.mark.parametrize(
+    ("pattern", "index", "clicked_title"),
+    [
+        (r"9%$", None, "Job progress 39%"),
+        (r"progress \d+%", 1, "Job progress 27%"),
+        (r"progress \d+%", 2, "Job progress 39%"),
+        (r"progress \d+%", None, None),
+        (r"progress \d+%", 3, None),
+        (r"19%$", None, None),
+        (r"^progress \d+%$", None, None),
+    ],
+    ids=["substring", "first-visible", "second-visible", "ambiguous", "out-of-range", "hidden-only", "anchored-no-match"],
+)
+def test_windows_title_re_yaml_reaches_driver_through_step_runner(monkeypatch, tmp_path, pattern, index, clicked_title) -> None:
+    from fsq_agent._capability_bootstrap import build_capability_registry
+    from fsq_agent.case_dsl import FsqCaseLoader, FsqExecutableStepAdapter
+    from fsq_agent.drivers.windows._pywinauto import PywinautoWindowsDriver
+    from fsq_agent.models import PostActionDelaySettings
+
+    clicked = []
+
+    def control(title, *, visible=True):
+        return SimpleNamespace(window_text=lambda: title, is_visible=lambda: visible, click_input=lambda **_: clicked.append(title))
+
+    hidden = control("Job progress 19%", visible=False)
+    root = SimpleNamespace(descendants=lambda: [hidden, control("Job progress 27%"), control("Job progress 39%")])
+    driver = PywinautoWindowsDriver()
+    monkeypatch.setattr(driver, "_require_window", lambda: SimpleNamespace(wrapper_object=lambda: root))
+    monkeypatch.setattr(driver, "screenshot", _valid_png_bytes)
+    registry = build_capability_registry(platform="windows")
+    source = f"schemaVersion: fsq.ai-test/v1\nname: progress\nplatform: windows\n---\n- clickOn:\n    locator:\n      title_re: '{pattern}'\n"
+    if index is not None:
+        source += f"      index: {index}\n"
+    case = FsqCaseLoader().load_text(source, tmp_path / "progress.fsq.yaml")
+    (step,) = FsqExecutableStepAdapter(registry.snapshot()).to_executable_steps(case)
+    harness = WindowsHarness(driver=driver, artifact_store=ArtifactStore(run_dir=tmp_path / "run"))
+    try:
+        runner = StepRunner(harness, capability_registry=registry, post_action_delay_seconds=PostActionDelaySettings(platform=0))
+        result = runner.run_step("progress-run", step)
+        if clicked_title is None:
+            assert result.status == "failed"
+            assert result.failure_category == "target_resolution_error"
+            assert clicked == []
+        else:
+            assert result.status == "passed", result
+            assert clicked == [clicked_title]
+            replay = runner.last_capability_execution_result
+            assert replay is not None
+            assert replay.safe_replay_params["locator"]["title_re"] == pattern
+    finally:
+        harness.close()
 
 
 def test_pywinauto_driver_control_returns_wrapper_for_exact_match() -> None:
@@ -2822,3 +2865,472 @@ def test_windows_harness_records_not_applicable_when_app_not_launched_or_killed(
     after_kill_ref = harness.capture_artifact(kind=kind, reason="after killApp", context=context, step_id="step-3", phase="finalize")
     assert after_kill_ref.availability == "not_applicable"
     assert after_kill_ref.unavailable_reason == "windows_app_not_launched"
+
+
+def test_windows_assert_not_visible_params_rejects_index_and_empty_locator() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="index is invalid for assert_not_visible"):
+        WindowsAssertNotVisibleParams(locator={"title": "Google", "index": 1})
+    with pytest.raises(ValidationError, match="index is invalid for assert_not_visible"):
+        WindowsAssertNotVisibleParams(locator={"title_re": "Progress", "index": 1})
+
+    with pytest.raises(ValidationError, match="requires non-empty locator"):
+        WindowsAssertNotVisibleParams(locator={"parent_title": "Favorites bar"})
+
+    valid = WindowsAssertNotVisibleParams(
+        target="Google favorite absent",
+        locator={"title": "Google", "control_type": "ListItem", "parent_title": "Favorites bar", "parent_control_type": "ToolBar"},
+    )
+    assert valid.locator.parent_title == "Favorites bar"
+    assert valid.locator.index is None
+
+
+@pytest.mark.parametrize("title_locator", [{"title": "Google"}, {"title_re": "oogl"}], ids=["literal", "regex-search"])
+def test_pywinauto_driver_assert_not_visible_and_parent_scope_semantics(monkeypatch, title_locator) -> None:
+    from fsq_agent.drivers.windows._pywinauto import PywinautoWindowsDriver
+
+    supported_descendant_kwargs = frozenset({"title", "control_type", "class_name"})
+
+    class FakeNode:
+        def __init__(
+            self,
+            *,
+            title: str = "",
+            control_type: str = "",
+            automation_id: str = "",
+            class_name: str = "",
+            visible: bool = True,
+            children: list["FakeNode"] | None = None,
+        ) -> None:
+            self.title = title
+            self.control_type = control_type
+            self.class_name = class_name
+            self.element_info = SimpleNamespace(
+                automation_id=automation_id,
+                control_type=control_type,
+                class_name=class_name,
+            )
+            self._visible = visible
+            self._children = list(children or [])
+
+        def window_text(self) -> str:
+            return self.title
+
+        def is_visible(self) -> bool:
+            return self._visible
+
+        def descendants(self, **kwargs: Any) -> list["FakeNode"]:
+            # Mirror pywinauto UIA build_condition: reject unsupported kwargs such as auto_id.
+            unexpected = set(kwargs) - supported_descendant_kwargs
+            if unexpected:
+                raise TypeError(f"descendants() got unexpected keyword arguments: {sorted(unexpected)}")
+            results: list[FakeNode] = []
+
+            def walk(node: FakeNode) -> None:
+                for child in node._children:
+                    if (
+                        ("title" not in kwargs or child.title == kwargs["title"])
+                        and ("control_type" not in kwargs or child.control_type == kwargs["control_type"])
+                        and ("class_name" not in kwargs or child.class_name == kwargs["class_name"])
+                    ):
+                        results.append(child)
+                    walk(child)
+
+            walk(self)
+            return results
+
+    class FakeWindowSpec:
+        def __init__(self, wrapped: FakeNode) -> None:
+            self._wrapped = wrapped
+
+        def wrapper_object(self) -> FakeNode:
+            return self._wrapped
+
+    tab_google = FakeNode(title="Google", control_type="TabItem", automation_id="tab_google", visible=True)
+    hidden_bookmark = FakeNode(
+        title="Google",
+        control_type="ListItem",
+        automation_id="view_1044",
+        class_name="BookmarkButton",
+        visible=False,
+    )
+    favorites_bar = FakeNode(
+        title="Favorites bar",
+        control_type="ToolBar",
+        automation_id="view_1041",
+        visible=True,
+        children=[hidden_bookmark],
+    )
+    hidden_toolbar = FakeNode(
+        title="Hidden bar",
+        control_type="ToolBar",
+        automation_id="view_9999",
+        visible=False,
+        children=[FakeNode(title="Google", control_type="ListItem", automation_id="view_1044", visible=True)],
+    )
+    root = FakeNode(
+        title="Google - Microsoft Edge",
+        control_type="Window",
+        children=[tab_google, favorites_bar, hidden_toolbar],
+    )
+
+    driver = PywinautoWindowsDriver()
+    monkeypatch.setattr(driver, "_require_window", lambda: FakeWindowSpec(root))
+
+    # 1. Absent/invisible inside Favorites bar (matched via parent_automation_id + automation_id) passes
+    # even though a visible Google tab exists elsewhere in the window.
+    scoped_pass = driver.assert_not_visible(
+        WindowsAssertNotVisibleParams(
+            locator={
+                **title_locator,
+                "control_type": "ListItem",
+                "automation_id": "view_1044",
+                "parent_title": "Favorites bar",
+                "parent_control_type": "ToolBar",
+                "parent_automation_id": "view_1041",
+            }
+        )
+    )
+    assert scoped_pass["status"] == "passed"
+
+    # 2. Absent parent scope passes immediately.
+    absent_locator = {**title_locator, "parent_title": "Nonexistent bar", "parent_control_type": "ToolBar"}
+    absent_parent = driver.assert_not_visible(WindowsAssertNotVisibleParams(locator=absent_locator))
+    assert absent_parent["status"] == "passed"
+
+    # 3. Invisible-only parent scope passes immediately (no matching visible parent scope).
+    invisible_parent = driver.assert_not_visible(WindowsAssertNotVisibleParams(locator={**title_locator, "parent_automation_id": "view_9999", "parent_control_type": "ToolBar"}))
+    assert invisible_parent["status"] == "passed"
+
+    # 4. Visible match inside resolved scope fails with assertion_error and accurate match counts.
+    visible_bookmark = FakeNode(
+        title="Google",
+        control_type="ListItem",
+        automation_id="view_1044",
+        class_name="BookmarkButton",
+        visible=True,
+    )
+    other_bookmark = FakeNode(
+        title="Google",
+        control_type="ListItem",
+        automation_id="view_other",
+        class_name="BookmarkButton",
+        visible=True,
+    )
+    favorites_bar._children.extend([visible_bookmark, other_bookmark])
+    scoped_fail = driver.assert_not_visible(
+        WindowsAssertNotVisibleParams(
+            locator={
+                **title_locator,
+                "control_type": "ListItem",
+                "automation_id": "view_1044",
+                "parent_automation_id": "view_1041",
+            }
+        )
+    )
+    assert scoped_fail["status"] == "failed"
+    assert scoped_fail["failure_category"] == "assertion_error"
+    assert scoped_fail["metadata"]["match_count"] == 2
+    assert scoped_fail["metadata"]["visible_match_count"] == 1
+    if "title_re" in title_locator:
+        positive = WindowsAssertVisibleParams(locator={**title_locator, "parent_automation_id": "view_1041", "automation_id": "view_1044", "control_type": "ListItem", "class_name": "BookmarkButton"})
+        assert driver.assert_visible(positive)["status"] == "passed"
+        with pytest.raises(LookupError):
+            driver.assert_visible(WindowsAssertVisibleParams(locator=absent_locator))
+
+    # 5. Multiple visible parent scopes fail with target_resolution_error (ambiguity).
+    duplicate_bar = FakeNode(title="Favorites bar", control_type="ToolBar", automation_id="view_1041", visible=True)
+    root._children.append(duplicate_bar)
+    ambiguous_locator = {**title_locator, "parent_title": "Favorites bar", "parent_control_type": "ToolBar"}
+    ambiguous_parent = driver.assert_not_visible(WindowsAssertNotVisibleParams(locator=ambiguous_locator))
+    assert ambiguous_parent["status"] == "failed"
+    assert ambiguous_parent["failure_category"] == "target_resolution_error"
+    assert ambiguous_parent["metadata"]["visible_parent_match_count"] == 2
+    if "title_re" in title_locator:
+        with pytest.raises(LookupError):
+            driver.assert_visible(WindowsAssertVisibleParams(locator=ambiguous_locator))
+        assert driver.assert_not_visible(WindowsAssertNotVisibleParams(locator={"title_re": "^Missing$"}))["status"] == "passed"
+
+    # 6. Backend lookup failure inside descendants() propagates as an error, never treated as absence.
+    class BrokenLookupNode(FakeNode):
+        def descendants(self, **kwargs: Any) -> list[FakeNode]:
+            raise RuntimeError("UIA COM call failed.")
+
+    monkeypatch.setattr(driver, "_require_window", lambda: BrokenLookupNode(title="Edge", control_type="Window"))
+    with pytest.raises(RuntimeError, match="UIA COM call failed"):
+        driver.assert_not_visible(WindowsAssertNotVisibleParams(locator=title_locator))
+
+    # 7. Window resolution failure propagates as an error, never treated as absence.
+    def _missing_window() -> Any:
+        raise RuntimeError("No active Windows target window.")
+
+    monkeypatch.setattr(driver, "_require_window", _missing_window)
+    with pytest.raises(RuntimeError, match="No active Windows target window"):
+        driver.assert_not_visible(WindowsAssertNotVisibleParams(locator=title_locator))
+
+
+@pytest.mark.parametrize("stage", ["find", "entry", "automation-id", "name", "visibility", "text-support", "text-pattern", "text-read", "visible-name", "visible-text"])
+def test_windows_title_re_absence_distinguishes_uia_read_failures(monkeypatch, stage):
+    from fsq_agent.drivers.windows._pywinauto import PywinautoWindowsDriver
+
+    def read(operation, value):
+        if stage == operation:
+            raise RuntimeError(f"Native UIA failure: {operation}")
+        return value
+
+    supports_text = stage.startswith("text-") or stage == "visible-text"
+
+    class NativeControl:
+        CurrentClassName = "Label"
+
+        @property
+        def CurrentName(self):
+            return read("name", "Job" if supports_text else "Job progress 30%")
+
+        @property
+        def CurrentAutomationId(self):
+            return read("automation-id", "progress-label")
+
+        @property
+        def CurrentIsOffscreen(self):
+            return read("visibility", False)
+
+        def GetCurrentPropertyValue(self, identifier):
+            return read("text-support", supports_text)
+
+        def GetCurrentPattern(self, identifier):
+            native_text = SimpleNamespace(DocumentRange=SimpleNamespace(GetText=lambda _: read("text-read", "Job progress 30%")))
+            return read("text-pattern", SimpleNamespace(QueryInterface=lambda _: native_text))
+
+    native_array = SimpleNamespace(Length=1, GetElement=lambda _: read("entry", NativeControl()))
+    native_window = SimpleNamespace(FindAll=lambda *_: read("find", native_array))
+    uia = SimpleNamespace(
+        tree_scope={"descendants": 4},
+        build_condition=lambda **kwargs: kwargs,
+        UIA_dll=SimpleNamespace(UIA_IsTextPatternAvailablePropertyId=30040, UIA_TextPatternId=10014),
+        ui_automation_client=SimpleNamespace(IUIAutomationTextPattern=object()),
+    )
+    monkeypatch.setitem(sys.modules, "pywinauto.uia_defines", SimpleNamespace(IUIA=lambda: uia))
+
+    # The pywinauto wrapper's fallback values cannot establish absence.
+    backend = SimpleNamespace(
+        element_info_class=lambda element: SimpleNamespace(element=element, automation_id="progress-label"),
+        generic_wrapper_class=lambda info: SimpleNamespace(element_info=info, window_text=lambda: "", is_visible=lambda: False),
+    )
+    root = SimpleNamespace(element_info=SimpleNamespace(element=native_window), backend=backend, descendants=lambda **_: [])
+    driver = PywinautoWindowsDriver()
+    monkeypatch.setattr(driver, "_require_window", lambda: root)
+    locator = {"title_re": r"progress \d+%$", "automation_id": "progress-label"}
+    if stage == "find":
+        locator["parent_title"] = "Panel"
+    params = WindowsAssertNotVisibleParams(locator=locator)
+    try:
+        if stage.startswith("visible-"):
+            result = driver.assert_not_visible(params)
+            assert result["failure_category"] == "assertion_error"
+            assert result["metadata"]["visible_match_count"] == 1
+        else:
+            with pytest.raises(RuntimeError, match=f"Native UIA failure: {stage}"):
+                driver.assert_not_visible(params)
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "enumeration",
+        "class-name",
+        "class-unreadable",
+        "title-length",
+        "title-text",
+        "parent-title",
+        "invalid-window",
+        "empty-tree",
+        "empty-title",
+        "empty-title-match",
+        "visible-match",
+        "grow-once",
+        "grow-from-empty",
+        "grow-ansi",
+        "grow-prefix",
+        "grow-always",
+        "grow-always-positive",
+    ],
+)
+def test_windows_title_re_absence_distinguishes_win32_read_failures(monkeypatch, stage):
+    from ctypes import create_unicode_buffer, memmove, sizeof
+
+    from fsq_agent.drivers.windows._pywinauto import PywinautoWindowsDriver
+
+    root_handle, child_handle = 100, 101
+    title = "" if stage.startswith("empty-title") or stage == "grow-from-empty" else "Job progress 30%"
+    grown = False
+    text_reads = 0
+    title_length_message, title_text_message = 14, 13
+
+    def enumerate_children(hwnd, callback, context):
+        if stage == "enumeration":
+            raise RuntimeError("Win32 enumeration failed")
+        if stage != "empty-tree":
+            callback(child_handle, context)
+
+    def get_class_name(hwnd):
+        if stage == "class-name":
+            raise RuntimeError("Win32 class-name failed")
+        if stage == "class-unreadable":
+            return None
+        return "Label"
+
+    def send_message_timeout(hwnd, message, wparam, lparam, flags, timeout):
+        nonlocal title, grown, text_reads
+        if message == title_length_message:
+            if stage in {"title-length", "parent-title"}:
+                raise RuntimeError(f"Win32 {stage} failed")
+            return (1, len(title))
+        if stage == "title-text":
+            raise RuntimeError("Win32 title-text failed")
+        if stage.startswith("grow-always"):
+            text_reads += 1
+            if text_reads > 5:
+                pytest.fail("Win32 title reads did not stop after repeated truncation")
+            title += "x" * wparam
+        elif stage.startswith("grow-") and not grown:
+            title = "Job progress 30%" + "x" * 64 + " complete"
+            grown = True
+        capacity = wparam // 2 if stage == "grow-ansi" else wparam
+        copied = title[: capacity - 1]
+        text = create_unicode_buffer(copied)
+        memmove(lparam, text, sizeof(text))
+        return (1, len(copied))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "win32gui",
+        SimpleNamespace(
+            EnumChildWindows=enumerate_children,
+            GetClassName=get_class_name,
+            IsWindow=lambda hwnd: hwnd == root_handle or stage != "invalid-window",
+            IsWindowVisible=lambda hwnd: stage != "invalid-window",
+            SendMessageTimeout=send_message_timeout,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "win32con", SimpleNamespace(WM_GETTEXTLENGTH=title_length_message, WM_GETTEXT=title_text_message, SMTO_ABORTIFHUNG=2))
+
+    def wrap(info):
+        return SimpleNamespace(backend=backend, element_info=info, window_text=lambda: "", is_visible=lambda: False, descendants=lambda **_: [])
+
+    backend = SimpleNamespace(name="win32", element_info_class=lambda handle: SimpleNamespace(handle=handle, control_type="Label"), generic_wrapper_class=wrap)
+    driver = PywinautoWindowsDriver(backend_kind="win32")
+    monkeypatch.setattr(driver, "_require_window", lambda: wrap(backend.element_info_class(root_handle)))
+    locator = {"title_re": "^$" if stage == "empty-title-match" else r"progress \d+%$", "class_name": "Label"}
+    if stage in {"grow-once", "grow-from-empty", "grow-ansi"}:
+        locator["title_re"] = r"progress \d+%x+ complete$"
+    if stage == "parent-title":
+        locator["parent_title"] = "Panel"
+    params = WindowsAssertNotVisibleParams(locator=locator)
+    try:
+        if stage in {"visible-match", "empty-title-match", "grow-once", "grow-from-empty", "grow-ansi"}:
+            result = driver.assert_not_visible(params)
+            assert result["failure_category"] == "assertion_error"
+            assert result["metadata"]["visible_match_count"] == 1
+        elif stage in {"empty-tree", "empty-title", "grow-prefix"}:
+            assert driver.assert_not_visible(params)["status"] == "passed"
+        elif stage.startswith("grow-always"):
+            if stage == "grow-always-positive":
+                with pytest.raises(RuntimeError, match="Could not read the complete Win32 control title"):
+                    driver.assert_visible(WindowsAssertVisibleParams(locator=locator))
+            else:
+                with pytest.raises(RuntimeError, match="Could not read the complete Win32 control title"):
+                    driver.assert_not_visible(params)
+        else:
+            messages = {"class-unreadable": "Could not read the Win32 control class name", "invalid-window": "Win32 control disappeared"}
+            message = messages.get(stage, f"Win32 {stage} failed")
+            with pytest.raises(RuntimeError, match=message):
+                driver.assert_not_visible(params)
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize("property_name", ["control_type", "automation_id"])
+@pytest.mark.parametrize("stage", ["delivery-error", "buffer-read-error", "empty", "match"])
+def test_windows_title_re_absence_distinguishes_win32_structure_read_failures(monkeypatch, property_name, stage):
+    import ctypes
+
+    from fsq_agent.drivers.windows import _pywinauto
+
+    message = {"control_type": 0xC001, "automation_id": 0xC002}[property_name]
+    expected = {"control_type": "Demo.Label", "automation_id": "progress_label"}[property_name]
+    last_error = 5
+
+    def set_last_error(code):
+        nonlocal last_error
+        last_error = code
+
+    def send_message(hwnd, msg, length, address):
+        if hwnd != 101 or msg != message:
+            return 0
+        if stage == "delivery-error":
+            set_last_error(5)
+            return 0
+        return int(stage != "empty")
+
+    def read_property(buffer):
+        if stage == "buffer-read-error":
+            raise OSError("Win32 property buffer read failed")
+        buffer.value = f"{expected}, Demo, PublicKeyToken=null" if property_name == "control_type" else expected
+
+    def send_message_timeout(hwnd, msg, length, address, flags, timeout):
+        title = "Job progress 30%"
+        if msg == 13:
+            text = ctypes.create_unicode_buffer(title)
+            ctypes.memmove(address, text, ctypes.sizeof(text))
+        return (1, len(title))
+
+    monkeypatch.setattr(ctypes, "set_last_error", set_last_error, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last_error, raising=False)
+    monkeypatch.setattr(ctypes, "WinError", lambda code: OSError(code, "Win32 property delivery failed"), raising=False)
+    monkeypatch.setattr(_pywinauto, "_get_send_message_api", lambda: send_message)
+    monkeypatch.setitem(
+        sys.modules,
+        "pywinauto.remote_memory_block",
+        SimpleNamespace(RemoteMemoryBlock=lambda info, size: SimpleNamespace(mem_address=1, Read=read_property, CleanUp=lambda: None)),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "win32gui",
+        SimpleNamespace(
+            EnumChildWindows=lambda hwnd, callback, context: callback(101, context),
+            GetClassName=lambda hwnd: "Label",
+            IsWindow=lambda hwnd: True,
+            IsWindowVisible=lambda hwnd: True,
+            SendMessageTimeout=send_message_timeout,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "win32con", SimpleNamespace(WM_GETTEXTLENGTH=14, WM_GETTEXT=13, SMTO_ABORTIFHUNG=2))
+
+    def wrap(info):
+        return SimpleNamespace(backend=backend, element_info=info)
+
+    def element_info(handle):
+        return SimpleNamespace(handle=handle, wm_get_ctrl_type=0xC001, wm_get_ctrl_name=0xC002, control_type="", automation_id="")
+
+    backend = SimpleNamespace(name="win32", element_info_class=element_info, generic_wrapper_class=wrap)
+    driver = _pywinauto.PywinautoWindowsDriver(backend_kind="win32")
+    monkeypatch.setattr(driver, "_require_window", lambda: wrap(element_info(100)))
+    params = WindowsAssertNotVisibleParams(locator={"title_re": r"progress \d+%$", property_name: expected})
+    try:
+        if stage == "delivery-error":
+            with pytest.raises(OSError, match="Win32 property delivery failed") as exc_info:
+                driver.assert_not_visible(params)
+            assert exc_info.value.errno == 5
+        elif stage == "buffer-read-error":
+            with pytest.raises(OSError, match="Win32 property buffer read failed"):
+                driver.assert_not_visible(params)
+        elif stage == "empty":
+            assert driver.assert_not_visible(params)["status"] == "passed"
+        else:
+            assert driver.assert_not_visible(params)["failure_category"] == "assertion_error"
+    finally:
+        driver.close()

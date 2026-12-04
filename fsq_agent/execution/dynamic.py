@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Protocol
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 from fsq_agent.agent import Verifier
-from fsq_agent.config import list_workspace_registry
 from fsq_agent.core import RuntimeSecretStore
 from fsq_agent.core.evidence import EvidenceRecorder
 from fsq_agent.models import (
@@ -67,6 +66,7 @@ class DynamicExecutionRequest:
     requires_web_search_evidence: bool = False
     quick_test_target_id: str | None = None
     quick_test_application: str | None = None
+    windows_preset_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,7 +104,7 @@ class DynamicExecutionService:
                 safe_source_id = re.sub(re.escape(slug_value), "***", safe_source_id, flags=re.IGNORECASE)
         metadata = allocate_run(
             workspace=root,
-            workspace_name=_workspace_name(root, settings.agent_runtime.user_config_root),
+            workspace_name="quick-test",
             platform=settings.harness.platform,
             source_id=safe_source_id,
             mode="explore",
@@ -262,6 +262,7 @@ class DynamicExecutionService:
                         allow_failure=request.allow_recording_failure,
                         publication_directory=request.publication_directory,
                         case_name=request.case_name,
+                        windows_preset_id=request.windows_preset_id,
                     )
                     processing["recording"] = {"status": "success" if recording.status == "recorded" else "failed"}
                     processing["publication"] = {"status": recording.publication_status, "errors": list(recording.publication_errors)}
@@ -450,9 +451,3 @@ def _redact_metadata_text(text: str, private_values: tuple[str, ...], workspace:
         if value:
             text = text.replace(value, "***")
     return text
-
-
-def _workspace_name(workspace_root: Path, user_config_root: Path | None) -> str:
-    resolved = workspace_root.resolve()
-    entry = next((item for item in list_workspace_registry(user_config_root=user_config_root) if item.root_path.resolve() == resolved), None)
-    return entry.name if entry is not None else workspace_root.name

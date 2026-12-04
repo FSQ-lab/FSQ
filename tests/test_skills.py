@@ -74,8 +74,8 @@ def test_repository_windows_harness_skill_uses_exposed_assertions() -> None:
 
     assert "ui_snapshot" in bundles[0].instructions
     assert "assert_visible" in bundles[0].instructions
+    assert "assert_not_visible" in bundles[0].instructions
     assert "assert_with_ai" in bundles[0].instructions
-    assert "assert_not_visible" not in bundles[0].instructions
 
 
 def test_package_macos_skill_preserves_element_only_guidance(tmp_path: Path) -> None:

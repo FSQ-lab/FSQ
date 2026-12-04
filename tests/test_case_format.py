@@ -9,10 +9,11 @@ from click.testing import CliRunner
 
 from fsq_agent._capability_bootstrap import build_capability_registry
 from fsq_agent.adapters.cli import main
-from fsq_agent.case_dsl import FsqCaseLoader, FsqCaseSerializer
+from fsq_agent.case_dsl import FsqCaseLoader, FsqCaseSerializer, FsqCaseValidator
 from fsq_agent.models import ConfigurationError
 
 HEADER = "schemaVersion: fsq.ai-test/v1\nname: example\nplatform: web\n"
+WINDOWS_HEADER = "schemaVersion: fsq.ai-test/v1\nname: progress\nplatform: windows\n"
 
 
 def serialize(text):
@@ -76,6 +77,36 @@ def test_cli_invalid_and_usage_preserve_source(tmp_path):
     assert json.loads(result.output)["type"] == "error"
 
 
+def test_windows_title_re_format_preserves_exact_pattern_and_schema(tmp_path):
+    pattern = r" (?P<percent>\d+)% "
+    path = tmp_path / "progress.fsq.yaml"
+    path.write_text(WINDOWS_HEADER + f"---\n- clickOn: {{locator: {{title_re: '{pattern}'}}}}\n", encoding="utf-8")
+    formatted = CliRunner().invoke(main, ["case", "format", str(path), "--write"])
+    assert formatted.exit_code == 0, formatted.output
+    case = FsqCaseLoader().load_case(path)
+    assert case.config.schema_version == "fsq.ai-test/v1"
+    assert case.commands == [{"clickOn": {"locator": {"title_re": pattern}}}]
+    snapshot = build_capability_registry(platform="windows").snapshot()
+    FsqCaseValidator(snapshot).validate(case)
+    assert FsqCaseSerializer(snapshot).serialize(case) == path.read_bytes()
+    checked = CliRunner().invoke(main, ["case", "format", str(path), "--check"])
+    assert checked.exit_code == 0, checked.output
+
+
+@pytest.mark.parametrize("locator", ["title_re: '['", "title_re: '  '", "title: Progress, title_re: Progress"])
+def test_windows_formatter_rejects_invalid_title_re_before_writing(tmp_path, locator):
+    path = tmp_path / "invalid.fsq.yaml"
+    original = (WINDOWS_HEADER + f"---\n- clickOn: {{locator: {{{locator}}}}}\n").encode()
+    path.write_bytes(original)
+    case = FsqCaseLoader().load_case(path)
+    with pytest.raises(ConfigurationError) as error:
+        FsqCaseValidator(build_capability_registry(platform="windows").snapshot()).validate(case)
+    assert error.value.context["code"] == "case.parameters"
+    formatted = CliRunner().invoke(main, ["case", "format", str(path), "--write"])
+    assert formatted.exit_code == 2, formatted.output
+    assert path.read_bytes() == original
+
+
 def test_publication_never_replaces_different_case(tmp_path):
     from fsq_agent.execution import publish_recorded_case
 
@@ -99,13 +130,71 @@ def test_ordered_steps_and_actual_values_produce_differences():
     assert first != serialize(HEADER + "---\n- startBrowser: {}\n- waitMs: {duration_ms: 2}\n")
 
 
-def test_static_format_does_not_use_workspace_or_provider(tmp_path, monkeypatch):
+def test_cli_format_directory_check_diff_write_and_empty_error(tmp_path: Path) -> None:
+    root = tmp_path / "fsq-tests"
+    mod_a = root / "web" / "auth"
+    mod_b = root / "web" / "cart"
+    mod_a.mkdir(parents=True)
+    mod_b.mkdir(parents=True)
+    file_a = mod_a / "a-login.fsq.yaml"
+    file_b = mod_b / "b-checkout.fsq.yaml"
+    file_a.write_text(HEADER + "---\n- startBrowser\n", encoding="utf-8")
+    file_b.write_text(HEADER + "---\n- startBrowser: {}\n", encoding="utf-8")
+    (root / "notes.txt").write_text("ignored", encoding="utf-8")
+
+    runner = CliRunner()
+    checked = runner.invoke(main, ["case", "format", str(root), "--check", "--json"])
+    assert checked.exit_code == 1, checked.output
+    payload = json.loads(checked.output)["result"]
+    assert payload["total"] == 2
+    assert payload["valid"] is True
+    assert payload["formatted"] is False
+    assert payload["needs_formatting_count"] >= 1
+    assert [Path(item["path"]).name for item in payload["files"]] == ["a-login.fsq.yaml", "b-checkout.fsq.yaml"]
+
+    diffed = runner.invoke(main, ["case", "format", str(root), "--diff", "--json"])
+    assert diffed.exit_code == 1, diffed.output
+    diff_payload = json.loads(diffed.output)["result"]
+    assert any(item["diff"] for item in diff_payload["files"])
+
+    written = runner.invoke(main, ["case", "format", str(root), "--write", "--json"])
+    assert written.exit_code == 0, written.output
+    written_payload = json.loads(written.output)["result"]
+    assert written_payload["valid"] is True
+    assert written_payload["formatted"] is True
+    assert written_payload["changed"] is True
+
+    rechecked = runner.invoke(main, ["case", "format", str(root), "--check", "--json"])
+    assert rechecked.exit_code == 0, rechecked.output
+    assert json.loads(rechecked.output)["result"]["changed"] is False
+
+    empty_dir = tmp_path / "empty-dir"
+    empty_dir.mkdir()
+    empty_res = runner.invoke(main, ["case", "format", str(empty_dir), "--check", "--json"])
+    assert empty_res.exit_code == 2, empty_res.output
+    assert json.loads(empty_res.output)["error"]["code"] == "case.not_found"
+
+
+def test_cli_format_directory_invalid_case_returns_exit_2_without_writing(tmp_path: Path) -> None:
+    root = tmp_path / "fsq-tests"
+    root.mkdir()
+    bad = root / "bad.fsq.yaml"
+    bad.write_text(HEADER + "---\n- navigateTo: {}\n", encoding="utf-8")
+    before = bad.read_bytes()
+    result = CliRunner().invoke(main, ["case", "format", str(root), "--write", "--json"])
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.output)["result"]
+    assert payload["valid"] is False
+    assert payload["invalid_count"] == 1
+    assert bad.read_bytes() == before
+
+
+def test_static_format_does_not_use_provider(tmp_path, monkeypatch):
     from fsq_agent.application import CaseFormatRequest, format_case
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Runtime operation during static formatting")
 
-    monkeypatch.setattr("fsq_agent.application.workspace.require_initialized_workspace", forbidden)
     monkeypatch.setattr("fsq_agent.ai_services.build_ai_assertion_evaluator", forbidden)
     path = tmp_path / "case.fsq.yaml"
     path.write_text(HEADER + "onCaseStart: {runCase: missing.fsq.yaml}\n---\n- assertWithAI: {assertion: verify, surface: appearance, full_screen_reason: Whole page}\n")

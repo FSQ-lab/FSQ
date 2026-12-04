@@ -4,7 +4,6 @@
 import json
 import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -44,13 +43,13 @@ def test_preparing_reservation_recovery_provenance_and_cancellation(monkeypatch,
         assert entered.wait(2)
         snapshot = server.state.snapshot(request_id)
         assert snapshot["workflow"] == "quick-test"
-        assert snapshot["workspaceName"] is None
+        assert {"workspaceName", "platformRevision"}.isdisjoint(snapshot)
         assert snapshot["application"] is None
         assert snapshot["runId"] is None
         assert snapshot["status"] == "preparing"
         assert server.state.bootstrap()["activeTask"]["requestId"] == request_id
         assert server.handle_post(f"{PREFIX}/quick-test/runs", body)[0] == 409
-        assert server.handle_post(f"{PREFIX}/runs", {"workspaceName": "normal", "platform": "android", "targetId": "device", "mode": "explore", "goal": "goal"})[0] == 409
+        assert server.handle_post(f"{PREFIX}/runs", {"mode": "explore"})[0] == 404
         server.handle_post(f"{PREFIX}/runs/{request_id}/cancel", {})
     finally:
         release.set()
@@ -76,12 +75,6 @@ def test_preparation_error_retains_safe_facts_without_run(monkeypatch, tmp_path)
     assert snapshot["error"]["code"] == "quick_test.insufficient"
     assert snapshot["runId"] is None
     assert not snapshot["reportAvailable"]
-
-
-def test_case_manager_in_dedicated_workspace_is_not_quick_test(tmp_path):
-    server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
-    request_id = server.state.reserve(workspace_name="quick-test", platform="android", target_id="device", mode="explore", source={"goal": "goal"})
-    assert server.state.snapshot(request_id)["workflow"] == "case-manager"
 
 
 @pytest.mark.parametrize(
@@ -117,58 +110,52 @@ def test_quick_test_gates_peer_bind_and_origin(tmp_path):
 
 def test_reused_quick_task_routes_retain_trusted_local_gates(tmp_path):
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
-    request_id = server.state.reserve(workspace_name=None, platform="macos", target_id=None, mode="explore", source={}, workflow="quick-test")
+    request_id = server.state.reserve(platform="macos", target_id=None, mode="explore", source={})
     assert server.handle_get(f"{PREFIX}/runs/{request_id}", peer_host="192.0.2.1")[0] == 403
     assert server.handle_post(f"{PREFIX}/runs/{request_id}/cancel", {}, origin="https://evil.test", host="127.0.0.1:8879")[0] == 403
     assert not server.state.snapshot(request_id)["cancelRequested"]
 
 
 def test_success_bridges_frozen_settings_to_existing_explore_without_reload(monkeypatch, tmp_path):
-    from fsq_agent.adapters.control_plane._execution import ExecutionHandle
     from fsq_agent.application import QuickTestPrepareResult
     from fsq_agent.config import Settings
-    from fsq_agent.models import AndroidWorkspaceTarget
+    from fsq_agent.models import AndroidTarget
 
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
     settings = Settings()
     settings.harness.android.app_id = "com.validated"
     settings.harness.android.serial = "selected"
     prepared = QuickTestPrepareResult(
-        workspace_name="quick-test",
-        root_path=tmp_path / "quick-test",
-        platform_revision="validated-revision",
+        platform="android",
         target_id="selected",
-        target=AndroidWorkspaceTarget(app_id="com.validated"),
+        target=AndroidTarget(app_id="com.validated"),
         application="Calculator",
         settings=settings,
     )
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._quick_test.prepare_quick_test", lambda *args, **kwargs: prepared)
-    monkeypatch.setattr(server, "_load_settings", lambda *args: pytest.fail("Must not reread workspace and retarget"))
     seen = []
 
-    def preflight(**kwargs):
-        seen.append(kwargs)
-        return SimpleNamespace(request_id=kwargs["request_id"])
+    def prepare(request, **_kwargs):
+        assert request.user_config_root == tmp_path
+        return prepared
 
-    def execute(preflight, state):
+    monkeypatch.setattr("fsq_agent.adapters.control_plane._quick_test.prepare_quick_test", prepare)
+
+    def execute(preflight, state, *, handle):
+        seen.append((preflight.quick_test_preparation, preflight.goal))
         state.bind_run(preflight.request_id, "run-1", tmp_path / "run-1")
         state.finish(preflight.request_id, status="success", summary="Fixture completed.", report_available=True)
-        return ExecutionHandle(request_id=preflight.request_id)
+        return handle
 
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._quick_test.prepare_run", preflight)
     monkeypatch.setattr("fsq_agent.adapters.control_plane._quick_test.start_execution", execute)
     status, accepted = server.handle_post(f"{PREFIX}/quick-test/runs", {"platform": "android", "targetId": "selected", "goal": "Calculator: 1+1=2"})
     assert status == 202
     snapshot = wait_terminal(server, accepted["requestId"])
-    assert snapshot["workspaceName"] == "quick-test"
+    assert {"workspaceName", "platformRevision"}.isdisjoint(snapshot)
     assert snapshot["application"] == "Calculator"
     assert snapshot["runId"] == "run-1"
-    assert snapshot["platformRevision"] == "validated-revision"
     assert snapshot["reportAvailable"]
-    assert seen[0]["settings"] is prepared.settings
-    assert seen[0]["settings"].harness.android.serial == "selected"
-    assert seen[0]["frozen_revision"] == "validated-revision"
-    assert seen[0]["body"]["mode"] == "explore"
+    assert seen == [(prepared, "Calculator: 1+1=2")]
+    assert seen[0][0].settings.harness.android.serial == "selected"
 
 
 @pytest.mark.parametrize(
@@ -185,10 +172,9 @@ def test_success_bridges_frozen_settings_to_existing_explore_without_reload(monk
 def test_application_presentation_is_safe_across_http_projections(monkeypatch, tmp_path, address):
     from http.client import HTTPConnection
 
-    from fsq_agent.adapters.control_plane._execution import ExecutionHandle
     from fsq_agent.application import QuickTestPrepareResult
     from fsq_agent.config import Settings
-    from fsq_agent.models import WebWorkspaceTarget
+    from fsq_agent.models import WebTarget
 
     static = tmp_path / "static"
     static.mkdir()
@@ -199,31 +185,23 @@ def test_application_presentation_is_safe_across_http_projections(monkeypatch, t
     mutable.runtime_secrets.set_values({"FIXTURE_SECRET": "FROZEN_PRIVATE"})
     frozen = mutable.model_copy(deep=True)
     result = QuickTestPrepareResult(
-        workspace_name="quick-test",
-        root_path=tmp_path / "quick-test",
-        platform_revision="frozen-revision",
+        platform="web",
         target_id="chrome",
-        target=WebWorkspaceTarget(browser_channel="chrome", browser_executable_path=tmp_path / "fixture-browser"),
+        target=WebTarget(browser_channel="chrome", browser_executable_path=tmp_path / "fixture-browser"),
         application=address,
         settings=frozen,
     )
     mutable.runtime_secrets.set_values({"FIXTURE_SECRET": "LATER_PRIVATE"})
     monkeypatch.setattr("fsq_agent.adapters.control_plane._quick_test.prepare_quick_test", lambda *args, **kwargs: result)
-    monkeypatch.setattr(server, "_load_settings", lambda *args: pytest.fail("Projection must not reread mutable settings"))
     execution = []
     entered = threading.Event()
 
-    def preflight(**kwargs):
-        assert kwargs["settings"] is frozen
-        return SimpleNamespace(request_id=kwargs["request_id"], settings=kwargs["settings"].model_copy(deep=True))
-
-    def execute(prepared, state):
+    def execute(prepared, state, *, handle):
         execution.append(prepared)
         state.transition(prepared.request_id, "running", summary="Fixture running.")
         entered.set()
-        return ExecutionHandle(request_id=prepared.request_id)
+        return handle
 
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._quick_test.prepare_run", preflight)
     monkeypatch.setattr("fsq_agent.adapters.control_plane._quick_test.start_execution", execute)
 
     def request_json(method, path, body=None):
@@ -280,8 +258,8 @@ def test_application_presentation_is_safe_across_http_projections(monkeypatch, t
         assert result.application == address
         assert frozen.harness.web.base_url == address
         assert frozen.runtime_secrets.private_values() == {"FIXTURE_SECRET": "FROZEN_PRIVATE"}
-        assert execution[0].settings.harness.web.base_url == address
-        assert execution[0].settings.runtime_secrets.private_values() == frozen.runtime_secrets.private_values()
+        assert execution[0].quick_test_preparation.settings is frozen
+        assert execution[0].quick_test_preparation.settings.runtime_secrets.private_values() == frozen.runtime_secrets.private_values()
         assert execution[0].goal == "Verify the fixture heading."
     finally:
         if request_id is not None:
@@ -312,9 +290,9 @@ def test_context_schema_and_unknown_query_rejection(monkeypatch, tmp_path):
     assert server.handle_get(f"{PREFIX}/quick-test/context", {"platform": ["macos"], "workspace": ["override"]})[0] == 400
 
 
-def test_legacy_reservation_blocks_quick_test_before_inference(monkeypatch, tmp_path):
+def test_strict_reservation_blocks_explore_before_inference(monkeypatch, tmp_path):
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
-    server.state.reserve(workspace_name="normal", platform="macos", target_id="macos-app", mode="strict", source={"casePath": "case.fsq.yaml"})
+    server.state.reserve(platform="macos", target_id="macos-app", mode="strict", source={"casePath": "case.fsq.yaml"})
     monkeypatch.setattr("fsq_agent.adapters.control_plane._quick_test.prepare_quick_test", lambda *args, **kwargs: pytest.fail("Busy must prevent inference"))
     assert server.handle_post(f"{PREFIX}/quick-test/runs", {"platform": "macos", "goal": "Calculator: 1+1=2"})[0] == 409
 
@@ -363,7 +341,7 @@ def test_shutdown_cancels_preparation_and_new_service_does_not_resume(monkeypatc
     assert not restarted.state.bootstrap()["busy"]
 
 
-def test_quick_task_gate_does_not_change_legacy_unknown_endpoint_errors(tmp_path):
+def test_unknown_live_run_endpoints_return_not_found(tmp_path):
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
     assert server.handle_get(f"{PREFIX}/runs/missing/unknown")[1]["code"] == "not_found"
     assert server.handle_post(f"{PREFIX}/runs/missing/unknown", {})[1]["code"] == "not_found"
@@ -435,9 +413,10 @@ def test_ios_context_projects_only_safe_choice_and_shared_signing_facts(monkeypa
     assert payload["diagnostics"]["targetId"] == "phone-udid"
     assert payload["diagnostics"]["prerequisites"] == [{"identifier": "wda_signing", **signing, "commands": []}]
     assert payload["diagnostics"]["commands"]["prepare"] == signing
+    assert {"workspaceName", "workspace"}.isdisjoint(payload["diagnostics"])
 
 
-def test_ios_start_recovers_exact_udid_and_signing_failure_without_case_manager_selection(monkeypatch, tmp_path):
+def test_ios_start_recovers_exact_udid_and_signing_failure(monkeypatch, tmp_path):
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
     entered, release = threading.Event(), threading.Event()
     private = "TEAM123456"
@@ -461,8 +440,8 @@ def test_ios_start_recovers_exact_udid_and_signing_failure_without_case_manager_
     try:
         assert entered.wait(2)
         _, bootstrap, _ = server.handle_get(f"{PREFIX}/bootstrap")
-        assert [item["id"] for item in bootstrap["platforms"]] == ["android", "web", "windows", "macos"]
-        assert [item["id"] for item in bootstrap["quickTestPlatforms"]] == ["android", "ios", "web", "windows", "macos"]
+        assert [item["id"] for item in bootstrap["platforms"]] == ["android", "ios", "web", "windows", "macos"]
+        assert bootstrap["quickTestPlatforms"] == bootstrap["platforms"]
         task = bootstrap["activeTask"]
         assert (task["workflow"], task["platform"], task["targetId"], task["runId"]) == ("quick-test", "ios", "Exact-Phone-UDID", None)
         snapshot = server.handle_get(f"{PREFIX}/runs/{accepted['requestId']}")[1]
@@ -477,15 +456,13 @@ def test_ios_start_recovers_exact_udid_and_signing_failure_without_case_manager_
     assert not terminal["reportAvailable"]
     assert terminal["error"]["details"] == facts
     assert private not in json.dumps(terminal)
-    for mode, source in (("explore", {"goal": "Inspect the app"}), ("strict", {"casePath": "case.fsq.yaml"})):
-        assert server.handle_post(f"{PREFIX}/runs", {"workspaceName": "quick-test", "platform": "ios", "targetId": "Exact-Phone-UDID", "mode": mode, **source})[0] == 400
 
 
 @pytest.mark.parametrize("execution_ready", [True, False])
 def test_ios_start_reuses_frozen_settings_and_waits_for_shared_execution_preflight(monkeypatch, tmp_path, execution_ready):
     from fsq_agent.application import QuickTestPrepareResult, QuickTestRunResult
     from fsq_agent.config import Settings
-    from fsq_agent.models import IOSWorkspaceTarget
+    from fsq_agent.models import IOSTarget
 
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
     settings = Settings(harness={"platform": "ios"})
@@ -493,11 +470,9 @@ def test_ios_start_reuses_frozen_settings_and_waits_for_shared_execution_preflig
     settings.harness.ios.xcode_org_id = "AB12CD34EF"
     settings.output.runs_dir = tmp_path / "runs"
     settings.cases.dir = tmp_path / "cases"
-    target = IOSWorkspaceTarget(bundle_id="com.example.app")
+    target = IOSTarget(bundle_id="com.example.app")
     prepared = QuickTestPrepareResult(
-        workspace_name="quick-test",
-        root_path=tmp_path / "quick-test",
-        platform_revision="frozen-revision",
+        platform="ios",
         target_id="Exact-Phone-UDID",
         target=target,
         application="Example",
@@ -519,10 +494,7 @@ def test_ios_start_reuses_frozen_settings_and_waits_for_shared_execution_preflig
         await event_sink({"phase": "running", "message": "Executing the prepared Quick Test goal."})
         observed.append(server.state.snapshot(request_id)["status"])
         return QuickTestRunResult(
-            workspace_name=prepared.workspace_name,
-            root_path=prepared.root_path,
             platform="ios",
-            platform_revision=prepared.platform_revision,
             target_id=prepared.target_id,
             target=target,
             application="Example",
@@ -533,21 +505,19 @@ def test_ios_start_reuses_frozen_settings_and_waits_for_shared_execution_preflig
         )
 
     monkeypatch.setattr("fsq_agent.adapters.control_plane._quick_test.prepare_quick_test", lambda *a, **kw: prepared)
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._quick_test.prepare_run", lambda **kw: pytest.fail("iOS must use Application preflight."))
     monkeypatch.setattr("fsq_agent.adapters.control_plane._execution.execute_prepared_quick_test", execute)
     status, accepted = server.handle_post(f"{PREFIX}/quick-test/runs", {"platform": "ios", "targetId": "Exact-Phone-UDID", "goal": "Inspect com.example.app"})
     assert status == 202
     terminal = wait_terminal(server, accepted["requestId"])
     assert observed[0] == (True, "Inspect com.example.app", "preparing")
     assert terminal["targetId"] == "Exact-Phone-UDID"
-    assert terminal["platformRevision"] == "frozen-revision"
+    assert {"workspaceName", "platformRevision"}.isdisjoint(terminal)
     assert "AB12CD34EF" not in json.dumps(terminal)
     if execution_ready:
         assert observed[1] == "running"
         assert terminal["status"] == "success"
         assert terminal["runId"] == "run-1"
         assert terminal["reportAvailable"]
-        assert server.handle_post(f"{PREFIX}/runs/{accepted['requestId']}/save-yaml", {"caseName": "test"})[0] == 400
     else:
         assert terminal["status"] == "error"
         assert terminal["runId"] is None
@@ -555,20 +525,16 @@ def test_ios_start_reuses_frozen_settings_and_waits_for_shared_execution_preflig
         assert terminal["error"]["details"] == {"reason": "wda_signing_missing"}
 
 
-def test_ios_history_is_exact_registered_and_read_only(tmp_path):
-    from fsq_agent.config import WorkspacePlatformCreateInput, create_workspace_at_root
+def test_ios_history_serves_source_artifacts_from_unified_store(tmp_path):
+    from fsq_agent.config import resolve_run_store_root
     from fsq_agent.execution import RunLifecycleService, RunSource, allocate_run
     from fsq_agent.models import EvidenceBundle, RunnerStepResult
 
     user_root = tmp_path / "user"
-    user_root.mkdir()
-    workspace_root = user_root / "quick-test"
-    platform = WorkspacePlatformCreateInput(platform="ios", target={"bundle_id": "com.example.app"})
-    for name, root in (("quick-test", workspace_root), ("other", tmp_path / "other")):
-        create_workspace_at_root(root_path=root, name=name, user_config_root=user_root, platforms=[platform])
+    root = resolve_run_store_root(user_root)
     goal = "Inspect com.example.app"
-    metadata = allocate_run(workspace=workspace_root, workspace_name="quick-test", platform="ios", source_id="inspect", mode="explore", source=RunSource(kind="goal", goal_summary=goal))
-    directory = workspace_root / ".fsq" / "runs" / "ios" / metadata.run_id
+    metadata = allocate_run(workspace=root, workspace_name="quick-test", platform="ios", source_id="inspect", mode="explore", source=RunSource(kind="goal", goal_summary=goal))
+    directory = root / ".fsq" / "runs" / "ios" / metadata.run_id
     lifecycle = RunLifecycleService()
     metadata = lifecycle.snapshot_sources(directory, metadata, sources={"goal": goal})
     result = lifecycle.freeze(
@@ -581,45 +547,24 @@ def test_ios_history_is_exact_registered_and_read_only(tmp_path):
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=user_root))
     assert not server.state.bootstrap()["busy"]
     path = f"{PREFIX}/history/ios/{metadata.run_id}"
-    scope = {"workspace": ["quick-test"]}
-    status, detail, headers = server.handle_get(path, scope)
+    status, detail, headers = server.handle_get(path)
     assert status == 200
     assert headers["Cache-Control"] == "no-store"
-    assert (detail["workspace"], detail["platform"], detail["run_id"]) == ("quick-test", "ios", metadata.run_id)
+    assert (detail["platform"], detail["run_id"]) == ("ios", metadata.run_id)
+    assert "workspace" not in detail
     assert detail["report"]["execution"]["outcome"] != "success"
-    status, artifact, headers = server.handle_get(path + "/artifacts/source-snapshot", scope)
+    status, artifact, headers = server.handle_get(path + "/artifacts/source-snapshot")
     assert status == 200
     assert headers["X-Content-Type-Options"] == "nosniff"
     assert artifact.path.read_text(encoding="utf-8") == goal
-    assert server.handle_get(path, {"workspace": ["other"]})[0] == 400
-    assert server.handle_get(path, {"workspace": ["QUICK-TEST"]})[0] == 400
-    assert server.handle_get(path, scope, peer_host="192.0.2.1")[0] == 403
-    assert server.handle_get(f"{PREFIX}/history", {**scope, "platform": ["ios"]})[0] == 400
-    assert server.handle_get(path + "/exports/export-1/files/report", scope)[0] == 400
+    scope = {"workspace": ["quick-test"]}
+    assert server.handle_get(path, peer_host="192.0.2.1")[0] == 403
+    assert server.handle_get(path, scope)[0] == 400
+    assert server.handle_get(path + "/artifacts/source-snapshot", scope)[0] == 400
+    assert server.handle_get(f"{PREFIX}/history", scope)[0] == 400
     assert server.handle_post(path + "/exports", {"workspaceName": "quick-test", "format": "json"})[0] == 400
-    assert server.handle_get(f"{PREFIX}/workspaces/quick-test")[1]["platforms"] == []
-    assert server.handle_get(f"{PREFIX}/workspaces/quick-test/platforms/ios")[0] == 400
-    assert server.handle_get(f"{PREFIX}/readiness", {**scope, "platform": ["ios"]})[0] == 400
     assert (directory / "run.json").read_bytes() == before
     assert not (directory / "exports").exists()
-
-
-def test_ios_history_refuses_unregistered_or_misregistered_dedicated_root(monkeypatch, tmp_path):
-    from fsq_agent.config import WorkspacePlatformCreateInput, create_workspace_at_root
-
-    user_root = tmp_path / "user"
-    server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=user_root))
-    path = f"{PREFIX}/history/ios/run-1"
-    scope = {"workspace": ["quick-test"]}
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._server.application.get_run_report", lambda _: pytest.fail("Unsafe scope reached Application history."))
-    assert server.handle_get(path, scope)[0] == 400
-    create_workspace_at_root(
-        root_path=tmp_path / "different-root",
-        name="quick-test",
-        user_config_root=user_root,
-        platforms=[WorkspacePlatformCreateInput(platform="ios", target={"bundle_id": "com.example.app"})],
-    )
-    assert server.handle_get(path, scope)[0] == 400
 
 
 @pytest.mark.parametrize("platform", ["android", "ios", "web"])

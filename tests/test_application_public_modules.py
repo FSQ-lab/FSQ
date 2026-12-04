@@ -2,8 +2,7 @@
 # Licensed under the MIT License.
 
 from fsq_agent import application
-from fsq_agent.application import _contracts as legacy_contracts
-from fsq_agent.application import cases, contracts, environments, providers, runs, workspace
+from fsq_agent.application import cases, contracts, environments, providers, quick_test, runs
 
 
 def test_resource_modules_export_the_package_public_objects() -> None:
@@ -17,11 +16,10 @@ def test_resource_modules_export_the_package_public_objects() -> None:
     assert providers.complete_github_configuration is application.complete_github_configuration
     assert providers.provider_status is application.provider_status
     assert environments.list_environments is application.list_environments
-    assert workspace.require_initialized_workspace is application.require_initialized_workspace
-    assert workspace.initialize_workspace is application.initialize_workspace
 
 
-def test_legacy_contract_module_forwards_canonical_type_identity() -> None:
+def test_contracts_use_canonical_type_identity() -> None:
     for name in contracts.__all__:
-        assert getattr(legacy_contracts, name) is getattr(contracts, name)
         assert getattr(application, name) is getattr(contracts, name)
+        if name.startswith("QuickTest"):
+            assert getattr(quick_test, name) is getattr(contracts, name)

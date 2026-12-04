@@ -4,7 +4,7 @@
 
 ## Web
 
-Provide an installed Chromium-family browser. Supported channels are `chromium`, Chrome stable/beta/dev/canary, and Microsoft Edge stable/beta/dev/canary. `fsq init` discovers an exact channel match when there is one; pass `--browser-executable-path` when discovery is ambiguous or the installation uses a non-standard location. Firefox and WebKit are outside the current Web target contract. FSQ does not install or start the browser during readiness checks.
+Install a Chromium-family browser. Supported channels include `chromium`, Chrome stable/beta/dev/canary, and Edge stable/beta/dev/canary. If multiple channels are usable, select one in **Create / Run**, pass `--target-id` to `case create`, or pass `--device` to `case test`. Firefox and WebKit are outside this contract. Diagnosis neither installs nor starts a browser.
 
 ## Android
 
@@ -14,9 +14,13 @@ ADB and Node.js (`^20.19.0 || ^22.12.0 || >=24.0.0`) must be on `PATH`, `JAVA_HO
 
 Run on Windows with an existing application path and an interactive desktop session that can expose the target UI. The package includes pywinauto; application installation, startup prerequisites, permissions, and desktop-session availability remain operator responsibilities.
 
-Windows Quick Test includes application presets for Edge, Chrome, Edge Beta, Edge Canary, Notepad, and Calculator. Applications must already be installed and accessible in the interactive desktop session.
+Windows Case workflows include application presets for Edge, Chrome, Edge Beta, Edge Dev, Edge Canary, Notepad, and Calculator. The application must already exist and be accessible in the selected interactive session.
 
-Optional `--sandbox wsb` on `fsq quick-test run`, `fsq case create`, and `fsq case test` (`--platform windows` only) requires Windows 11 with the Windows Sandbox optional feature (`wsb.exe`) enabled, an unlocked interactive host desktop session, no other running Windows Sandbox instance, and host Visual C++/MFC runtime DLLs (`mfc140u.dll`, `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`). Run `fsq quick-test context --platform windows --sandbox wsb` or `fsq doctor --sandbox wsb` to check Windows Sandbox host readiness without starting a Sandbox VM. Target applications must exist inside the fresh Sandbox image (for example Microsoft Edge) unless already accessible within the mounted Workspace.
+`fsq sandbox` and Windows test commands selecting `--sandbox wsb` require Windows 11 24H2 or newer with the Windows Sandbox optional feature (`Containers-DisposableClientVM`) enabled. Restart Windows, launch Windows Sandbox once from the Start menu (or run `WindowsSandbox.exe`) so Windows installs and registers `wsb.exe`, then close that initial instance. Use an unlocked interactive host desktop and install the host Visual C++/MFC runtime DLLs (`mfc140u.dll`, `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`).
+
+Windows Sandbox provides one host slot. Compatible `case create` and `case test` attach to a healthy FSQ-managed instance. With no active Sandbox, they use a disposable instance. An unmanaged instance blocks execution and is not closed. Targets must be available in the guest or through an authorized mapping.
+
+`fsq doctor --sandbox wsb` diagnoses host readiness and can reconcile known dead or expired managed state without starting a VM. `fsq sandbox status` checks an existing managed instance. See [managed Sandbox commands](cli-reference.md#managed-windows-sandbox).
 
 ## macOS
 
@@ -37,16 +41,14 @@ Run on macOS with full Xcode, Node.js (`^20.19.0 || ^22.12.0 || >=24.0.0`) on `P
    python -c "from appium_connect_agent.contracts import LocalSettings; from appium_connect_agent.runtime import Runtime; Runtime(LocalSettings()).ensure_managed_driver('mac2')"
    ```
 
-4. Configure an existing application bundle or executable path, a bundle identifier, or both, then run `fsq doctor` from the registered Workspace root. For Microsoft Edge Stable, the usual values are `/Applications/Microsoft Edge.app` and `com.microsoft.edgemac`. When both are configured, the identifier must match the specified application's `Info.plist`; an executable inside a bundle uses the enclosing bundle's identity.
-
-Doctor still lists independent host checks if the configured application has been moved or uninstalled. Restore it or update its configured path. A damaged `Info.plist` affects the bundle identifier check without discarding the other results. An invalid Workspace document or mismatched Workspace identity must be repaired before target diagnosis.
+4. Supply an installed bundle/executable or bundle ID to `fsq case create --platform macos --app APP` or the current project's `fsq.yaml`. For Microsoft Edge Stable, typical values are `/Applications/Microsoft Edge.app` and `com.microsoft.edgemac`. Run `fsq doctor --platform macos` for independent host checks.
 
 If macOS prompts for Accessibility or Automation access during an actual test, grant only the permissions appropriate for the operator's environment. Doctor does not trigger those prompts or claim that permission state is ready. It reports full Xcode, the active developer directory, the managed Appium + Mac2 runtime, application path, and bundle identifier separately. Normal execution starts and stops its own managed loopback Appium process and Mac2 session on demand; FSQ does not install these dependencies, accept licenses, change system settings, grant permissions, start Appium, or launch the target during diagnosis.
 
-Run `fsq doctor` from the exact registered Workspace root. Doctor does not authenticate interactively, invoke a model, launch a target, create an external session, or repair the host.
+Doctor does not authenticate interactively, invoke a model, launch a target, create an external session, or repair the host.
 
 ## iOS
 
-Use a macOS host with full Xcode selected, Node.js on `PATH`, and the managed Appium runtime with the XCUITest driver installed. Run `fsq quick-test context --platform ios` to view Simulator and physical-device choices. Run `fsq quick-test run --platform ios --goal '<goal>'` to auto-select the sole booted Simulator or connected physical device, or pass `--target-id '<UDID>'` explicitly (required when multiple devices are available, and never silently replaced when unavailable). Context does not boot a Simulator, install an app, or start Appium or WDA.
+Use a macOS host with full Xcode, Node.js on `PATH`, and the managed Appium runtime with the XCUITest driver installed. Run `fsq doctor --platform ios` for host checks. Select a booted Simulator or connected device in the UI, pass `--target-id UDID` to `case create`, or `--device UDID` to `case test`. Omission uses only a sole selectable choice; FSQ does not substitute for an unavailable explicit UDID.
 
-For a Simulator, name an installed app, provide its exact bundle ID, or put its absolute local `.app` path in the goal. A physical device requires your local WDA signing configuration: `target.xcode_org_id` and `target.xcode_signing_id` in `~/.fsq/quick-test/.fsq/config/config.ios.yaml`, with `target.updated_wda_bundle_id` if your setup requires it. If the file is absent, use the existing `fsq init --platform ios` Workspace setup from the exact dedicated `quick-test` root with the `quick-test` name and a valid iOS application target. Keep signing values out of the goal. If this host cannot enumerate apps on the physical device, provide the exact installed app bundle ID; preflight cannot verify installation in this mode.
+For a Simulator, use an installed app or an exact local `.app` path. For a physical device, configure `xcode_org_id` and `xcode_signing_id` in the operator-local file `~/.fsq/ios-signing.yaml`; add `updated_wda_bundle_id` if required. The keys are top-level. Never put signing values in `fsq.yaml`, a goal, a Case, or chat. Simulator workflows do not read this file. If Appium cannot enumerate physical-device apps, provide the exact installed bundle ID and treat installation as unverified during preflight.

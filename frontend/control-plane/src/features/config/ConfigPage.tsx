@@ -85,7 +85,7 @@ export function ConfigPage({ client, onDirtyChange, onSavePendingChange, onSaveU
     if (provider.saveRecovery !== 'none') return;
     setDraft(copyDraft(loadedDraft));
   }, [loadedDraft, provider.config.data, provider.saveRecovery]);
-  useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange]);
+  useEffect(() => { onDirtyChange?.(dirty); return () => onDirtyChange?.(false); }, [dirty, onDirtyChange]);
   useEffect(() => { onSavePendingChange?.(provider.savePending); return () => onSavePendingChange?.(false); }, [provider.savePending, onSavePendingChange]);
   useEffect(() => { onSaveUncertainChange?.(saveUncertain); return () => onSaveUncertainChange?.(false); }, [saveUncertain, onSaveUncertainChange]);
   useEffect(() => {

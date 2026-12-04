@@ -5,10 +5,10 @@ import copy
 from pathlib import Path
 
 import pytest
-from launch_context import chrome_launch_context, normalize_launch_command
+
+from launch_context import chrome_launch_context, msedge_launch_context, normalize_launch_command
 from native_rules import BlockedRule, NativeEnvironment
-from test_adapter import WAA
-from waa_eval import CaseSuite, sha256
+from waa_eval import DEFAULT_CASES_ROOT, CaseSuite, sha256
 from wsb_driver import fsq_command
 
 PROFILE = Path(r"C:\Users\WDAGUtilityAccount\waa-chrome-profile")
@@ -17,7 +17,7 @@ COOKIE_FLAG = "--disable-features=LockProfileCookieDatabase"
 
 @pytest.mark.parametrize("variant", ["examples", "examples_noctxt"])
 def test_all_17_original_launches_are_preserved_and_forwarded_without_socat(variant):
-    cases = CaseSuite(WAA, variant).select(domains=["chrome"])
+    cases = CaseSuite(DEFAULT_CASES_ROOT, variant).select(domains=["chrome"])
     assert len(cases) == 17
     for case in cases:
         before = case.path.read_bytes()
@@ -96,7 +96,7 @@ def test_guest_passes_original_case_arguments_into_the_actual_quick_test_command
     import guest_runner as guest
     from goal_context import CHROME_GOAL_POLICY
 
-    case = CaseSuite(WAA).select(ids=["7b6c7e24-c58a-49fc-a5bb-d57b80e5b4c3-wos"])[0]
+    case = CaseSuite(DEFAULT_CASES_ROOT).select(ids=["7b6c7e24-c58a-49fc-a5bb-d57b80e5b4c3-wos"])[0]
     original = case.load()
     before = copy.deepcopy(original)
     source = tmp_path / case.path.name
@@ -153,3 +153,37 @@ def test_guest_passes_original_case_arguments_into_the_actual_quick_test_command
     assert result["launch_context"]["fsq_launch_args"] == expected
     assert "--launch-arg=" + COOKIE_FLAG in command
     assert original == before
+
+
+@pytest.mark.parametrize("variant", ["examples", "examples_noctxt"])
+def test_msedge_launch_context_covers_all_13_cases_without_socat(variant):
+    cases = CaseSuite(DEFAULT_CASES_ROOT, variant).select(domains=["msedge"])
+    assert len(cases) == 13
+    by_id = {case.task_id: case for case in cases}
+
+    ctx_2048 = msedge_launch_context(by_id["bd3e9ea0-a58a-45b3-97be-b418a7e2c0fd-WOS"].load(), case_sha256="sha")
+    assert ctx_2048 is not None
+    assert ctx_2048["fsq_launch_args"] == ["https://www.mathsisfun.com/games/2048.html"]
+
+    ctx_transformer = msedge_launch_context(by_id["049d3788-c979-4ea6-934d-3a35c4630faf-WOS"].load(), case_sha256="sha")
+    assert ctx_transformer is not None
+    assert ctx_transformer["fsq_launch_args"] == [
+        "--remote-debugging-port=1337",
+        "https://jalammar.github.io/illustrated-transformer/",
+    ]
+
+    ctx_amazon = msedge_launch_context(by_id["4d34ff3b-5cc8-44b2-a272-fb07927e996e-WOS"].load(), case_sha256="sha")
+    assert ctx_amazon is not None
+    assert ctx_amazon["fsq_launch_args"] == [
+        "--remote-debugging-port=1337",
+        "--disable-features=LockProfileCookieDatabase",
+        "https://www.amazon.com",
+    ]
+
+    assert msedge_launch_context(by_id["b27399ae-e91a-4055-9406-472372e0f5c7-wos"].load(), case_sha256="sha") is None
+
+    for case in cases:
+        ctx = msedge_launch_context(case.load(), case_sha256="sha")
+        if ctx is not None:
+            assert "socat" not in ctx["fsq_launch_args"]
+            assert "tcp-listen:9222,fork" not in ctx["fsq_launch_args"]

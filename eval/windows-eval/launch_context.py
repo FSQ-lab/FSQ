@@ -13,10 +13,60 @@ from rule_support import BlockedRule
 
 LAUNCH_POLICY = "waa_target_launch_args/v1"
 CHROME_NAMES = {"google-chrome", "chrome", "chrome.exe"}
+EDGE_NAMES = {"msedge", "msedge.exe"}
 
 
 def is_chrome_command(command):
     return isinstance(command, list) and bool(command) and isinstance(command[0], str) and ntpath.basename(command[0]).casefold() in CHROME_NAMES
+
+
+def extract_msedge_launch_args(command):
+    """Return Edge CLI arguments from a case launch command, or None if not an Edge launch."""
+    if not isinstance(command, list) or not command or any(not isinstance(token, str) or "\0" in token for token in command):
+        return None
+    head = ntpath.basename(command[0]).casefold()
+    if head in EDGE_NAMES:
+        return list(command[1:])
+    if head == "start" and len(command) >= 2 and ntpath.basename(command[1]).casefold() in EDGE_NAMES:
+        return list(command[2:])
+    if head in {"cmd", "cmd.exe"} and len(command) >= 3 and command[1].casefold() == "/c":
+        parts = " ".join(command[2:]).split()
+        if parts and parts[0].casefold() == "start":
+            parts = parts[1:]
+        if parts and ntpath.basename(parts[0]).casefold() in EDGE_NAMES:
+            return parts[1:]
+    return None
+
+
+def msedge_launch_context(config, *, case_sha256):
+    """Collect Edge launch arguments from setup steps for Quick Test handoff."""
+    matches = []
+    for index, step in enumerate(config.get("config", [])):
+        if step.get("type") != "launch":
+            continue
+        command = step.get("parameters", {}).get("command")
+        args = extract_msedge_launch_args(command)
+        if args is not None:
+            matches.append((index, list(command), args))
+    if not matches:
+        return None
+    merged_args = []
+    seen = set()
+    for _, _, args in matches:
+        for token in args:
+            if token not in seen:
+                seen.add(token)
+                merged_args.append(token)
+    if not merged_args:
+        return None
+    return {
+        "policy": LAUNCH_POLICY,
+        "source_case_id": config["id"],
+        "source_sha256": case_sha256,
+        "source_setup_indices": [index for index, _, _ in matches],
+        "original_commands": [command for _, command, _ in matches],
+        "fsq_launch_args": merged_args,
+    }
 
 
 def normalize_launch_command(command, *, chrome_profile: Path | None = None):

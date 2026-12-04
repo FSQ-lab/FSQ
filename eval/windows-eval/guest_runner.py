@@ -24,7 +24,7 @@ from cli_evidence import project as project_cli
 from fsq_evidence import export_run_evidence
 from goal_context import APPLICATIONS, CHROME_GOAL_POLICY, CHROME_OVERRIDES, build_goal_context
 from guest_readiness import check_guest_readiness
-from launch_context import calc_launch_context, chrome_launch_context
+from launch_context import calc_launch_context, chrome_launch_context, msedge_launch_context
 from native_rules import BlockedRule, NativeEnvironment, case_coverage, evaluate, require_guest
 from process_rules import require_task_owner, required_task_images
 from session_reset import (
@@ -235,6 +235,10 @@ def run_case(spec, *, retained=False, processes=None):
         if spec.get("domain") == "libreoffice_calc":
             baseline["launch_context"] = calc_launch_context(config, case_sha256=spec["case_sha256"])
             workbook = baseline["launch_context"]["document_path"]
+        elif spec.get("domain") == "msedge":
+            edge_launch = msedge_launch_context(config, case_sha256=spec["case_sha256"])
+            if edge_launch is not None:
+                baseline["launch_context"] = edge_launch
         context = build_goal_context(config, case_sha256=spec["case_sha256"], retained=retained, **({"workbook_path": workbook} if workbook else {}))
         baseline["goal_context"] = context
         if context["policy"] == CHROME_GOAL_POLICY:

@@ -364,7 +364,7 @@ def test_press_key_requires_foreground_to_be_the_target_or_its_owned_popup_chain
     try:
         if allowed:
             assert driver.press_key(WindowsPressKeyParams(key="{ENTER}"))["status"] == "passed"
-            assert events == [f"set_focus:{hwnd}:iconic=False", "window_type_keys:{ENTER}:iconic=False:focused=True"]
+            assert events == ["window_type_keys:{ENTER}:iconic=False:focused=False"]
         else:
             with pytest.raises(RuntimeError, match="foreground window"):
                 driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
@@ -460,7 +460,7 @@ def test_press_key_retries_disappearing_popup_only_during_foreground_wait(monkey
     window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
     driver = PywinautoWindowsDriver(window_title_re=".*Target")
     driver._bound_handle = hwnd
-    observations = iter([hwnd, popup, hwnd] if at_dispatch else [popup, hwnd, hwnd])
+    observations = iter([hwnd, popup, hwnd] if at_dispatch else [0, popup, hwnd, hwnd])
     popup_pid_read = False
     popup_closed = False
 
@@ -496,7 +496,7 @@ def test_press_key_retries_disappearing_popup_only_during_foreground_wait(monkey
                 with pytest.raises(RuntimeError, match="Window disappeared during Win32 popup ownership check"):
                     driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
             assert not sleeps
-            assert events == [f"set_focus:{hwnd}:iconic=False"]
+            assert events == ([] if at_dispatch else [f"set_focus:{hwnd}:iconic=False"])
         else:
             assert driver.press_key(WindowsPressKeyParams(key="{ENTER}"))["status"] == "passed"
             assert sleeps == [0.010]
@@ -524,7 +524,7 @@ def test_press_key_checks_foreground_again_at_dispatch_without_waiting(monkeypat
     try:
         with pytest.raises(RuntimeError, match="foreground window"):
             driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
-        assert events == [f"set_focus:{hwnd}:iconic=False"]
+        assert events == []
     finally:
         driver.close()
 
@@ -548,7 +548,7 @@ def test_press_key_foreground_failure_reports_safe_diagnostics(
     window = _FakeInteractiveWindow(hwnd, target_pid, events, {"iconic": False, "focused": False})
     if not focus_available:
         monkeypatch.setattr(window, "set_focus", None)
-    foreground = iter([hwnd, competing_hwnd] if phase == "pre_dispatch" else [])
+    foreground = iter(([competing_hwnd, hwnd, competing_hwnd] if focus_available else [hwnd, competing_hwnd]) if phase == "pre_dispatch" else [])
     subsequent_hwnd = hwnd if phase == "pre_dispatch" else competing_hwnd
     driver = PywinautoWindowsDriver(window_title_re=".*Target")
     driver.configure_snapshot_redaction(("classified",))
@@ -595,8 +595,8 @@ def test_press_key_foreground_diagnostic_probe_errors_preserve_runtime_error(mon
     hwnd, competing_hwnd = 7001, 7003
     events: list[str] = []
     window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
-    iconic = iter([False, False, True, True])  # The target minimizes after activation, before the dispatch check samples HWND.
-    foreground = iter([hwnd, foreground_snapshot])
+    iconic = iter([False, False, False, True, True])  # The target minimizes after activation, before the dispatch check samples HWND.
+    foreground = iter([competing_hwnd, hwnd, foreground_snapshot])
 
     def _fail_probe(*_args: object) -> None:
         raise OSError(r"probe failed at C:\Users\private-profile")
@@ -629,6 +629,176 @@ def test_press_key_foreground_diagnostic_probe_errors_preserve_runtime_error(mon
         assert "fg_process=None fg_class=None fg_owner_hwnd=None" in message
         assert "private-profile" not in message
         assert events == [f"set_focus:{hwnd}:iconic=False"]
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize(
+    ("action_label", "invoke", "expected_events"),
+    [
+        (
+            "click_on_locator",
+            lambda d: d.click_on(WindowsClickOnParams(target="Install button", locator={"title": "Install"})),
+            ["child_window:iconic=False:focused=False", "click:left:iconic=False:focused=False"],
+        ),
+        (
+            "click_on_point",
+            lambda d: d.click_on(WindowsClickOnParams(target="Install button", point={"x": 240, "y": 180})),
+            ["mouse_click:(240, 180):left"],
+        ),
+        (
+            "double_click_on",
+            lambda d: d.double_click_on(WindowsDoubleClickOnParams(target="Install button", locator={"title": "Install"})),
+            ["child_window:iconic=False:focused=False", "double_click:left:iconic=False:focused=False"],
+        ),
+        (
+            "right_click_on",
+            lambda d: d.right_click_on(WindowsRightClickOnParams(target="Install button", locator={"title": "Install"})),
+            ["child_window:iconic=False:focused=False", "click:right:iconic=False:focused=False"],
+        ),
+        (
+            "type_text",
+            lambda d: d.type_text(WindowsTypeTextParams(target="Popup input", locator={"automation_id": "Name"}, text="fsq", clear=True)),
+            [
+                "child_window:iconic=False:focused=False",
+                "click:left:iconic=False:focused=False",
+                "control_set_focus:iconic=False:focused=False",
+                "type_keys:^a{BACKSPACE}:iconic=False:focused=False",
+                "type_keys:fsq:iconic=False:focused=False",
+            ],
+        ),
+        (
+            "press_key",
+            lambda d: d.press_key(WindowsPressKeyParams(key="{ENTER}")),
+            ["window_type_keys:{ENTER}:iconic=False:focused=False"],
+        ),
+        (
+            "hover_on",
+            lambda d: d.hover_on(WindowsHoverOnParams(target="Install button", locator={"title": "Install"})),
+            ["child_window:iconic=False:focused=False", "rect:iconic=False:focused=False", "mouse_move:(240, 180)"],
+        ),
+        (
+            "scroll_on",
+            lambda d: d.scroll_on(WindowsScrollOnParams(target="Popup list", locator={"automation_id": "List"}, wheel_dist=-3)),
+            ["child_window:iconic=False:focused=False", "rect:iconic=False:focused=False", "mouse_scroll:(240, 180):-3"],
+        ),
+        (
+            "drag_to",
+            lambda d: d.drag_to(
+                WindowsDragToParams(
+                    target="Drag item",
+                    source={"locator": {"automation_id": "Card"}},
+                    destination={"offset": {"x": 15, "y": 0}},
+                )
+            ),
+            [
+                "child_window:iconic=False:focused=False",
+                "rect:iconic=False:focused=False",
+                "mouse_press:(240, 180):left",
+                "mouse_move:(255, 180)",
+                "mouse_release:(255, 180):left",
+            ],
+        ),
+    ],
+)
+def test_interactions_skip_main_window_set_focus_when_owned_popup_is_already_foreground(
+    monkeypatch: pytest.MonkeyPatch,
+    action_label: str,
+    invoke: Any,
+    expected_events: list[str],
+) -> None:
+    hwnd, popup_hwnd = 7001, 7002
+    events: list[str] = []
+    state = {"iconic": False, "focused": False}
+    window = _FakeInteractiveWindow(hwnd, 8800, events, state)
+    mouse = _FakeMouse(events)
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    driver._bound_handle = hwnd
+    driver._set_focus_error = "stale_error"
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_mouse_module", lambda: mouse)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda handle: handle == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _handle: False)
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda _handle: (0, 0, 800, 600))
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: popup_hwnd)
+    monkeypatch.setattr(driver, "_window_process_id", lambda _handle: 8800)
+    monkeypatch.setattr(driver, "_window_owner_handle", {popup_hwnd: hwnd}.__getitem__)
+
+    try:
+        result = invoke(driver)
+        assert result["status"] == "passed", f"{action_label} failed"
+        assert events == expected_events
+        if action_label != "type_text":
+            assert driver._set_focus_error == "not_called"
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize("owner_error", [1400, 0, 5], ids=["invalid-hwnd", "invalid-hwnd-without-error", "other-winerror"])
+def test_ensure_window_foreground_falls_back_to_set_focus_when_popup_disappears_during_precheck(
+    monkeypatch: pytest.MonkeyPatch,
+    owner_error: int,
+) -> None:
+    hwnd, popup = 7001, 7002
+    events: list[str] = []
+    native_error = OSError("GetWindow failed")
+    native_error.winerror = owner_error
+    window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    driver._bound_handle = hwnd
+    observations = iter([popup, hwnd, hwnd])
+    popup_closed = False
+
+    def _get_window(handle: int, command: int) -> int:
+        nonlocal popup_closed
+        assert (handle, command) == (popup, 4)
+        popup_closed = True
+        return 0
+
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda handle: handle == hwnd or (handle == popup and not popup_closed))
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _handle: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: next(observations))
+    monkeypatch.setattr(driver, "_window_process_id", lambda _handle: 8800)
+    monkeypatch.setattr(_pywinauto, "_get_window_api", lambda: _get_window)
+    monkeypatch.setattr(ctypes, "set_last_error", lambda _error: None, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: owner_error, raising=False)
+    monkeypatch.setattr(ctypes, "WinError", lambda _error: native_error, raising=False)
+
+    try:
+        if owner_error == 5:
+            with pytest.raises(OSError, match="GetWindow failed") as exc_info:
+                driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
+            assert exc_info.value is native_error
+            assert events == []
+        else:
+            assert driver.press_key(WindowsPressKeyParams(key="{ENTER}"))["status"] == "passed"
+            assert events == [f"set_focus:{hwnd}:iconic=False", "window_type_keys:{ENTER}:iconic=False:focused=True"]
+    finally:
+        driver.close()
+
+
+def test_press_key_pre_dispatch_failure_after_skipped_focus_reports_set_focus_not_called(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd, competing_hwnd = 7001, 7003
+    events: list[str] = []
+    window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    driver._bound_handle = hwnd
+    driver._set_focus_error = "stale_error"
+    observations = iter([hwnd, competing_hwnd])
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda handle: handle == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _handle: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: next(observations))
+    monkeypatch.setattr(driver, "_window_process_id", {hwnd: 8800, competing_hwnd: 9900}.__getitem__)
+    monkeypatch.setattr(driver, "_process_executable_path", {9900: r"C:\Windows\explorer.exe"}.__getitem__)
+    monkeypatch.setattr(driver, "_window_class_name", {competing_hwnd: "Shell_TrayWnd"}.__getitem__)
+    monkeypatch.setattr(driver, "_window_owner_handle", {competing_hwnd: 0}.__getitem__)
+
+    try:
+        with pytest.raises(RuntimeError, match=r"phase=pre_dispatch.*set_focus_error=not_called"):
+            driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
+        assert events == []
     finally:
         driver.close()
 
@@ -697,7 +867,7 @@ def test_foreground_diagnostic_observes_uia_warning_without_changing_warning_pol
                 assert "private-uia-error" not in message
                 if phase == "pre_dispatch":
                     assert not sleeps
-                    assert events == [f"set_focus:{hwnd}:iconic=False", "child_window:iconic=False:focused=True", "click:left:iconic=False:focused=True"]
+                    assert events == ["child_window:iconic=False:focused=False", "click:left:iconic=False:focused=False"]
         assert [item.category for item in emitted] == ([RuntimeWarning] if warning_action == "always" else [])
     finally:
         driver.close()
@@ -1295,13 +1465,9 @@ def test_pywinauto_driver_point_actions_enforce_bound_window_bounds_and_foregrou
             f"restore:{hwnd}",
             f"set_focus:{hwnd}:iconic=False",
             "mouse_click:(250, 350):left",
-            f"set_focus:{hwnd}:iconic=False",
             "mouse_double_click:(260, 360):left",
-            f"set_focus:{hwnd}:iconic=False",
             "mouse_click:(270, 370):right",
-            f"set_focus:{hwnd}:iconic=False",
             "mouse_move:(280, 380)",
-            f"set_focus:{hwnd}:iconic=False",
             "mouse_scroll:(290, 390):-2",
         ]
 
@@ -1309,7 +1475,7 @@ def test_pywinauto_driver_point_actions_enforce_bound_window_bounds_and_foregrou
         events.clear()
         with pytest.raises(LookupError, match="outside the bound window bounds"):
             driver.click_on(WindowsClickOnParams(point={"x": 500, "y": 350}))
-        assert events == [f"set_focus:{hwnd}:iconic=False"]
+        assert events == []
     finally:
         driver.close()
 

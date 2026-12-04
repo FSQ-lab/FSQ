@@ -1461,6 +1461,9 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         if hwnd is not None:
             if self._is_window_iconic(hwnd):
                 self._restore_window(hwnd)
+            elif self._is_target_foreground_during_activation(hwnd):
+                self._set_focus_error = "not_called"
+                return window, hwnd
         else:
             is_minimized = getattr(window, "is_minimized", None)
             restore = getattr(window, "restore", None)
@@ -1473,19 +1476,22 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             self._wait_for_foreground(hwnd)
         return window, hwnd
 
+    def _is_target_foreground_during_activation(self, hwnd: int) -> bool:
+        # A popup may close between its PID and owner queries. Fall back to activation/retry only during activation.
+        try:
+            return self._is_target_foreground(hwnd)
+        except _PopupWindowDisappearedError:
+            return False
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != _ERROR_INVALID_WINDOW_HANDLE:
+                raise
+            return False
+
     def _wait_for_foreground(self, hwnd: int) -> None:
         self._observed_foreground_hwnd = None
         deadline = time.monotonic() + _FOREGROUND_WAIT_SECONDS
         while time.monotonic() < deadline:
-            # A popup may close between its PID and owner queries. Retry only during activation.
-            try:
-                verified = self._is_target_foreground(hwnd)
-            except _PopupWindowDisappearedError:
-                verified = False
-            except OSError as exc:
-                if getattr(exc, "winerror", None) != _ERROR_INVALID_WINDOW_HANDLE:
-                    raise
-                verified = False
+            verified = self._is_target_foreground_during_activation(hwnd)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break

@@ -17,7 +17,7 @@ Use when `harness.platform` is Web. This skill contains Web-specific stability g
 
 - Use locatorless `assert_text` for literal page-body text and a semantic locator for element text. Text is not an element-interaction locator.
 - Use `assert_visible` or `assert_not_visible` for required presence or absence of page elements.
-- Reserve `assert_with_ai` (`assertWithAI`) strictly for pure visual appearance, custom-canvas, map, or image-content checks that semantic snapshots and `assert_text` do not expose, supplying `assertion`, `surface`, and either `region: {"kind": "image_rect", "rect": ...}` or `full_screen_reason`. Never use it to locate targets, drive coordinates, or override deterministic checks. Interpret tri-state `outcome` (`passed`, `failed`, or `inconclusive` when unverified) truthfully.
+- Reserve `assert_with_ai` (`assertWithAI`) strictly for pure visual appearance, custom-canvas, map, or image-content checks that semantic snapshots and `assert_text` do not expose, supplying `assertion`, `surface`, and either `full_screen_reason` (preferred when automatic Case recording is desired) or `region: {"kind": "image_rect", "rect": ...}` (note that pixel `region` prevents automatic Case recording). Never use it to locate targets, drive coordinates, or override deterministic checks. Interpret tri-state `outcome` (`passed`, `failed`, or `inconclusive` when unverified) truthfully.
 - Use `ui_snapshot` to inspect, locate, or collect context before an assertion.
 
 ## Argument Rules
@@ -71,21 +71,13 @@ Use one payload from the matching semantic action. Do not combine unrelated fiel
 
 Do not use `*example.com/search*` to match a full URL; the single `*` cannot cross the `/` characters in `https://example.com/search`.
 
-### Scoped `assertWithAI`
+### Recordable `assertWithAI` (full page with reason)
 
 ```json
 {
   "assertion": "The preview canvas renders a blue bar chart with three bars.",
   "surface": "custom_canvas",
-  "region": {
-    "kind": "image_rect",
-    "rect": {
-      "left": 100,
-      "top": 120,
-      "right": 640,
-      "bottom": 480
-    }
-  }
+  "full_screen_reason": "Verify the rendered chart appearance without binding to pixel region coordinates so the Case remains recordable."
 }
 ```
 

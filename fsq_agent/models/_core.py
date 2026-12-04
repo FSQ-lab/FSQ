@@ -61,10 +61,8 @@ ANDROID_TARGET_SCHEMA_DESCRIPTION = (
 )
 WEB_LOCATOR_SCHEMA_DESCRIPTION = "Provide one semantic locator using a role and optional name, within scope, or final-result index."
 WINDOWS_TARGET_SCHEMA_DESCRIPTION = "Provide a non-empty locator. The target field is descriptive only and is not used for Windows control lookup."
-WINDOWS_POINTER_TARGET_SCHEMA_DESCRIPTION = (
-    "Provide exactly one of non-empty locator or explicit screen point. Prefer locator for UIA controls and point only for custom-drawn or verified locate coordinates; target is descriptive only."
-)
-MACOS_TARGET_SCHEMA_DESCRIPTION = "Provide target, non-empty locator, or point. Prefer target or locator for UI elements and point only for coordinate-based actions."
+WINDOWS_POINTER_TARGET_SCHEMA_DESCRIPTION = "Provide exactly one of non-empty locator or explicit screen point. Prefer locator for UIA controls and point only for custom-drawn or verified locate coordinates (absolute point coordinates prevent automatic Case recording); target is descriptive only."
+MACOS_TARGET_SCHEMA_DESCRIPTION = "Provide target, non-empty locator, or point. Prefer target or locator for UI elements and point only when no accessibility target exists (absolute point coordinates prevent automatic Case recording)."
 IOS_TARGET_SCHEMA_DESCRIPTION = (
     "Provide target or non-empty locator. A usable explicit locator is authoritative. "
     "A bare target matches trimmed exact label first, then exact name or value only when no label matches; duplicates are errors. "
@@ -265,10 +263,15 @@ class AndroidTapOnParams(_AndroidTargetParams):
 
 
 class AndroidTapAtParams(BaseModel):
-    model_config = ConfigDict(extra="forbid", json_schema_extra={"description": "Tap Android screen coordinates."})
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "description": "Tap Android screen coordinates. Prefer tap_on with a structured locator when an accessibility node exists; absolute point coordinates prevent automatic Case recording."
+        },
+    )
 
-    point: AndroidPoint = Field(description="Android screen point to tap.")
-    reference_screen_size: SkipJsonSchema[AndroidScreenSize | None] = Field(default=None, description="Original screen size for proportional replay of recorded coordinates.")
+    point: AndroidPoint = Field(description="Android screen point to tap. Absolute coordinates prevent automatic Case recording.")
+    reference_screen_size: SkipJsonSchema[AndroidScreenSize | None] = Field(default=None, description="Original screen size for proportional replay of manually authored coordinate Cases.")
 
     def replay_params(self, context: object) -> dict[str, object]:
         return _android_coordinate_replay(self.model_dump(mode="json", exclude_none=True), context)
@@ -302,15 +305,23 @@ class AndroidSwipeParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
-            "description": "Provide exactly one swipe mode: full-screen direction, both start and end points, or target/non-empty locator plus direction. Only element mode accepts percent; replay references are internal point-mode parameters."
+            "description": (
+                "Provide exactly one swipe mode: full-screen direction, target/non-empty locator plus direction, or both start and end points. "
+                "Prefer directional or element-relative swipes; explicit start/end absolute coordinates prevent automatic Case recording. "
+                "Only element mode accepts percent; replay references are internal point-mode parameters."
+            )
         },
     )
 
-    direction: AndroidSwipeDirection | None = Field(default=None, description="Full-screen swipe direction, or element-relative direction when target/locator is supplied.")
+    direction: AndroidSwipeDirection | None = Field(
+        default=None, description="Full-screen swipe direction, or element-relative direction when target/locator is supplied. Preferred for automatic Case recording."
+    )
     target: str | None = Field(default=None, description="Android semantic target for an element-relative swipe. Requires direction.")
     locator: AndroidLocator | None = Field(default=None, description="Non-empty Android locator for an element-relative swipe. Requires direction.")
-    start: AndroidPoint | None = Field(default=None, description="Start point for a coordinate swipe. Requires end; cannot mix with direction or target/locator.")
-    end: AndroidPoint | None = Field(default=None, description="End point for a coordinate swipe. Requires start.")
+    start: AndroidPoint | None = Field(
+        default=None, description="Start point for a coordinate swipe. Requires end; cannot mix with direction or target/locator. Absolute coordinates prevent automatic Case recording."
+    )
+    end: AndroidPoint | None = Field(default=None, description="End point for a coordinate swipe. Requires start. Absolute coordinates prevent automatic Case recording.")
     percent: float | None = Field(
         default=None,
         strict=True,
@@ -577,7 +588,7 @@ class AndroidAssertWithAIParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
-            "description": "Evaluate only an image-space visual assertion. Required assertion and surface; region is image_rect only, or omit it with full_screen_reason. Never locate/drive UI or replace exact accessibility facts."
+            "description": "Evaluate only an image-space visual assertion. Required assertion and surface; omit region and supply full_screen_reason for recordable Cases, or pass an image_rect region (pixel regions prevent automatic Case recording). Never locate/drive UI or replace exact accessibility facts."
         },
     )
 
@@ -796,7 +807,7 @@ class WebAssertWithAIParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
-            "description": "Evaluate only an image-space Web visual assertion. Required assertion and surface; region is image_rect only, or omit it with full_screen_reason. Never locate/drive UI or replace exact accessibility facts."
+            "description": "Evaluate only an image-space Web visual assertion. Required assertion and surface; omit region and supply full_screen_reason for recordable Cases, or pass an image_rect region (pixel regions prevent automatic Case recording). Never locate/drive UI or replace exact accessibility facts."
         },
     )
 
@@ -971,10 +982,15 @@ class WindowsOffset(BaseModel):
 
 
 class WindowsMouseSource(BaseModel):
-    model_config = ConfigDict(extra="forbid", json_schema_extra={"description": "Windows mouse source. Provide exactly one of locator or point."})
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "description": "Windows mouse source. Provide exactly one of locator or point. Prefer locator whenever a UIA control exists; absolute point coordinates prevent automatic Case recording."
+        },
+    )
 
-    locator: WindowsLocator | None = Field(default=None, description="Source Windows control locator.")
-    point: WindowsPoint | None = Field(default=None, description="Source Windows screen point.")
+    locator: WindowsLocator | None = Field(default=None, description="Source Windows control locator. Preferred when a UIA control exists.")
+    point: WindowsPoint | None = Field(default=None, description="Source Windows screen point. Use only when no UIA control exists; absolute coordinates prevent automatic Case recording.")
 
     @model_validator(mode="after")
     def _require_exactly_one_mode(self) -> "WindowsMouseSource":
@@ -986,11 +1002,20 @@ class WindowsMouseSource(BaseModel):
 
 
 class WindowsMouseDestination(BaseModel):
-    model_config = ConfigDict(extra="forbid", json_schema_extra={"description": "Windows mouse destination. Provide exactly one of locator, point, or offset."})
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "description": "Windows mouse destination. Provide exactly one of locator, offset, or point. Prefer locator or relative offset; absolute point coordinates prevent automatic Case recording."
+        },
+    )
 
-    locator: WindowsLocator | None = Field(default=None, description="Destination Windows control locator.")
-    point: WindowsPoint | None = Field(default=None, description="Destination Windows screen point.")
-    offset: WindowsOffset | None = Field(default=None, description="Destination offset relative to the source.")
+    locator: WindowsLocator | None = Field(default=None, description="Destination Windows control locator. Preferred when dropping onto a UIA control.")
+    point: WindowsPoint | None = Field(
+        default=None, description="Destination Windows screen point. Use only as a last resort when neither locator nor relative offset works; absolute coordinates prevent automatic Case recording."
+    )
+    offset: WindowsOffset | None = Field(
+        default=None, description="Destination offset relative to the source (dx, dy in pixels). Preferred for directional or beside-control drags such as reordering tabs or sliders."
+    )
 
     @model_validator(mode="after")
     def _require_exactly_one_mode(self) -> "WindowsMouseDestination":
@@ -1064,11 +1089,16 @@ class WindowsScrollOnParams(_WindowsPointerTargetParams):
 
 
 class WindowsDragToParams(BaseModel):
-    model_config = ConfigDict(extra="forbid", json_schema_extra={"description": "Drag from one Windows source to one destination."})
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "description": "Drag from one Windows source to one destination. Prefer source.locator with destination.locator or relative destination.offset; absolute point coordinates prevent automatic Case recording."
+        },
+    )
 
     target: str = Field(description="Human-readable description of the drag action.")
-    source: WindowsMouseSource = Field(description="Drag source as a locator or screen point.")
-    destination: WindowsMouseDestination = Field(description="Drag destination as a locator, screen point, or relative offset.")
+    source: WindowsMouseSource = Field(description="Drag source as a locator (preferred) or screen point.")
+    destination: WindowsMouseDestination = Field(description="Drag destination as a locator or relative offset (preferred), or screen point as last resort.")
     mouse_button: WindowsMouseButton = Field(default="left", description="Mouse button to hold during the drag.")
 
     @model_validator(mode="after")
@@ -1130,7 +1160,7 @@ class WindowsAssertWithAIParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
-            "description": "Evaluate only an image-space Windows visual assertion. Required assertion and surface; region is image_rect only, or omit it with full_screen_reason. Never locate/drive UI or replace exact accessibility facts."
+            "description": "Evaluate only an image-space Windows visual assertion. Required assertion and surface; omit region and supply full_screen_reason for recordable Cases, or pass an image_rect region (pixel regions prevent automatic Case recording). Never locate/drive UI or replace exact accessibility facts."
         },
     )
 
@@ -1466,10 +1496,15 @@ class MacOSDragEndpoint(_MacOSTargetParams):
 
 
 class MacOSDragToParams(BaseModel):
-    model_config = ConfigDict(extra="forbid", json_schema_extra={"description": "Drag from one macOS source endpoint to one destination endpoint."})
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "description": "Drag from one macOS source endpoint to one destination endpoint. Prefer target or structured locator over explicit point; absolute point coordinates prevent automatic Case recording."
+        },
+    )
 
-    source: MacOSDragEndpoint = Field(description="Drag source expressed as target, locator, or point.")
-    destination: MacOSDragEndpoint = Field(description="Drag destination expressed as target, locator, or point.")
+    source: MacOSDragEndpoint = Field(description="Drag source expressed as target or locator (preferred), or point.")
+    destination: MacOSDragEndpoint = Field(description="Drag destination expressed as target or locator (preferred), or point.")
     duration_ms: int | None = Field(default=None, ge=1, description="Optional drag duration in milliseconds.")
 
 
@@ -1631,7 +1666,7 @@ class MacOSAssertWithAIParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
-            "description": "Evaluate only an image-space macOS visual assertion. Required assertion and surface; region is image_rect only, or omit it with full_screen_reason. Never locate/drive UI or replace exact accessibility facts."
+            "description": "Evaluate only an image-space macOS visual assertion. Required assertion and surface; omit region and supply full_screen_reason for recordable Cases, or pass an image_rect region (pixel regions prevent automatic Case recording). Never locate/drive UI or replace exact accessibility facts."
         },
     )
 
@@ -1766,10 +1801,15 @@ class IOSTapOnParams(_IOSTargetParams):
 
 
 class IOSTapAtParams(BaseModel):
-    model_config = ConfigDict(extra="forbid", json_schema_extra={"description": "Tap iOS logical screen coordinates."})
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "description": "Tap iOS logical screen coordinates. Prefer tap_on with a structured locator when an accessibility node exists; absolute point coordinates prevent automatic Case recording."
+        },
+    )
 
-    point: IOSPoint = Field(description="iOS logical screen point to tap.")
-    reference_screen_size: SkipJsonSchema[IOSScreenSize | None] = Field(default=None, description="Original logical screen size for proportional replay of recorded coordinates.")
+    point: IOSPoint = Field(description="iOS logical screen point to tap. Absolute coordinates prevent automatic Case recording.")
+    reference_screen_size: SkipJsonSchema[IOSScreenSize | None] = Field(default=None, description="Original logical screen size for proportional replay of manually authored coordinate Cases.")
 
     def replay_params(self, context: object) -> dict[str, object]:
         return _android_coordinate_replay(self.model_dump(mode="json", exclude_none=True), context)
@@ -1787,15 +1827,23 @@ class IOSSwipeParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
-            "description": "Provide exactly one swipe mode: full-screen direction, both start and end logical points, or target/non-empty locator plus direction. Only element mode accepts percent; replay references are internal point-mode parameters."
+            "description": (
+                "Provide exactly one swipe mode: full-screen direction, target/non-empty locator plus direction, or both start and end logical points. "
+                "Prefer directional or element-relative swipes; explicit start/end absolute coordinates prevent automatic Case recording. "
+                "Only element mode accepts percent; replay references are internal point-mode parameters."
+            )
         },
     )
 
-    direction: IOSSwipeDirection | None = Field(default=None, description="Full-screen swipe direction, or element-relative direction when target/locator is supplied.")
+    direction: IOSSwipeDirection | None = Field(
+        default=None, description="Full-screen swipe direction, or element-relative direction when target/locator is supplied. Preferred for automatic Case recording."
+    )
     target: str | None = Field(default=None, description="iOS semantic target for an element-relative swipe. Requires direction.")
     locator: IOSLocator | None = Field(default=None, description="Non-empty iOS locator for an element-relative swipe. Requires direction.")
-    start: IOSPoint | None = Field(default=None, description="Start logical point for a coordinate swipe. Requires end; cannot mix with direction or target/locator.")
-    end: IOSPoint | None = Field(default=None, description="End logical point for a coordinate swipe. Requires start.")
+    start: IOSPoint | None = Field(
+        default=None, description="Start logical point for a coordinate swipe. Requires end; cannot mix with direction or target/locator. Absolute coordinates prevent automatic Case recording."
+    )
+    end: IOSPoint | None = Field(default=None, description="End logical point for a coordinate swipe. Requires start. Absolute coordinates prevent automatic Case recording.")
     percent: float | None = Field(
         default=None,
         strict=True,
@@ -2013,7 +2061,7 @@ class IOSAssertWithAIParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
-            "description": "Evaluate only an image-space iOS visual assertion. Required assertion and surface; region is image_rect only, or omit it with full_screen_reason. Never locate/drive UI or replace exact accessibility facts."
+            "description": "Evaluate only an image-space iOS visual assertion. Required assertion and surface; omit region and supply full_screen_reason for recordable Cases, or pass an image_rect region (pixel regions prevent automatic Case recording). Never locate/drive UI or replace exact accessibility facts."
         },
     )
 

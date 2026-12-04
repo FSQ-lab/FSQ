@@ -21,11 +21,12 @@ Use when `harness.platform` is Windows. This skill contains Windows-specific sta
 - Extract `control_type` from the actual `ui_snapshot` output. Do not assume a control type from the displayed text.
 - Prefer `automation_id` when available because it is the most stable. Fall back to `title` + `control_type` when it is not.
 - Pointer actions (`clickOn`, `doubleClickOn`, `rightClickOn`, `hoverOn`, `scrollOn`) accept mutually exclusive `locator` or explicit screen `point: {"x": ..., "y": ...}` within the active bound window (`typeText`, `assertVisible`, and `assertNotVisible` remain `locator`-only; for custom-drawn text inputs, focus with `clickOn(point=...)` then `pressKey`). Always prefer `locator` when a UIA control exists; use `point` only for custom-drawn surfaces without UIA child controls, using a current validated `inspectWithAI(mode="locate")` `pointer_center` or verified `ui_snapshot` container `bounds`, never guessed offsets or raw image coordinates.
+- For `drag_to` (`dragTo`), always prefer `source.locator` paired with `destination.locator` (dropping onto a target control) or relative `destination.offset` (`{"x": dx, "y": dy}`, for directional or beside-control drags such as reordering tabs or dragging sliders). Use `source.point` or `destination.point` only as a last resort when neither `locator` nor relative `offset` can express the drag, because absolute `point` coordinates prevent automatic Case recording.
 ## Verification and Assertion Rules
 
 - Use `assert_visible` for required presence of a control.
 - Use `assert_not_visible` (`assertNotVisible`) to verify that a control is absent or not visible; do not pass `locator.index`, and supply `parent_title`, `parent_control_type`, or `parent_automation_id` when absence must be verified inside a specific container (for example, a toolbar or dialog) rather than the entire window.
-- Reserve `assert_with_ai` (`assertWithAI`) strictly for pure visual appearance, custom-canvas, map, or image-content checks that `ui_snapshot` and `assert_visible`/`assert_not_visible` do not expose, supplying `assertion`, `surface`, and either `region: {"kind": "image_rect", "rect": ...}` or `full_screen_reason`. Never use it to locate controls, guess coordinates, or override deterministic checks. Interpret tri-state `outcome` (`passed`, `failed`, or `inconclusive` when unverified) truthfully.
+- Reserve `assert_with_ai` (`assertWithAI`) strictly for pure visual appearance, custom-canvas, map, or image-content checks that `ui_snapshot` and `assert_visible`/`assert_not_visible` do not expose, supplying `assertion`, `surface`, and either `full_screen_reason` (preferred when automatic Case recording is desired) or `region: {"kind": "image_rect", "rect": ...}` (note that pixel `region` prevents automatic Case recording). Never use it to locate controls, guess coordinates, or override deterministic checks. Interpret tri-state `outcome` (`passed`, `failed`, or `inconclusive` when unverified) truthfully.
 - Use `ui_snapshot` to inspect, locate, or collect context before an assertion. Do not rely on a truncated (`partial`) `ui_snapshot` alone to claim absence.
 
 ## Argument Rules
@@ -91,21 +92,13 @@ Use one payload from the matching semantic action. Do not combine unrelated fiel
 }
 ```
 
-### Scoped `assertWithAI`
+### Recordable `assertWithAI` (full window with reason)
 
 ```json
 {
   "assertion": "The preview pane renders a blue chart without clipping.",
   "surface": "custom_canvas",
-  "region": {
-    "kind": "image_rect",
-    "rect": {
-      "left": 80,
-      "top": 100,
-      "right": 560,
-      "bottom": 420
-    }
-  }
+  "full_screen_reason": "Verify the rendered chart appearance without binding to pixel region coordinates so the Case remains recordable."
 }
 ```
 

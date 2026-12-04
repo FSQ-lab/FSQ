@@ -175,3 +175,24 @@ def test_loaded_mobile_skills_preserve_structured_deliverable_evidence(platform:
     assert "Standalone details are not proof of attachment" in guidance
     assert "explicit attach control" in guidance
     assert "return to the builder" in guidance
+
+
+def test_all_skills_align_with_issue_124_recording_guard() -> None:
+    root = Path(__file__).resolve().parents[1] / "fsq_agent" / "resources" / "skills"
+    loaded = {
+        name: SkillLoader(root).load([SkillConfig(name=name, path=Path(f"{name}.md"), required=True)])[0].instructions
+        for name in ("automation-basics", "windows-harness", "macos-harness", "web-harness", "android-harness", "ios-harness")
+    }
+
+    assert "recording.absolute_coordinates_unsupported" in loaded["automation-basics"]
+    assert "destination.offset" in loaded["windows-harness"]
+    assert "destination.point" in loaded["windows-harness"]
+    assert "automatic Case recording" in loaded["windows-harness"]
+    assert '"full_screen_reason"' in loaded["windows-harness"]
+    assert '"full_screen_reason"' in loaded["macos-harness"]
+    assert '"full_screen_reason"' in loaded["web-harness"]
+    assert "automatic Case recording" in loaded["macos-harness"]
+    assert "automatic Case recording" in loaded["android-harness"]
+    assert "automatic Case recording" in loaded["ios-harness"]
+    assert "internal Strict/Replay recording only" not in loaded["android-harness"]
+    assert "belongs strictly to offline Strict/Replay" not in loaded["ios-harness"]

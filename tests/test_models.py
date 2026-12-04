@@ -207,6 +207,41 @@ def test_capability_parameter_schemas_include_llm_facing_guidance() -> None:
         MacOSLaunchAppParams(environment={"APP_MODE": "test"})
 
 
+def test_coordinate_and_visual_region_schemas_steer_toward_recordable_alternatives() -> None:
+    windows_drag_schema = models.WindowsDragToParams.model_json_schema()
+    assert "automatic Case recording" in windows_drag_schema["description"]
+    assert "destination.offset" in windows_drag_schema["description"]
+    dest_schema = windows_drag_schema["$defs"]["WindowsMouseDestination"]
+    assert "Prefer locator or relative offset" in dest_schema["description"]
+    assert "automatic Case recording" in dest_schema["properties"]["point"]["description"]
+    assert "reordering tabs" in dest_schema["properties"]["offset"]["description"]
+
+    macos_drag_schema = models.MacOSDragToParams.model_json_schema()
+    assert "automatic Case recording" in macos_drag_schema["description"]
+
+    for swipe_model in (AndroidSwipeParams, models.IOSSwipeParams):
+        swipe_schema = swipe_model.model_json_schema()
+        assert "Prefer directional or element-relative swipes" in swipe_schema["description"]
+        assert "automatic Case recording" in swipe_schema["properties"]["start"]["description"]
+        assert "automatic Case recording" in swipe_schema["properties"]["end"]["description"]
+
+    for tap_at_model in (models.AndroidTapAtParams, models.IOSTapAtParams):
+        tap_schema = tap_at_model.model_json_schema()
+        assert "Prefer tap_on" in tap_schema["description"]
+        assert "automatic Case recording" in tap_schema["properties"]["point"]["description"]
+
+    for assert_ai_model in (
+        models.AndroidAssertWithAIParams,
+        models.WebAssertWithAIParams,
+        models.WindowsAssertWithAIParams,
+        models.MacOSAssertWithAIParams,
+        models.IOSAssertWithAIParams,
+    ):
+        assert_schema = assert_ai_model.model_json_schema()
+        assert "full_screen_reason" in assert_schema["description"]
+        assert "automatic Case recording" in assert_schema["description"]
+
+
 @pytest.mark.parametrize(
     "payload",
     [

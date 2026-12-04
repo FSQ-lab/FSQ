@@ -32,7 +32,7 @@ APPLICATIONS = {
 }
 
 
-def build_goal_context(config, *, case_sha256=None, workbook_path=None):
+def build_goal_context(config, *, case_sha256=None, workbook_path=None, retained=False):
     instruction = config["instruction"]
     related = config.get("related_apps")
     if not isinstance(instruction, str) or not instruction.strip():
@@ -42,10 +42,11 @@ def build_goal_context(config, *, case_sha256=None, workbook_path=None):
     names = []
     for app in related:
         key = re.sub(r"[\s-]+", "_", app.strip().lower())
-        if key not in APPLICATIONS:
+        if key not in APPLICATIONS and not retained:
             raise ValueError("Benchmark application has no explicit supported mapping")
-        if APPLICATIONS[key] not in names:
-            names.append(APPLICATIONS[key])
+        name = APPLICATIONS.get(key, app.strip().replace("_", " "))
+        if name not in names:
+            names.append(name)
     if len(names) != 1:
         raise ValueError("Multiple distinct related_apps require an explicit entry-application decision")
     application = names[0]

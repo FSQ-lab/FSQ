@@ -33,9 +33,16 @@ def test_execution_support_is_independent_of_baseline_support(domain):
         reset.reset_contract(domain)
 
 
-def test_unknown_execution_stays_blocked_and_calc_stays_retained_only():
+@pytest.mark.parametrize("domain", ["settings", "file_explorer", "clock", "vlc", "vs_code", "libreoffice_writer", "future_application"])
+def test_retained_admission_has_no_domain_allowlist(domain):
+    reset.require_execution_support(domain, retained=True)
+    with pytest.raises(reset.ResetFailure, match="unsupported_execution_domain"):
+        reset.require_execution_support(domain)
+
+
+def test_calc_stays_retained_only():
     reset.require_execution_support("libreoffice_calc", retained=True)
-    for domain, retained in [("settings", False), ("settings", True), ("libreoffice_calc", False)]:
+    for domain, retained in [("settings", False), ("libreoffice_calc", False)]:
         with pytest.raises(reset.ResetFailure, match="unsupported_execution_domain"):
             reset.require_execution_support(domain, retained=retained)
 

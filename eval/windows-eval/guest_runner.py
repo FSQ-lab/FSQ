@@ -22,15 +22,15 @@ from case_control import cancellation_requested, load_bound_request, register_au
 from case_progress import CaseProgress
 from cli_evidence import project as project_cli
 from fsq_evidence import export_run_evidence
-from goal_context import CHROME_GOAL_POLICY, CHROME_OVERRIDES, build_goal_context
+from goal_context import APPLICATIONS, CHROME_GOAL_POLICY, CHROME_OVERRIDES, build_goal_context
 from guest_readiness import check_guest_readiness
 from launch_context import calc_launch_context, chrome_launch_context
 from native_rules import BlockedRule, NativeEnvironment, case_coverage, evaluate, require_guest
+from process_rules import require_task_owner, required_task_images
 from session_reset import (
     APP_LIFECYCLE,
     DEBUG_MODE,
     HOME,
-    PAINT_SAVE_CASE,
     RESET_MODE,
     AppBaseline,
     GuestProcesses,
@@ -45,6 +45,7 @@ from session_reset import (
     require_execution_support,
     reset_contract,
     reset_os_details,
+    retained_program_files,
 )
 from waa_eval import sha256
 from wsb_driver import fsq_command
@@ -194,7 +195,7 @@ def configure_runtime(spec):
         comtypes.gen.__path__.append(str(cache))
 
 
-def run_case(spec, *, retained=False):
+def run_case(spec, *, retained=False, processes=None):
     require_guest()
     coverage = None
     baseline = {}
@@ -210,12 +211,15 @@ def run_case(spec, *, retained=False):
         config = json.loads(path.read_bytes())
         if spec.get("domain") == "libreoffice_calc" and not retained:
             raise BlockedRule("calc_requires_retained_case")
-        if spec.get("domain") == "microsoft_paint" and (not retained or config["id"] != PAINT_SAVE_CASE):
-            raise BlockedRule("paint_requires_supported_retained_case")
-        coverage = case_coverage(config)
+        if spec.get("domain") == "microsoft_paint" and not retained:
+            raise BlockedRule("paint_requires_retained_case")
+        coverage = case_coverage(config, domain=spec.get("domain"))
         if not coverage["fully_supported"] and not spec.get("diagnose_applications"):
             _record_progress("preparing", "blocked", failure_stage="coverage")
             return {"status": "blocked_rule", "score": None, "errors": coverage["gaps"], "coverage": coverage}
+        cleanup_targets = coverage["process_cleanup_targets"]
+        if cleanup_targets and not spec.get("diagnose_applications"):
+            require_task_owner(processes, cleanup_targets)
         stage = "guest_readiness"
         baseline["guest_readiness"] = check_guest_readiness(EXCHANGE / "guest-readiness.png")
         if spec.get("diagnose_applications"):
@@ -231,7 +235,7 @@ def run_case(spec, *, retained=False):
         if spec.get("domain") == "libreoffice_calc":
             baseline["launch_context"] = calc_launch_context(config, case_sha256=spec["case_sha256"])
             workbook = baseline["launch_context"]["document_path"]
-        context = build_goal_context(config, case_sha256=spec["case_sha256"], **({"workbook_path": workbook} if workbook else {}))
+        context = build_goal_context(config, case_sha256=spec["case_sha256"], retained=retained, **({"workbook_path": workbook} if workbook else {}))
         baseline["goal_context"] = context
         if context["policy"] == CHROME_GOAL_POLICY:
             if spec.get("case_overrides_sha256") and sha256(CHROME_OVERRIDES) != spec["case_overrides_sha256"]:
@@ -250,8 +254,14 @@ def run_case(spec, *, retained=False):
         if reference_assets and sha256(reference_assets / "history_empty.sqlite") != spec["reference_seed_sha256"]:
             raise ValueError("Reference history seed identity mismatch")
         environment = NativeEnvironment(
-            SCRATCH / "cache", assets=Path(r"C:\waa_assets") if spec["has_assets"] else None, allow_downloads=spec["allow_case_downloads"], reference_assets=reference_assets
+            SCRATCH / "cache",
+            assets=Path(r"C:\waa_assets") if spec["has_assets"] else None,
+            allow_downloads=spec["allow_case_downloads"],
+            reference_assets=reference_assets,
+            **({"task_processes": processes} if cleanup_targets else {}),
         )
+        if cleanup_targets:
+            baseline["execution_adaptations"] = environment.execution_adaptations
         _record_progress("preparing", "completed")
         stage = "native_setup"
         _record_progress("setup", "running")
@@ -366,8 +376,8 @@ def run_case(spec, *, retained=False):
 
 def validate_case_entry(entry, domain, *, require_related_apps=True, retained=False):
     task_id = entry["case_id"]
-    if domain == "microsoft_paint" and (not retained or task_id != PAINT_SAVE_CASE):
-        raise ResetFailure("paint_requires_supported_retained_case")
+    if domain == "microsoft_paint" and not retained:
+        raise ResetFailure("paint_requires_retained_case")
     if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,100}", task_id):
         raise ValueError("Unsafe case ID")
     relative = Path(entry["case_relative"])
@@ -381,6 +391,15 @@ def validate_case_entry(entry, domain, *, require_related_apps=True, retained=Fa
     allowed_apps = ([domain], ["edge"]) if domain == "msedge" else ([domain],)
     if retained and domain == "libreoffice_calc":
         allowed_apps = ([domain], ["libreoffice-calc"], ["libreoffice calc"])
+    if retained:
+
+        def application_name(value):
+            key = re.sub(r"[\s-]+", "_", value.strip().lower())
+            return APPLICATIONS.get(key, key)
+
+        related = config.get("related_apps")
+        if isinstance(related, list) and len(related) == 1 and isinstance(related[0], str) and application_name(related[0]) == application_name(domain):
+            allowed_apps = (related,)
     if require_related_apps and config.get("related_apps") not in allowed_apps:
         raise ResetFailure("related_apps_outside_reset_contract")
     return config
@@ -397,7 +416,11 @@ def close_case_processes(result, processes):
     result["application_cleanup"] = "pending"
     result["process_cleanup_after"] = processes.close()
     result["application_cleanup"] = "closed_verified_app_and_helpers"
-    result["debug_state_preserved"] = False
+    preserved = getattr(processes, "preserved_applications", {})
+    if preserved:
+        result["preserved_preexisting_apps"] = list(preserved.values())
+        result["application_cleanup_scope"] = "new_owned_apps_and_helpers"
+    result["debug_state_preserved"] = bool(preserved)
 
 
 def retained_application(domain):
@@ -418,18 +441,15 @@ def retained_application(domain):
                 raise ResetFailure("calculator_registered_application_file_ambiguous")
             primary = actual[0]
         return {"application": domain, **primary, "program_files": files, "source": "retained_guest_live_version_probe"}
-    executable = {
-        "chrome": Path(os.environ["ProgramFiles"]) / "Google" / "Chrome" / "Application" / "chrome.exe",
-        "msedge": Path(os.environ["ProgramFiles(x86)"]) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-        "notepad": Path(os.environ["SystemRoot"]) / "System32" / "notepad.exe",
-    }[domain]
-    version = win32api.GetFileVersionInfo(str(executable), "\\")
-    ms, ls = version["FileVersionMS"], version["FileVersionLS"]
+    files = []
+    for executable in retained_program_files(domain):
+        version = win32api.GetFileVersionInfo(str(executable), "\\")
+        ms, ls = version["FileVersionMS"], version["FileVersionLS"]
+        files.append({"executable": str(executable), "version": f"{ms >> 16}.{ms & 65535}.{ls >> 16}.{ls & 65535}", "exe_sha256": sha256(executable)})
     return {
         "application": domain,
-        "version": f"{ms >> 16}.{ms & 65535}.{ls >> 16}.{ls & 65535}",
-        "executable": str(executable),
-        "exe_sha256": sha256(executable),
+        **files[0],
+        "program_files": files,
         "source": "retained_guest_live_version_probe",
     }
 
@@ -456,10 +476,7 @@ def run_retained_case(spec, exchange, *, case_runner=run_case, processes_factory
     progress.record("preparing", "running")
     try:
         configure_runtime(spec)
-        if spec["domain"] in {"libreoffice_calc", "microsoft_paint"}:
-            validate_case_entry(spec, spec["domain"], retained=True)
-        else:
-            validate_case_entry(spec, spec["domain"])
+        config = validate_case_entry(spec, spec["domain"], retained=True)
         for relative, expected in spec["fsq_sources"].items():
             if sha256(Path(r"C:\fsq_source") / relative) != expected:
                 raise ValueError("FSQ source changed")
@@ -470,11 +487,16 @@ def run_retained_case(spec, exchange, *, case_runner=run_case, processes_factory
             result["calculator_preparation"] = prepare_calculator(spec, exchange)
         processes = processes_factory(spec["domain"])
         applications = [application_probe(spec["domain"])]
+        if getattr(processes, "generic", False) and {row["executable"].casefold() for row in applications[0]["program_files"]} != processes.app_images:
+            raise ResetFailure("retained_application_identity_changed")
         fsq_home = HOME / ".fsq"
         if os.path.lexists(fsq_home):
             checked_tree(fsq_home)
             fsq_home.rename(SCRATCH / "previous-fsq-user-state")
-        result.update(case_runner(spec, **({"retained": True} if spec["domain"] in {"libreoffice_calc", "microsoft_paint"} else {})))
+        options = {"retained": True}
+        if required_task_images(config):
+            options["processes"] = processes
+        result.update(case_runner(spec, **options))
     except Exception as error:
         progress.record(progress.data.get("phase", "preparing"), "failed", failure_stage="retained_case", error_type=type(error).__name__)
         result.update(
@@ -562,10 +584,11 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
     active_entry = None
     original_cwd = Path.cwd()
     terminal = {"sandbox_id": spec["sandbox_id"], "request_id": spec.get("request_id"), "status": "completed", "session_mode": session_mode, "controller_pid": os.getpid()}
+    case_configs = {}
     try:
         # Validate every immutable request before executing ANY task or bootstrap.
         for entry in spec["cases"]:
-            validate_case_entry(entry, spec["domain"], require_related_apps=not spec.get("diagnose_applications"))
+            case_configs[entry["case_id"]] = validate_case_entry(entry, spec["domain"], require_related_apps=not spec.get("diagnose_applications"))
             if entry["sandbox_id"] != spec["sandbox_id"]:
                 raise ValueError("Case Sandbox ID mismatch")
             child = exchange / entry["case_id"]
@@ -639,7 +662,7 @@ def run_app_session(spec, exchange, *, baseline_factory=AppBaseline, processes_f
                 if spec.get("verify_session_reuse"):
                     result.update(verify_reset_probe(spec, entry, baseline, SCRATCH))
                 else:
-                    result.update(case_runner(dict(spec, **entry)))
+                    result.update(case_runner(dict(spec, **entry), **({"processes": processes} if required_task_images(case_configs[entry["case_id"]]) else {})))
                 result["process_cleanup_before"] = stopped_pids
                 stopped = result["status"] in {"blocked_guest", "blocked_fsq", "blocked_reset", "cancelled"}
                 if session_mode == DEBUG_MODE and not spec.get("diagnose_applications") and (result["status"] != "scored" or result.get("score") != 1 or result.get("fsq_exit_code", 0) != 0):

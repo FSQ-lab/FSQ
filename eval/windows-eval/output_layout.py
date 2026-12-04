@@ -45,6 +45,7 @@ RESULT_FIELDS = {
     "launch_context",
     "execution_progress",
     "request_id",
+    "execution_adaptations",
     "calculator_preparation",
 }
 

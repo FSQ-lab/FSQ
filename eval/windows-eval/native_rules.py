@@ -89,13 +89,14 @@ def _items(value):
     return value if isinstance(value, list) else [value]
 
 
-def case_coverage(config):
+def case_coverage(config, *, domain=None):
     """Static implementation coverage, NOT app readiness or a benchmark score."""
     evaluator = config["evaluator"]
     rules = {"setup": [], "result": [], "expected": [], "metric": []}
     gaps = []
     assets = []
     launchers = []
+    paint = domain == "microsoft_paint" or any(re.sub(r"[\s-]+", "_", app.strip().lower()) == "microsoft_paint" for app in config.get("related_apps", []) if isinstance(app, str))
     for step in config.get("config", []) + evaluator.get("postconfig", []):
         kind = step["type"]
         rules["setup"].append(kind)
@@ -108,8 +109,16 @@ def case_coverage(config):
         if kind == "launch":
             launchers.append(step["parameters"]["command"])
         command = step["parameters"].get("command")
+        if paint and kind == "launch" and not process_rules.paint_launch_supported(command):
+            gaps.append({"stage": "setup", "rule": kind, "reason": "paint_launcher_not_supported", "category": "implementation"})
+        if paint and kind in {"execute", "command"} and (step["parameters"].get("shell", False) or process_rules.python_operations_plan(command) is None):
+            gaps.append({"stage": "setup", "rule": kind, "reason": "python_operations_not_supported", "category": "implementation"})
+        if command and re.search(r"\btaskkill\b", str(command), re.IGNORECASE):
+            if kind not in {"execute", "command"} or not (process_rules.chrome_cleanup(command) or (not step["parameters"].get("shell", False) and process_rules.python_operations_plan(command))):
+                gaps.append({"stage": "setup", "rule": kind, "reason": "unverified_taskkill_not_supported", "category": "protocol"})
         if command and re.search(r"\bStop-Process\b.*-Name\b", str(command), re.IGNORECASE):
-            if not process_rules.supported(command):
+            safe_python = kind in {"execute", "command"} and not step["parameters"].get("shell", False) and process_rules.python_operations_plan(command) is not None
+            if not process_rules.supported(command) and not safe_python:
                 gaps.append({"stage": "setup", "rule": kind, "reason": "standalone_Stop-Process_is_not_a_Windows_executable", "category": "environment"})
     for stage in ("result", "expected"):
         for getter in _items(evaluator.get(stage, [])):
@@ -118,6 +127,14 @@ def case_coverage(config):
                 rules[stage].append(kind)
                 if kind not in GETTERS:
                     gaps.append({"stage": stage, "rule": kind, "reason": "not_implemented"})
+                if kind == "vm_command_line":
+                    command = getter.get("command")
+                    if paint and (getter.get("shell", False) or process_rules.python_operations_plan(command) is None):
+                        gaps.append({"stage": stage, "rule": kind, "reason": "python_operations_not_supported", "category": "implementation"})
+                    if re.search(r"\btaskkill\b", str(command), re.IGNORECASE) and not (
+                        process_rules.chrome_cleanup(command) or (not getter.get("shell", False) and process_rules.python_operations_plan(command))
+                    ):
+                        gaps.append({"stage": stage, "rule": kind, "reason": "unverified_taskkill_not_supported", "category": "protocol"})
                 if kind == "cloud_file":
                     for url in _items(getter["path"]):
                         assets.append({"url": url, "cache_key": asset_key(url), "stage": stage})
@@ -150,6 +167,7 @@ def case_coverage(config):
         "guest_launch_commands": launchers,
         "environment_readiness": "not_verified",
         "optional_libraries": optional_requirements(evaluator, config.get("config", [])),
+        "process_cleanup_targets": process_rules.required_task_images(config),
     }
 
 
@@ -258,7 +276,7 @@ def metric(name, actual, expected, options):
 
 
 class NativeEnvironment:
-    def __init__(self, cache: Path, *, home: Path | None = None, assets: Path | None = None, allow_downloads=False, reference_assets=None):
+    def __init__(self, cache: Path, *, home: Path | None = None, assets: Path | None = None, allow_downloads=False, reference_assets=None, task_processes=None):
         self.cache = cache.resolve()
         self.cache.mkdir(parents=True, exist_ok=True)
         self.home = home or Path.home()
@@ -267,6 +285,8 @@ class NativeEnvironment:
         self.action_history = None  # Unknown is NOT an inferred FAIL or DONE.
         self.reference_assets = reference_assets
         self.forwarders = []
+        self.task_processes = task_processes
+        self.execution_adaptations = []
 
     def close(self):
         for forwarder in self.forwarders:
@@ -385,7 +405,25 @@ class NativeEnvironment:
 
     def command(self, command, shell=False):
         require_guest()
-        if isinstance(command, str) and command.strip().casefold() == "taskkill /im chrome.exe /f":
+        plan = process_rules.python_operations_plan(command)
+        if plan is not None and plan.image is not None:
+            if shell:
+                raise BlockedRule("process_cleanup_requires_direct_python", "protocol")
+            process_rules.require_task_owner(self.task_processes, [plan.image])
+            adaptation: dict[str, object] = {"policy": "validated_python_operations_then_verified_pid_cleanup/v1", "target_image": plan.image, "status": "executing"}
+            self.execution_adaptations.append(adaptation)
+            completed = self._run_command(plan.command)
+            adaptation["command_exit_code"] = completed.returncode
+            if completed.returncode == 0:
+                adaptation["status"] = "closing_verified_processes"
+                stopped = self.task_processes.close_application(plan.image)
+                adaptation.update(status="completed", stopped_processes=stopped)
+            else:
+                adaptation["status"] = "command_failed"
+            return completed
+        if plan is not None and not shell:
+            return self._run_command(plan.command)
+        if process_rules.chrome_cleanup(command):
             from session_reset import GuestProcesses
 
             stopped = GuestProcesses("chrome").close()
@@ -394,6 +432,10 @@ class NativeEnvironment:
             raise BlockedRule("unverified_taskkill_not_supported", "protocol")
         if re.search(r"\bStop-Process\b.*-Name\b", str(command), re.IGNORECASE):
             raise BlockedRule("process_name_termination_not_supported")
+        return self._run_command(command, shell)
+
+    def _run_command(self, command, shell=False):
+        require_guest()
         if isinstance(command, str) and not shell:
             command = shlex.split(command)
         if isinstance(command, list):

@@ -321,7 +321,7 @@ def test_retained_case_closes_apps_after_case_evidence_and_keeps_profile(tmp_pat
             return [{"pid": 42, "image": "fixture"}]
 
     def run_case(spec, **kwargs):
-        assert kwargs == ({"retained": True} if domain == "libreoffice_calc" else {})
+        assert kwargs == {"retained": True}
         assert not (home / ".fsq").exists()
         calls.append("execute")
         (exchange / "evidence").write_text("exported before cleanup")

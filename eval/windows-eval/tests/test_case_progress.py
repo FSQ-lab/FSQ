@@ -5,6 +5,7 @@ import json
 from unittest import mock
 
 import pytest
+
 from case_progress import CaseProgress
 
 
@@ -74,14 +75,14 @@ def test_retained_progress_failure_cannot_skip_app_cleanup(tmp_path, monkeypatch
     monkeypatch.setattr(guest_runner, "EXCHANGE", exchange)
     monkeypatch.setattr(guest_runner, "SCRATCH", home)
     monkeypatch.setattr(guest_runner, "configure_runtime", lambda _: None)
-    monkeypatch.setattr(guest_runner, "validate_case_entry", lambda *args, **kwargs: None)
+    monkeypatch.setattr(guest_runner, "validate_case_entry", lambda *args, **kwargs: {})
     monkeypatch.setattr(guest_runner, "require_guest", lambda: None)
     result = guest_runner.run_retained_case(
         spec() | {"domain": "notepad", "fsq_sources": {}},
         exchange,
         processes_factory=lambda _: type("Processes", (), {"close": staticmethod(close)})(),
         application_probe=lambda _: {},
-        case_runner=lambda _: {"status": "scored", "score": 1, "fsq_exit_code": 0},
+        case_runner=lambda _, **kwargs: {"status": "scored", "score": 1, "fsq_exit_code": 0},
     )
     close.assert_called_once_with()
     assert result["status"] == "scored" and result["score"] == 1

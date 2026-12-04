@@ -23,7 +23,6 @@ RESET_MODE = "per_app_explicit_baseline/v1"
 DEBUG_MODE = "per_app_debug_preserve/v1"
 RESTART_MODE = "per_case_sandbox/v1"
 APP_LIFECYCLE = "close_after_case/v1"
-PAINT_SAVE_CASE = "3544ac9a-6aee-4a0b-a203-bc7b59b272b6-WOS"
 
 
 def execution_mode(*, reset=False, restart=False):
@@ -66,7 +65,9 @@ def reset_contract(domain):
 
 
 def require_execution_support(domain, *, retained=False):
-    if domain not in EXECUTION_DOMAINS and not (retained and domain in {"libreoffice_calc", "microsoft_paint"}):
+    if not isinstance(domain, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,100}", domain):
+        raise ResetFailure("invalid_execution_domain")
+    if not retained and domain not in EXECUTION_DOMAINS:
         raise ResetFailure("unsupported_execution_domain:" + domain)
 
 
@@ -195,6 +196,46 @@ def paint_program_files():
     files = _registered_program_files("Microsoft.Paint", "Microsoft.Paint_8wekyb3d8bbwe", {"mspaint.exe"}, "paint")
     if len(files) != 1:
         raise ResetFailure("paint_registered_application_missing_or_ambiguous")
+    return files
+
+
+def retained_program_files(domain):
+    """Resolve installed executable identities, not an execution allowlist."""
+    require_guest()
+    from goal_context import APPLICATIONS
+
+    hints = {
+        "settings": [Path(os.environ["SystemRoot"]) / "ImmersiveControlPanel" / "SystemSettings.exe"],
+        "file_explorer": [Path(os.environ["SystemRoot"]) / "explorer.exe"],
+        "notepad": [Path(os.environ["SystemRoot"]) / "System32" / "notepad.exe"],
+        "chrome": [Path(os.environ["ProgramFiles"]) / "Google" / "Chrome" / "Application" / "chrome.exe"],
+        "msedge": [Path(os.environ["ProgramFiles(x86)"]) / "Microsoft" / "Edge" / "Application" / "msedge.exe"],
+        "libreoffice_writer": [Path(os.environ["ProgramFiles"]) / "LibreOffice" / "program" / name for name in ("swriter.exe", "soffice.exe", "soffice.bin")],
+    }
+    if domain in hints:
+        files = hints[domain]
+    else:
+        from fsq_agent.config import load_windows_application_catalogue
+        from fsq_agent.environments import PlatformRuntimeService
+
+        inventory = PlatformRuntimeService().list_applications(platform="windows", windows_catalogue=load_windows_application_catalogue(), force_refresh=True)
+        if inventory.status != "complete":
+            raise ResetFailure("retained_application_discovery_failed", details={"code": inventory.code})
+
+        def normalized(value):
+            return re.sub(r"[^a-z0-9]", "", value.casefold())
+
+        names = {normalized(domain), normalized(APPLICATIONS.get(domain, domain))}
+        candidates = {
+            candidate.app_path for candidate in inventory.candidates if candidate.app_path is not None and names.intersection(normalized(name) for name in (candidate.label, *candidate.aliases))
+        }
+        if len(candidates) != 1:
+            raise ResetFailure("retained_application_identity_ambiguous" if candidates else "retained_application_not_found", details={"domain": domain})
+        files = list(candidates)
+    for path in files:
+        check_ancestors(path)
+        if not path.is_absolute() or not path.is_file() or path.stat().st_size == 0:
+            raise ResetFailure("retained_application_program_file_missing", details={"path": str(path)})
     return files
 
 
@@ -457,6 +498,7 @@ class GuestProcesses:
         self.calc = domain == "libreoffice_calc"
         self.calculator = domain == "windows_calc"
         self.paint = domain == "microsoft_paint"
+        self.preserved_applications = {}
         self.office_names = {"scalc.exe", "soffice.exe", "soffice.bin", "swriter.exe", "simpress.exe", "sdraw.exe", "sbase.exe", "smath.exe"}
         applications = {
             "notepad": str(Path(os.environ["SystemRoot"]) / "System32" / "notepad.exe").casefold(),
@@ -464,6 +506,18 @@ class GuestProcesses:
             "msedge": str(Path(os.environ["ProgramFiles(x86)"]) / "Microsoft/Edge/Application/msedge.exe").casefold(),
         }
         self.app_images = {applications[domain]} if domain in applications else set()
+        self.generic = not self.app_images and not (self.calc or self.calculator or self.paint)
+        if self.generic:
+            self.since = time.time()
+            files = retained_program_files(domain)
+            if not files:
+                raise ResetFailure("retained_application_not_found", details={"domain": domain})
+            for path in files:
+                path = Path(path)
+                check_ancestors(path)
+                if not path.is_absolute() or not path.is_file() or path.stat().st_size == 0:
+                    raise ResetFailure("retained_application_program_file_missing", details={"path": str(path)})
+                self.app_images.add(str(path).casefold())
         if self.calc:
             self.since = time.time()
             self.app_images = {str(path).casefold() for path in calc_program_files()}
@@ -518,6 +572,9 @@ class GuestProcesses:
                 if process.username().rsplit("\\", 1)[-1].casefold() != "wdagutilityaccount":
                     continue
                 image = process.exe().casefold()
+                if self.generic and image in self.app_images and process.create_time() < self.since:
+                    self.preserved_applications[process.pid] = process_record(process)
+                    continue
                 if (self.calculator or self.paint) and image in self.helper_images and process.create_time() < self.since:
                     raise ResetFailure("preexisting_" + self.fresh_kind + "_or_helpers")
                 if image not in self.app_images | self.other_apps | self.helper_images and process.create_time() >= self.since:
@@ -530,12 +587,20 @@ class GuestProcesses:
                 continue
         return records
 
-    def close(self, *, preserve_apps=False):
+    def close_application(self, image):
+        if image not in {Path(path).name.casefold() for path in self.app_images}:
+            raise ResetFailure("task_application_cleanup_target_unverified")
+        return self.close(application_image=image)
+
+    def close(self, *, preserve_apps=False, application_image=None):
         require_guest()
         stopped = []
 
         def remaining():
-            return [record for record in self.records() if not preserve_apps or record["image"].casefold() not in self.app_images]
+            records = self.records()
+            if application_image is not None:
+                return [record for record in records if record["image"].casefold() in self.app_images and Path(record["image"]).name.casefold() == application_image]
+            return [record for record in records if not preserve_apps or record["image"].casefold() not in self.app_images]
 
         for _ in range(3):
             records = remaining()

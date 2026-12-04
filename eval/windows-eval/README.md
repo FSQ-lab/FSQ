@@ -81,8 +81,18 @@ Quick Test 通过重复的 `--launch-arg=参数` 接收完整 token 列表，包
 | `notepad` / `chrome` / `msedge` | 支持 | 支持 | 支持 |
 | `windows_calc` | 支持 | 支持 | 不支持，明确阻塞 |
 | `libreoffice_calc` | 不支持 | 支持 | 不支持 |
-| `microsoft_paint` | 不支持 | 仅保存 `circle.png` 原 case | 不支持 |
-| 其他 domain | 未适配，明确阻塞 | 未适配，明确阻塞 | 不支持 |
+| `microsoft_paint` | 不支持 | 按规则和任务清理能力检查 | 不支持 |
+| 其他 domain | 未适配，明确阻塞 | 不设 domain 白名单，按实际能力检查 | 不支持 |
+
+retained 单 case 对所有 domain 开放准入，不因应用名而返回
+`unsupported_execution_domain`。执行前仍检查原 case 身份、setup/getter/metric、
+guest 应用安装与唯一可核验的可执行文件、FSQ 发现和窗口绑定能力。
+未知规则、缺失应用、歧义安装或核心不支持的窗口绑定会明确阻塞并保留
+`score=null`；开放准入不等于宣称所有 case 已可执行或评分通过。
+已有的专用应用核验保持不变；其他应用使用安装路径提示或现有 FSQ
+公开应用发现接口获取程序文件，再记录版本和哈希。
+通用应用只清理本次新建、完整路径/创建时间/WDAG 用户逐 PID 核验通过的进程；
+既有应用进程保留并记录在结果中，不终止 Explorer 桌面等既有进程。
 
 `--reset-between-cases` 和 `--verify-session-reuse` 仍要求有限基线契约。
 执行能力不足标记 `blocked_execution`，基线能力不足标记 `blocked_reset`；
@@ -153,16 +163,28 @@ $E = 'C:\Users\toyu\code\FSQ\eval\windows-eval'
 准备器返回 `calculator_install_artifact_required`，不启动原 case、模型或 GUI，
 也不下载、安装或重新注册。该负向验证不代表实际安装已经通过。
 
-### Paint 保存图片单 case
+### Paint retained 能力检查
 
-`microsoft_paint` 仅通过 retained 入口运行
-`3544ac9a-6aee-4a0b-a203-bc7b59b272b6-WOS`。
+`microsoft_paint` 通过 retained 入口运行，case UUID 仅用于源文件/请求身份校验，
+不参与执行准入。新 ID 或重命名 case 与相同行为的既有 case 使用相同检查。
 程序必须来自当前用户注册的 `Microsoft.Paint_8wekyb3d8bbwe` 包，
 核验包清单声明的实际 `mspaint.exe` 路径、版本和哈希；
 已有或身份不明的 Paint/自动化进程会阻塞，不关闭旧窗口。
 只清理本次新建、WDAG 所有、路径和创建时间逐 PID 再核验的进程。
-不加入有限基线恢复契约，也不开放普通批次或其他 Paint case；
-其他两条原 postconfig 包含尚未适配的按名称终止命令，不能借此绕过安全边界。
+不加入有限基线恢复契约，也不开放普通批次。准入检查实际 setup、postconfig、
+getter、metric 的实现情况；未知规则或不支持的命令在模型调用前明确阻塞，
+不以“case ID 未登记”拒绝支持的行为。
+
+Python postconfig 使用有限 AST 能力解析：支持字面量参数的保存快捷键、文本输入、
+Enter/Esc/Tab、等待、截图、截图保存及截图类型打印；可在末尾带一个字面量强制关闭目标。
+原始路径、等待时间、截图变量和目标进程来自 case 数据，不写死输出文件名或整段脚本。
+动态代码、未知导入/语句、shell 或不支持的进程命令会阻塞，不执行原始名称终止。
+若需要清理，必须使用本次 case 已有 process owner，且目标属于该 owner 的受信应用；
+只按已核验的完整路径、创建时间、用户和 PID 终止匹配目标，不影响其他应用或助手，
+不构造新 tracker 接管已有进程。运行时再次核验权限，适配记录保留在
+`execution_adaptations`。静态能力支持不代表应用、可选依赖或真实评分已通过。
+原 getter/metric 仍读取实际输出，画布尺寸规则使用 case 提供的 width/height，
+不根据模型自述、窗口尺寸或状态栏猜分；不修改原 JSON、保存路径、图片内容或评分。
 
 保持原始 `open` 路径、任务及评分规则：将当前画布保存到 Downloads 的 `circle.png`，
 不额外画圆。原评分只检查文件是否存在，不校验图片中是否有圆；
@@ -171,7 +193,13 @@ $E = 'C:\Users\toyu\code\FSQ\eval\windows-eval'
 原 evaluator 实际返回 0；随后进程清理异常，本轮最终状态被标为 blocked，
 不能确认任务进程已停止的 host controller 兜底关闭了 owned Sandbox。
 原始报告保留 `metric_score=0`，但最终 `score=null`，不改写或重跑本次记录。
-Paint 的安全清理实机路径仍未验证通过；核心应用目录的窗口规则不在 eval-only 修改范围。
+该历史轮次未通过清理验证，记录不追改；后续执行以各轮独立的窗口和进程清理证据为准。
+
+画布尺寸 case 的 2026-12-03 实测：FSQ exit 0，原始 UIA 记录显示
+`800 × 600px`，再次打开 Image Properties 后 Width=800、Height=600、Units=Pixels。
+独立评分在读取原 postconfig 应保存的 `CanvasSize.png` 时遇到 FileNotFoundError，
+所以本轮 `scoring_error`、`score=null`，不是 0 分或已通过。
+保留原始保存输入和等待，不补存图片、不重评；逐 PID 清理完成且 Sandbox 保留。
 
 ## 目录说明
 

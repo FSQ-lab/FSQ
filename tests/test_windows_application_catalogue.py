@@ -23,7 +23,7 @@ def record(**updates):
 
 def test_bundled_catalogue_is_loadable_without_installed_apps():
     entries = load_windows_application_catalogue()
-    assert [entry.id for entry in entries] == ["edge", "notepad", "chrome", "edge-beta", "edge-canary", "calculator", "libreoffice-calc", "paint"]
+    assert [entry.id for entry in entries] == ["edge", "notepad", "chrome", "edge-beta", "edge-canary", "calculator", "libreoffice-calc", "paint", "settings"]
     assert len(entries[0].path_candidates) == 2
     assert "ProgramFiles" in entries[0].path_candidates[0]
     assert "ProgramFiles(x86)" in entries[0].path_candidates[1]
@@ -104,6 +104,23 @@ def test_bundled_paint_entry():
     assert entry.window_title_re == ".*(?:Paint|画图).*"
     assert re.match(entry.window_title_re, "Untitled - Paint")
     assert re.match(entry.window_title_re, "无标题 - 画图")
+    assert not re.match(entry.window_title_re, "Untitled - Notepad")
+    assert not re.match(entry.window_title_re, "New Tab - Google Chrome")
+    assert set(entry.model_dump()) == {"id", "name", "description", "path_candidates", "window_title_re"}
+
+
+def test_bundled_settings_entry():
+    entry = next(entry for entry in load_windows_application_catalogue() if entry.id == "settings")
+    assert entry.name == "Windows Settings"
+    assert entry.description.strip()
+    assert "windows" in entry.description.lower()
+    assert "system settings" in entry.description.lower()
+    assert list(entry.path_candidates) == [r"%SystemRoot%\ImmersiveControlPanel\SystemSettings.exe"]
+    assert entry.window_title_re == ".*(?:Settings|设置).*"
+    assert re.match(entry.window_title_re, "Settings")
+    assert re.match(entry.window_title_re, "设置")
+    assert re.match(entry.window_title_re, "Display - Settings")
+    assert re.match(entry.window_title_re, "显示 - 设置")
     assert not re.match(entry.window_title_re, "Untitled - Notepad")
     assert not re.match(entry.window_title_re, "New Tab - Google Chrome")
     assert set(entry.model_dump()) == {"id", "name", "description", "path_candidates", "window_title_re"}

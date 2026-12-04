@@ -56,3 +56,10 @@
     - '%LOCALAPPDATA%\Microsoft\WindowsApps\Microsoft.Paint_8wekyb3d8bbwe\mspaint.exe'
     - '%SystemRoot%\System32\mspaint.exe'
   window_title_re: '.*(?:Paint|画图).*'
+
+- id: settings
+  name: Windows Settings
+  description: Windows system settings for configuring display, devices, network, and other system preferences.
+  path_candidates:
+    - '%SystemRoot%\ImmersiveControlPanel\SystemSettings.exe'
+  window_title_re: '.*(?:Settings|设置).*'

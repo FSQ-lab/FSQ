@@ -734,7 +734,7 @@ def test_interactions_skip_main_window_set_focus_when_owned_popup_is_already_for
         driver.close()
 
 
-@pytest.mark.parametrize("owner_error", [1400, 0], ids=["invalid-hwnd", "invalid-hwnd-without-error"])
+@pytest.mark.parametrize("owner_error", [1400, 0, 5], ids=["invalid-hwnd", "invalid-hwnd-without-error", "other-winerror"])
 def test_ensure_window_foreground_falls_back_to_set_focus_when_popup_disappears_during_precheck(
     monkeypatch: pytest.MonkeyPatch,
     owner_error: int,
@@ -766,8 +766,14 @@ def test_ensure_window_foreground_falls_back_to_set_focus_when_popup_disappears_
     monkeypatch.setattr(ctypes, "WinError", lambda _error: native_error, raising=False)
 
     try:
-        assert driver.press_key(WindowsPressKeyParams(key="{ENTER}"))["status"] == "passed"
-        assert events == [f"set_focus:{hwnd}:iconic=False", "window_type_keys:{ENTER}:iconic=False:focused=True"]
+        if owner_error == 5:
+            with pytest.raises(OSError, match="GetWindow failed") as exc_info:
+                driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
+            assert exc_info.value is native_error
+            assert events == []
+        else:
+            assert driver.press_key(WindowsPressKeyParams(key="{ENTER}"))["status"] == "passed"
+            assert events == [f"set_focus:{hwnd}:iconic=False", "window_type_keys:{ENTER}:iconic=False:focused=True"]
     finally:
         driver.close()
 

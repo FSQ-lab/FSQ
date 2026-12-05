@@ -806,6 +806,89 @@ def test_record_dynamic_windows_locator_and_assertions_still_publish(tmp_path: P
     assert commands[-1] == {"assertElementsOrder": {**order_params, "require_all": True}}
 
 
+def test_record_dynamic_windows_locator_with_anchor_publishes_cleanly(tmp_path: Path) -> None:
+    run_dir = tmp_path / "runs" / "win-anchor-ok"
+    run_dir.mkdir(parents=True)
+    events_path = run_dir / "events.jsonl"
+    task = Task(id="task-1", name="Anchored actions", description="Click and drag anchored areas", planning_reference_kind="goal", planning_reference_text="Anchored actions")
+    result = TaskResult(
+        task_id="task-1",
+        status="success",
+        steps=[],
+        verification=VerificationResult(status="success", summary="ok"),
+        report=ReportArtifact(run_id=run_dir.name, path=run_dir / "report.md"),
+    )
+    output_settings = OutputSettings()
+    output_settings.runs_dir = tmp_path / "runs"
+    settings = Settings(output=output_settings, harness=HarnessSettings(platform="windows"))
+    events = [
+        ("call-1", "right_click_on", "rightClickOn", {"locator": {"automation_id": "ItemsView", "control_type": "List"}, "anchor": {"x": 0.85, "y": 0.9}}),
+        ("call-2", "click_on", "clickOn", {"locator": {"title": "Canvas", "control_type": "Pane"}, "anchor": {"x": 0.25, "y": 0.5}}),
+        (
+            "call-3",
+            "drag_to",
+            "dragTo",
+            {
+                "target": "Drag across canvas",
+                "source": {"locator": {"title": "Canvas", "control_type": "Pane"}, "anchor": {"x": 0.1, "y": 0.2}},
+                "destination": {"locator": {"title": "Canvas", "control_type": "Pane"}, "anchor": {"x": 0.9, "y": 0.8}},
+            },
+        ),
+    ]
+    for call_id, tool_name, alias, params in events:
+        _write_event(
+            events_path,
+            RunEvent(
+                run_id=run_dir.name,
+                task_id="task-1",
+                type="tool_call_started",
+                title="Tool call started",
+                tool_name=tool_name,
+                tool_call_id=call_id,
+                tool_arguments=params,
+                payload={"tool_origin": "platform", "capability_name": tool_name, "replay": {"kind": "fsq_command", "alias": alias}},
+            ),
+        )
+        _write_event(
+            events_path,
+            RunEvent(
+                run_id=run_dir.name,
+                task_id="task-1",
+                type="tool_call_completed",
+                title="Tool call completed",
+                tool_name=tool_name,
+                tool_call_id=call_id,
+                payload={
+                    "tool_origin": "platform",
+                    "capability_name": tool_name,
+                    "replay": {"kind": "fsq_command", "alias": alias},
+                    "status": "passed",
+                    "safe_replay_params": params,
+                },
+            ),
+        )
+    pub_dir = tmp_path / "published"
+    recording = _record_with_service(run_dir=run_dir, task=task, result=result, settings=settings, publication_directory=pub_dir, windows_preset_id="edge")
+    assert recording.status == "recorded"
+    assert recording.warnings == ()
+    assert recording.published_case_path is not None
+    assert recording.published_case_path.is_file()
+    metadata, commands = yaml.safe_load_all(recording.published_case_path.read_text(encoding="utf-8"))
+    assert metadata["schemaVersion"] == "fsq.ai-test/v1"
+    assert commands == [
+        {"rightClickOn": {"locator": {"automation_id": "ItemsView", "control_type": "List"}, "anchor": {"x": 0.85, "y": 0.9}}},
+        {"clickOn": {"locator": {"title": "Canvas", "control_type": "Pane"}, "anchor": {"x": 0.25, "y": 0.5}}},
+        {
+            "dragTo": {
+                "target": "Drag across canvas",
+                "source": {"locator": {"title": "Canvas", "control_type": "Pane"}, "anchor": {"x": 0.1, "y": 0.2}},
+                "destination": {"locator": {"title": "Canvas", "control_type": "Pane"}, "anchor": {"x": 0.9, "y": 0.8}},
+                "mouse_button": "left",
+            }
+        },
+    ]
+
+
 def test_publish_recorded_case_rejects_candidate_containing_absolute_point(tmp_path: Path) -> None:
     from fsq_agent.execution import publish_recorded_case
     from fsq_agent.models import ConfigurationError

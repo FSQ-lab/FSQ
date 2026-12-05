@@ -228,12 +228,13 @@ def test_windows_harness_action_space_returns_catalog_backed_schemas() -> None:
     assert schemas["click_on"].metadata["backend"] == "fake-pywinauto"
     assert schemas["click_on"].metadata["replay"] == {"kind": "fsq_command", "alias": "clickOn"}
     assert "locator" in schemas["click_on"].params_json_schema["properties"]
+    assert "anchor" in schemas["click_on"].params_json_schema["properties"]
     assert "point" in schemas["click_on"].params_json_schema["properties"]
     assert "required" not in schemas["click_on"].params_json_schema
     assert "target" in schemas["click_on"].params_json_schema["properties"]
     assert "locator" in schemas["type_text"].params_json_schema["required"]
     assert "point" not in schemas["type_text"].params_json_schema["properties"]
-    assert "exactly one of non-empty locator or explicit screen point" in schemas["click_on"].params_json_schema["description"]
+    assert "non-empty locator (optionally paired with normalized relative anchor" in schemas["click_on"].params_json_schema["description"]
     assert "descriptive" in schemas["click_on"].params_json_schema["properties"]["target"]["description"]
     assert schemas["sample_color"].fsq_action_name == "sampleColor"
     assert schemas["drag_to"].fsq_action_name == "dragTo"

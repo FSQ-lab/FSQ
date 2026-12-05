@@ -3086,3 +3086,91 @@ async def test_current_budget_query_rejects_nonzero_charge_without_native_dispat
     assert harness.budget_queries == [None]
     assert "write_budget" not in result
     assert result["write_budget_unavailable"] == "invalid_receipt"
+
+
+def test_default_build_harness_enables_visual_ai_and_default_policy_when_evaluator_available(tmp_path, monkeypatch):
+    from fsq_agent.adapters.coding_agent import _runtime as runtime_module
+    from fsq_agent.models import AndroidVisualAssertionPolicy, AssertionBudget, HarnessContext
+
+    executable = tmp_path / "app.exe"
+    executable.touch()
+    settings = Settings(harness={"platform": "windows"})
+    settings.harness.windows.app_path = executable
+    settings.output.runs_dir = tmp_path
+    custom_budget = AssertionBudget(max_image_pixels=4_000_000, max_image_height=2048)
+    settings.harness.windows.visual_assertion_policy = AndroidVisualAssertionPolicy(
+        allow_provider_upload=False,
+        frame_sensitivity="unknown",
+        budget=custom_budget,
+    )
+
+    class Evaluator:
+        def evaluate(self, request, *, cancellation_check=None):
+            raise AssertionError("not called")
+
+        def inspect(self, request, *, cancellation_check=None):
+            raise AssertionError("not called")
+
+        def close(self):
+            pass
+
+    captured: dict[str, object] = {}
+    orig_create = runtime_module.HarnessFactory.create_harness
+
+    def spy_create(self, **kwargs):
+        captured.update(kwargs)
+        return orig_create(self, **kwargs)
+
+    monkeypatch.setattr(runtime_module, "build_ai_assertion_evaluator", lambda _settings: Evaluator())
+    monkeypatch.setattr(runtime_module.HarnessFactory, "create_harness", spy_create)
+
+    runtime = DefaultCodingAgentRuntime(settings, _EmptyToolFactory())
+    harness = runtime._build_harness("run-default-visual")
+    try:
+        assert captured["visual_ai_eligible"] is True
+        resolver = captured["visual_assertion_policy_resolver"]
+        assert callable(resolver)
+        resolved = resolver(HarnessContext(platform="windows"), 1)
+        assert resolved == AndroidVisualAssertionPolicy(
+            allow_provider_upload=True,
+            frame_sensitivity="non_sensitive",
+            budget=custom_budget,
+        )
+        # Shared settings remain unmutated.
+        assert settings.harness.windows.visual_assertion_policy.allow_provider_upload is False
+        assert settings.harness.windows.visual_assertion_policy.frame_sensitivity == "unknown"
+
+        adapter = HarnessToolAdapter(harness, run_id="run-default-visual")
+        assert adapter.eligible_scoped_visual_tools() == ("assert_with_ai", "inspect_with_ai")
+    finally:
+        harness.close()
+
+
+def test_default_build_harness_keeps_visual_ai_disabled_when_evaluator_unavailable(tmp_path, monkeypatch):
+    from fsq_agent.adapters.coding_agent import _runtime as runtime_module
+
+    executable = tmp_path / "app.exe"
+    executable.touch()
+    settings = Settings(harness={"platform": "windows"})
+    settings.harness.windows.app_path = executable
+    settings.output.runs_dir = tmp_path
+
+    captured: dict[str, object] = {}
+    orig_create = runtime_module.HarnessFactory.create_harness
+
+    def spy_create(self, **kwargs):
+        captured.update(kwargs)
+        return orig_create(self, **kwargs)
+
+    monkeypatch.setattr(runtime_module, "build_ai_assertion_evaluator", lambda _settings: None)
+    monkeypatch.setattr(runtime_module.HarnessFactory, "create_harness", spy_create)
+
+    runtime = DefaultCodingAgentRuntime(settings, _EmptyToolFactory())
+    harness = runtime._build_harness("run-no-evaluator")
+    try:
+        assert captured["visual_ai_eligible"] is None
+        assert captured["visual_assertion_policy_resolver"] is None
+        adapter = HarnessToolAdapter(harness, run_id="run-no-evaluator")
+        assert adapter.eligible_scoped_visual_tools() == ()
+    finally:
+        harness.close()

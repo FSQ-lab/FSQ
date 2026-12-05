@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import math
 import re
 from collections.abc import Callable
 from copy import deepcopy
@@ -9,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_serializer, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 StepPhase: TypeAlias = Literal["prepare", "invoke", "settle", "finalize"]
@@ -62,7 +63,12 @@ ANDROID_TARGET_SCHEMA_DESCRIPTION = (
 )
 WEB_LOCATOR_SCHEMA_DESCRIPTION = "Provide one semantic locator using a role and optional name, within scope, or final-result index."
 WINDOWS_TARGET_SCHEMA_DESCRIPTION = "Provide a non-empty locator. The target field is descriptive only and is not used for Windows control lookup."
-WINDOWS_POINTER_TARGET_SCHEMA_DESCRIPTION = "Provide exactly one of non-empty locator or explicit screen point. Prefer locator for UIA controls and point only for custom-drawn or verified locate coordinates (absolute point coordinates prevent automatic Case recording); target is descriptive only."
+WINDOWS_POINTER_TARGET_SCHEMA_DESCRIPTION = (
+    "Provide non-empty locator (optionally paired with normalized relative anchor in 0.0..1.0 for blank areas or relative positions inside containers) "
+    "or explicit screen point (mutually exclusive with locator and anchor). "
+    "Prefer locator, then locator + anchor, and use point only as a last resort for custom-drawn surfaces without UIA controls "
+    "(absolute point coordinates prevent automatic Case recording); target is descriptive only."
+)
 MACOS_TARGET_SCHEMA_DESCRIPTION = "Provide target, non-empty locator, or point. Prefer target or locator for UI elements and point only when no accessibility target exists (absolute point coordinates prevent automatic Case recording)."
 IOS_TARGET_SCHEMA_DESCRIPTION = (
     "Provide target or non-empty locator. A usable explicit locator is authoritative. "
@@ -953,17 +959,46 @@ class WindowsPoint(BaseModel):
     y: int = Field(ge=0, description="Vertical Windows screen coordinate in pixels.")
 
 
+class WindowsAnchor(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "Normalized relative position inside a resolved Windows control rectangle (0.0..1.0 on each axis; 0.0 is left/top, 0.5 is center, 1.0 is right/bottom)."},
+    )
+
+    x: float = Field(ge=0.0, le=1.0, description="Normalized horizontal position inside the control rectangle (0.0 = left edge, 0.5 = center, 1.0 = right edge).")
+    y: float = Field(ge=0.0, le=1.0, description="Normalized vertical position inside the control rectangle (0.0 = top edge, 0.5 = center, 1.0 = bottom edge).")
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _validate_finite_float(cls, value: Any) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("must be a finite number between 0.0 and 1.0")  # noqa: TRY004
+        numeric = float(value)
+        if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
+            raise ValueError("must be a finite number between 0.0 and 1.0")
+        return numeric
+
+
 class _WindowsPointerTargetParams(BaseModel):
     model_config = ConfigDict(extra="forbid", json_schema_extra={"description": WINDOWS_POINTER_TARGET_SCHEMA_DESCRIPTION})
 
-    target: str | None = Field(default=None, description="Human-readable descriptive target. Windows lookup uses locator or point, not this field.")
+    target: str | None = Field(default=None, description="Human-readable descriptive target. Windows lookup uses locator (with optional anchor) or point, not this field.")
     locator: WindowsLocator | None = Field(default=None, description="Windows control locator used for lookup. Mutually exclusive with point.")
-    point: WindowsPoint | None = Field(default=None, description="Explicit Windows screen point in absolute pixels. Mutually exclusive with locator.")
+    anchor: WindowsAnchor | None = Field(
+        default=None,
+        description="Optional normalized relative anchor (x, y in 0.0..1.0) inside the control resolved by locator. Useful for blank areas or relative positions inside containers; requires locator and is mutually exclusive with point.",
+    )
+    point: WindowsPoint | None = Field(
+        default=None,
+        description="Explicit Windows screen point in absolute pixels. Mutually exclusive with locator and anchor; absolute coordinates prevent automatic Case recording.",
+    )
 
     @model_validator(mode="after")
     def _require_locator_or_point(self) -> "_WindowsPointerTargetParams":
         if sum(value is not None for value in (self.locator, self.point)) != 1:
             raise ValueError("requires exactly one of locator or point")
+        if self.anchor is not None and self.locator is None:
+            raise ValueError("anchor requires locator")
         if self.locator is not None and not self.locator.has_value():
             raise ValueError("requires non-empty locator")
         return self
@@ -986,17 +1021,23 @@ class WindowsMouseSource(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
-            "description": "Windows mouse source. Provide exactly one of locator or point. Prefer locator whenever a UIA control exists; absolute point coordinates prevent automatic Case recording."
+            "description": "Windows mouse source. Provide non-empty locator (with optional normalized relative anchor in 0.0..1.0) or explicit point. Prefer locator or locator + anchor whenever a UIA control exists; absolute point coordinates prevent automatic Case recording."
         },
     )
 
     locator: WindowsLocator | None = Field(default=None, description="Source Windows control locator. Preferred when a UIA control exists.")
+    anchor: WindowsAnchor | None = Field(
+        default=None,
+        description="Optional normalized relative anchor (x, y in 0.0..1.0) inside the control resolved by locator. Requires locator and is mutually exclusive with point.",
+    )
     point: WindowsPoint | None = Field(default=None, description="Source Windows screen point. Use only when no UIA control exists; absolute coordinates prevent automatic Case recording.")
 
     @model_validator(mode="after")
     def _require_exactly_one_mode(self) -> "WindowsMouseSource":
         if sum(value is not None for value in (self.locator, self.point)) != 1:
             raise ValueError("requires exactly one of locator or point")
+        if self.anchor is not None and self.locator is None:
+            raise ValueError("anchor requires locator")
         if self.locator is not None and not self.locator.has_value():
             raise ValueError("requires non-empty locator")
         return self
@@ -1006,11 +1047,15 @@ class WindowsMouseDestination(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
-            "description": "Windows mouse destination. Provide exactly one of locator, offset, or point. Prefer locator or relative offset; absolute point coordinates prevent automatic Case recording."
+            "description": "Windows mouse destination. Provide non-empty locator (with optional normalized relative anchor in 0.0..1.0), relative offset, or explicit point. Prefer locator or relative offset (with optional anchor on locator); absolute point coordinates prevent automatic Case recording."
         },
     )
 
     locator: WindowsLocator | None = Field(default=None, description="Destination Windows control locator. Preferred when dropping onto a UIA control.")
+    anchor: WindowsAnchor | None = Field(
+        default=None,
+        description="Optional normalized relative anchor (x, y in 0.0..1.0) inside the control resolved by locator. Requires locator and is mutually exclusive with point and offset.",
+    )
     point: WindowsPoint | None = Field(
         default=None, description="Destination Windows screen point. Use only as a last resort when neither locator nor relative offset works; absolute coordinates prevent automatic Case recording."
     )
@@ -1022,6 +1067,8 @@ class WindowsMouseDestination(BaseModel):
     def _require_exactly_one_mode(self) -> "WindowsMouseDestination":
         if sum(value is not None for value in (self.locator, self.point, self.offset)) != 1:
             raise ValueError("requires exactly one of locator, point, or offset")
+        if self.anchor is not None and self.locator is None:
+            raise ValueError("anchor requires locator")
         if self.locator is not None and not self.locator.has_value():
             raise ValueError("requires non-empty locator")
         return self
@@ -1093,13 +1140,13 @@ class WindowsDragToParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
-            "description": "Drag from one Windows source to one destination. Prefer source.locator with destination.locator or relative destination.offset; absolute point coordinates prevent automatic Case recording."
+            "description": "Drag from one Windows source to one destination. Prefer source.locator (with optional anchor) paired with destination.locator (with optional anchor) or relative destination.offset; absolute point coordinates prevent automatic Case recording."
         },
     )
 
     target: str = Field(description="Human-readable description of the drag action.")
-    source: WindowsMouseSource = Field(description="Drag source as a locator (preferred) or screen point.")
-    destination: WindowsMouseDestination = Field(description="Drag destination as a locator or relative offset (preferred), or screen point as last resort.")
+    source: WindowsMouseSource = Field(description="Drag source as a locator with optional anchor (preferred) or screen point.")
+    destination: WindowsMouseDestination = Field(description="Drag destination as a locator with optional anchor or relative offset (preferred), or screen point as last resort.")
     mouse_button: WindowsMouseButton = Field(default="left", description="Mouse button to hold during the drag.")
 
     @model_validator(mode="after")

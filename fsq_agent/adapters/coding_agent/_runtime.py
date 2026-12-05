@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
 from fsq_agent._capability_bootstrap import build_capability_registry
+from fsq_agent._strict_visual import build_default_visual_assertion_policy_resolver
 from fsq_agent.adapters.coding_agent._harness_tools import _RETRY_FIELD, HarnessToolAdapter, _validated_write_budget
 from fsq_agent.agent import CodingAgentPolicy
 from fsq_agent.agent_engine import (
@@ -1186,11 +1187,15 @@ class DefaultCodingAgentRuntime:
     def _build_harness(self, run_id: str) -> HarnessInterface:
         if self.harness_factory is not None:
             return self.harness_factory(run_id)
+        evaluator = build_ai_assertion_evaluator(self.settings)
+        policy_resolver = build_default_visual_assertion_policy_resolver(self.settings) if evaluator is not None else None
         return HarnessFactory().create_harness(
             platform=self.settings.harness.platform,
             harness_settings=self.settings.harness,
             artifact_store=ArtifactStore(self.settings.output.runs_dir / run_id, secret_values=tuple(self.settings.runtime_secrets.private_values().values())),
-            ai_assertion_evaluator=build_ai_assertion_evaluator(self.settings),
+            ai_assertion_evaluator=evaluator,
+            visual_assertion_policy_resolver=policy_resolver,
+            visual_ai_eligible=True if evaluator is not None else None,
             runtime_secret_settings=self.settings.runtime_secrets,
             app_id=self.settings.harness.android.app_id if self.settings.harness.platform == "android" else None,
             serial=self.settings.harness.android.serial if self.settings.harness.platform == "android" else None,

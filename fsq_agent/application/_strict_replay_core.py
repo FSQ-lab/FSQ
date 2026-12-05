@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fsq_agent._capability_bootstrap import ai_assertion_capability_names, build_capability_registry, steps_require_provider
-from fsq_agent._strict_visual import prepare_strict_visual_evaluator
+from fsq_agent._strict_visual import build_default_visual_assertion_policy_resolver, prepare_strict_visual_evaluator
 from fsq_agent.application._result_summary import _safe_encoded_values
 from fsq_agent.application.contracts import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
 from fsq_agent.case_dsl import FsqCaseLoader, FsqExecutableStepAdapter
@@ -256,12 +256,19 @@ def execute_strict_replay_core(
         metadata = transition_run(run_dir, metadata, "running")
         artifact_store = ArtifactStore(run_dir=run_dir, secret_values=secret_values)
         evaluator = prepare_strict_visual_evaluator(settings, requires_ai_assertion=requires_ai)
+        effective_policy_resolver = (
+            visual_assertion_policy_resolver
+            if visual_assertion_policy_resolver is not None
+            else build_default_visual_assertion_policy_resolver(settings, platform=platform)
+            if evaluator is not None
+            else None
+        )
         harness = HarnessFactory().create_harness(
             platform=platform,
             harness_settings=settings.harness,
             artifact_store=artifact_store,
             ai_assertion_evaluator=evaluator,
-            visual_assertion_policy_resolver=visual_assertion_policy_resolver,
+            visual_assertion_policy_resolver=effective_policy_resolver,
             runtime_secret_settings=settings.runtime_secrets,
             app_id=(settings.harness.android.app_id or case.config.app_id) if platform == "android" else None,
             serial=android_serial,

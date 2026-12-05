@@ -486,3 +486,118 @@ def test_macos_case_test_uses_case_app_id_without_project_override(tmp_path, mon
     result = replay_quick_test(QuickTestReplayRequest(current_directory=tmp_path, case_path=source, user_config_root=tmp_path))
     assert result.status == "success"
     assert captured_bundle_ids == ["com.apple.Calculator"]
+
+
+def test_web_strict_default_resolver_allows_upload_without_prompt_and_preserves_budget(tmp_path, monkeypatch):
+    from test_web_harness import FakeWebDriver
+
+    from fsq_agent import _strict_visual
+    from fsq_agent.models import AIAssertionResult, AndroidVisualAssertionPolicy, AssertionBudget
+
+    browser = tmp_path / "Google Chrome" / "chrome.exe"
+    browser.parent.mkdir()
+    browser.touch(mode=0o700)
+    source = tmp_path / "visual-default.fsq.yaml"
+    source.write_text(
+        "schemaVersion: fsq.ai-test/v1\nname: VisualDefault\nplatform: web\n---\n- assertWithAI:\n    assertion: The page chart is visible\n    surface: custom_canvas\n    full_screen_reason: The chart spans the page\n"
+    )
+    custom_budget = AssertionBudget(max_image_pixels=8_000_000, max_image_height=4096)
+    settings = Settings(harness={"platform": "web"})
+    settings.harness.web.browser_executable_path = browser
+    settings.harness.web.visual_assertion_policy = AndroidVisualAssertionPolicy(
+        allow_provider_upload=False,
+        frame_sensitivity="unknown",
+        budget=custom_budget,
+    )
+    settings.agent_runtime.provider = "openai"
+    settings.agent_runtime.model = "gpt-5"
+    settings.agent_runtime.base_url = "https://api.openai.com/v1/"
+    settings.agent_runtime.api_key = "example-test-credential"
+    settings.workspace.root_dir = tmp_path
+    settings.cases.dir = tmp_path
+    settings.output.runs_dir = tmp_path / ".fsq" / "runs" / "web"
+
+    class Driver(FakeWebDriver):
+        def close(self):
+            self.calls.append(("close", None))
+
+    driver = Driver()
+    evaluations = []
+
+    class Evaluator:
+        def evaluate(self, request, *, cancellation_check=None):
+            evaluations.append(request)
+            return AIAssertionResult(status="passed", outcome="passed", passed=True, explanation="The chart is visible.", capture=request.capture)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(_strict_visual, "build_ai_assertion_evaluator", lambda _settings: Evaluator())
+    monkeypatch.setattr("fsq_agent.core.interfaces.DriverFactory.create_web_driver", lambda *_: driver)
+    monkeypatch.setattr(replay_module, "load_platform_settings", lambda *a, **k: settings)
+    monkeypatch.setattr(core_module, "refresh_provider_settings", lambda settings, *a, **k: settings)
+    monkeypatch.setattr(replay_module, "_resolve_web_channel_and_executable", lambda _: ("chrome", browser))
+
+    # Omitting visual_assertion_policy_resolver uses the default non-sensitive upload-enabled resolver.
+    result = replay_quick_test(QuickTestReplayRequest(current_directory=tmp_path, case_path=source, user_config_root=tmp_path))
+    assert result.status == "success"
+    assert len(evaluations) == 1
+    assert len([entry for entry in driver.calls if entry[0] == "screenshot"]) == 1
+    # Shared settings remain fail-closed for allow_provider_upload / frame_sensitivity while budget is preserved.
+    assert settings.harness.web.visual_assertion_policy.allow_provider_upload is False
+    assert settings.harness.web.visual_assertion_policy.frame_sensitivity == "unknown"
+    assert settings.harness.web.visual_assertion_policy.budget == custom_budget
+
+
+def test_web_strict_explicit_denying_resolver_is_strictly_honored(tmp_path, monkeypatch):
+    from test_web_harness import FakeWebDriver
+
+    from fsq_agent import _strict_visual
+    from fsq_agent.models import AIAssertionResult
+
+    browser = tmp_path / "Google Chrome" / "chrome.exe"
+    browser.parent.mkdir()
+    browser.touch(mode=0o700)
+    source = tmp_path / "visual-deny.fsq.yaml"
+    source.write_text(
+        "schemaVersion: fsq.ai-test/v1\nname: VisualDeny\nplatform: web\n---\n- assertWithAI:\n    assertion: The page chart is visible\n    surface: custom_canvas\n    full_screen_reason: The chart spans the page\n"
+    )
+    settings = Settings(harness={"platform": "web"})
+    settings.harness.web.browser_executable_path = browser
+    settings.agent_runtime.provider = "openai"
+    settings.agent_runtime.model = "gpt-5"
+    settings.agent_runtime.base_url = "https://api.openai.com/v1/"
+    settings.agent_runtime.api_key = "example-test-credential"
+    settings.workspace.root_dir = tmp_path
+    settings.cases.dir = tmp_path
+    settings.output.runs_dir = tmp_path / ".fsq" / "runs" / "web"
+
+    class Driver(FakeWebDriver):
+        def close(self):
+            self.calls.append(("close", None))
+
+    driver = Driver()
+
+    class Evaluator:
+        def evaluate(self, request, *, cancellation_check=None):
+            pytest.fail("Explicitly denied frame must not reach evaluator")
+            return AIAssertionResult(status="passed", outcome="passed", passed=True, explanation="", capture=request.capture)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(_strict_visual, "build_ai_assertion_evaluator", lambda _settings: Evaluator())
+    monkeypatch.setattr("fsq_agent.core.interfaces.DriverFactory.create_web_driver", lambda *_: driver)
+    monkeypatch.setattr(replay_module, "load_platform_settings", lambda *a, **k: settings)
+    monkeypatch.setattr(core_module, "refresh_provider_settings", lambda settings, *a, **k: settings)
+    monkeypatch.setattr(replay_module, "_resolve_web_channel_and_executable", lambda _: ("chrome", browser))
+
+    # Explicit resolver returning None must fail closed with privacy_blocked.
+    result = replay_quick_test(
+        QuickTestReplayRequest(current_directory=tmp_path, case_path=source, user_config_root=tmp_path),
+        visual_assertion_policy_resolver=lambda _ctx, _seq: None,
+    )
+    run = result.execution_result_path.parent
+    assert result.status == "inconclusive"
+    assert not [entry for entry in driver.calls if entry[0] == "screenshot"]
+    assert "privacy_blocked" in (run / "core-report.md").read_text()

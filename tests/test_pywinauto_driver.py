@@ -1841,3 +1841,89 @@ def test_pywinauto_driver_uwp_host_frame_allows_title_fallback_when_explicit_tit
     assert desktop.processes[host_pid]["alive"] is True
     assert settings_win.closed is False
     assert 902 not in desktop.windows
+
+
+def test_pywinauto_driver_anchored_pointer_and_drag_actions(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    state = {"iconic": False, "focused": True}
+    hwnd = 6300
+    window = _FakeInteractiveWindow(hwnd, 9000, events, state)
+    mouse = _FakeMouse(events)
+    driver = PywinautoWindowsDriver(window_title_re=".*AnchorApp")
+    driver._bound_handle = hwnd
+
+    rects: dict[str, SimpleNamespace] = {
+        "Panel": SimpleNamespace(left=100, top=200, right=200, bottom=300),
+        "OnePx": SimpleNamespace(left=150, top=250, right=151, bottom=251),
+        "OutOfBounds": SimpleNamespace(left=480, top=200, right=580, bottom=300),
+        "ZeroArea": SimpleNamespace(left=120, top=220, right=120, bottom=260),
+    }
+
+    class _AnchoredControl:
+        def __init__(self, key: str) -> None:
+            self._key = key
+
+        def rectangle(self) -> SimpleNamespace:
+            return rects[self._key]
+
+    def _resolve_control(kwargs: dict[str, Any]) -> _AnchoredControl:
+        return _AnchoredControl(str(kwargs.get("title") or kwargs.get("automation_id")))
+
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_mouse_module", lambda: mouse)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda candidate: candidate == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda candidate: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: hwnd)
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda candidate: (100, 200, 500, 600) if candidate == hwnd else None)
+    monkeypatch.setattr(driver, "_control_from_kwargs", _resolve_control)
+
+    try:
+        # Anchored click, double-click, right-click, hover, scroll on 100x100 panel at (100, 200)-(200, 300)
+        assert driver.click_on(WindowsClickOnParams(locator={"title": "Panel"}, anchor={"x": 0.0, "y": 0.0}))["status"] == "passed"
+        assert driver.click_on(WindowsClickOnParams(locator={"title": "Panel"}, anchor={"x": 1.0, "y": 1.0}))["status"] == "passed"
+        assert driver.double_click_on(WindowsDoubleClickOnParams(locator={"title": "Panel"}, anchor={"x": 0.25, "y": 0.75}))["status"] == "passed"
+        assert driver.right_click_on(WindowsRightClickOnParams(locator={"title": "Panel"}, anchor={"x": 0.8, "y": 0.9}))["status"] == "passed"
+        assert driver.hover_on(WindowsHoverOnParams(locator={"title": "Panel"}, anchor={"x": 0.5, "y": 0.5}))["status"] == "passed"
+        assert driver.scroll_on(WindowsScrollOnParams(locator={"title": "Panel"}, anchor={"x": 0.3, "y": 0.4}, wheel_dist=-3))["status"] == "passed"
+        # 1px control edge clamping at anchor 0.0 and 1.0
+        assert driver.click_on(WindowsClickOnParams(locator={"title": "OnePx"}, anchor={"x": 0.0, "y": 0.0}))["status"] == "passed"
+        assert driver.click_on(WindowsClickOnParams(locator={"title": "OnePx"}, anchor={"x": 1.0, "y": 1.0}))["status"] == "passed"
+
+        assert events == [
+            "mouse_click:(100, 200):left",
+            "mouse_click:(199, 299):left",
+            "mouse_double_click:(125, 275):left",
+            "mouse_click:(180, 290):right",
+            "mouse_move:(150, 250)",
+            "mouse_scroll:(130, 240):-3",
+            "mouse_click:(150, 250):left",
+            "mouse_click:(150, 250):left",
+        ]
+
+        # Drag with anchored source and anchored destination
+        events.clear()
+        assert (
+            driver.drag_to(
+                WindowsDragToParams(
+                    target="Anchored drag",
+                    source={"locator": {"title": "Panel"}, "anchor": {"x": 0.1, "y": 0.2}},
+                    destination={"locator": {"title": "Panel"}, "anchor": {"x": 0.9, "y": 0.8}},
+                )
+            )["status"]
+            == "passed"
+        )
+        assert events[0] == "mouse_press:(110, 220):left"
+        assert events[-1] == "mouse_release:(190, 280):left"
+
+        # Bound-window guard rejects anchored point outside bound window without dispatching mouse input
+        events.clear()
+        with pytest.raises(LookupError, match="outside the bound window bounds"):
+            driver.click_on(WindowsClickOnParams(locator={"title": "OutOfBounds"}, anchor={"x": 0.9, "y": 0.5}))
+        assert events == []
+
+        # Non-positive control rectangle raises LookupError cleanly
+        with pytest.raises(LookupError, match="non-positive bounds"):
+            driver.right_click_on(WindowsRightClickOnParams(locator={"title": "ZeroArea"}, anchor={"x": 0.5, "y": 0.5}))
+        assert events == []
+    finally:
+        driver.close()

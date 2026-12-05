@@ -39,6 +39,7 @@ from fsq_agent.drivers._tree_compaction import (
 from fsq_agent.models import (
     ConfigurationError,
     SampleColorParams,
+    WindowsAnchor,
     WindowsAssertElementsOrderParams,
     WindowsAssertNotVisibleParams,
     WindowsAssertVisibleParams,
@@ -766,6 +767,15 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 mouse.click(coords=coords, button=button)
             return self._passed()
         control = self._control(params)
+        if params.anchor is not None:
+            coords = self._anchored_control_point(control, params.anchor, hwnd)
+            mouse = self._mouse_module()
+            self._require_foreground(hwnd)
+            if params.double:
+                mouse.double_click(coords=coords, button=button)
+            else:
+                mouse.click(coords=coords, button=button)
+            return self._passed()
         self._require_foreground(hwnd)
         if params.double:
             control.double_click_input(button=button)
@@ -787,6 +797,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             mouse.double_click(coords=coords, button=button)
             return self._passed()
         control = self._control(params)
+        if params.anchor is not None:
+            coords = self._anchored_control_point(control, params.anchor, hwnd)
+            mouse = self._mouse_module()
+            self._require_foreground(hwnd)
+            mouse.double_click(coords=coords, button=button)
+            return self._passed()
         self._require_foreground(hwnd)
         control.double_click_input(button=button)
         return self._passed()
@@ -804,6 +820,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             mouse.click(coords=coords, button="right")
             return self._passed()
         control = self._control(params)
+        if params.anchor is not None:
+            coords = self._anchored_control_point(control, params.anchor, hwnd)
+            mouse = self._mouse_module()
+            self._require_foreground(hwnd)
+            mouse.click(coords=coords, button="right")
+            return self._passed()
         self._require_foreground(hwnd)
         control.click_input(button="right")
         return self._passed()
@@ -843,7 +865,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _hover_on(self, params: WindowsHoverOnParams) -> dict[str, object]:
         hwnd = self._ensure_window_foreground_if_configured()
-        point = self._validated_pointer_point(params.point.x, params.point.y, hwnd) if params.point is not None else self._control_center(self._control(params))
+        if params.point is not None:
+            point = self._validated_pointer_point(params.point.x, params.point.y, hwnd)
+        elif params.anchor is not None:
+            point = self._anchored_control_point(self._control(params), params.anchor, hwnd)
+        else:
+            point = self._control_center(self._control(params))
         mouse = self._mouse_module()
         self._require_foreground(hwnd)
         mouse.move(coords=point)
@@ -855,7 +882,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _scroll_on(self, params: WindowsScrollOnParams) -> dict[str, object]:
         hwnd = self._ensure_window_foreground_if_configured()
-        point = self._validated_pointer_point(params.point.x, params.point.y, hwnd) if params.point is not None else self._control_center(self._control(params))
+        if params.point is not None:
+            point = self._validated_pointer_point(params.point.x, params.point.y, hwnd)
+        elif params.anchor is not None:
+            point = self._anchored_control_point(self._control(params), params.anchor, hwnd)
+        else:
+            point = self._control_center(self._control(params))
         mouse = self._mouse_module()
         self._require_foreground(hwnd)
         mouse.scroll(coords=point, wheel_dist=params.wheel_dist)
@@ -1378,6 +1410,21 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         x, y = midpoint
         return int(x), int(y)
 
+    def _anchored_control_point(self, control: Any, anchor: WindowsAnchor, hwnd: int | None) -> tuple[int, int]:
+        rect = self._element_rectangle(control)
+        if rect is None:
+            raise LookupError("Cannot read Windows control rectangle for anchored pointer action.")
+        left, top, right, bottom = rect["left"], rect["top"], rect["right"], rect["bottom"]
+        width = right - left
+        height = bottom - top
+        if width <= 0 or height <= 0:
+            raise LookupError(f"Windows control has non-positive bounds ({left}, {top}, {right}, {bottom}).")
+        raw_x = round(left + width * anchor.x)
+        raw_y = round(top + height * anchor.y)
+        x = min(max(raw_x, left), right - 1)
+        y = min(max(raw_y, top), bottom - 1)
+        return self._validated_pointer_point(x, y, hwnd)
+
     def _validated_pointer_point(self, x: int, y: int, hwnd: int | None) -> tuple[int, int]:
         if not self._has_window_target():
             return int(x), int(y)
@@ -1417,7 +1464,10 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     def _mouse_source_point(self, params: WindowsDragToParams, *, hwnd: int | None = None) -> tuple[int, int]:
         if params.source.locator is not None:
             locator = params.source.locator.model_dump(mode="python", exclude_none=True)
-            return self._control_center(self._control_from_kwargs(locator))
+            control = self._control_from_kwargs(locator)
+            if params.source.anchor is not None:
+                return self._anchored_control_point(control, params.source.anchor, hwnd)
+            return self._control_center(control)
         point = params.source.point
         if point is None:
             raise ValueError("Windows drag source is missing.")
@@ -1427,7 +1477,10 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         destination = params.destination
         if destination.locator is not None:
             locator = destination.locator.model_dump(mode="python", exclude_none=True)
-            return self._control_center(self._control_from_kwargs(locator))
+            control = self._control_from_kwargs(locator)
+            if destination.anchor is not None:
+                return self._anchored_control_point(control, destination.anchor, hwnd)
+            return self._control_center(control)
         if destination.point is not None:
             return self._validated_pointer_point(destination.point.x, destination.point.y, hwnd)
         offset = destination.offset

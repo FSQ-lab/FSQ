@@ -32,7 +32,7 @@ APPLICATIONS = {
 }
 
 
-def build_goal_context(config, *, case_sha256=None, workbook_path=None, retained=False):
+def build_goal_context(config, *, case_sha256=None, workbook_path=None, launch_urls=None, retained=False):
     instruction = config["instruction"]
     related = config.get("related_apps")
     if not isinstance(instruction, str) or not instruction.strip():
@@ -64,6 +64,17 @@ def build_goal_context(config, *, case_sha256=None, workbook_path=None, retained
         context.update(
             policy="related_apps_and_prepared_workbook_prefix/v1",
             document_path=workbook_path,
+            adapted_instruction=prefix + "\n\n" + instruction,
+            submitted_goal=f"Target application: {application}.\n\n{prefix}\n\n{instruction}",
+        )
+    if launch_urls:
+        if application != "Microsoft Edge" or not isinstance(launch_urls, list) or any(not isinstance(u, str) or not u.strip() for u in launch_urls):
+            raise ValueError("Launch URL context requires Microsoft Edge with nonempty URL strings")
+        joined = ", ".join(launch_urls)
+        prefix = f"The target website to work with in Microsoft Edge is: {joined}."
+        context.update(
+            policy="related_apps_and_launch_url_prefix/v1",
+            launch_urls=list(launch_urls),
             adapted_instruction=prefix + "\n\n" + instruction,
             submitted_goal=f"Target application: {application}.\n\n{prefix}\n\n{instruction}",
         )

@@ -114,7 +114,9 @@ def case_coverage(config, *, domain=None):
         if paint and kind in {"execute", "command"} and (step["parameters"].get("shell", False) or process_rules.python_operations_plan(command) is None):
             gaps.append({"stage": "setup", "rule": kind, "reason": "python_operations_not_supported", "category": "implementation"})
         if command and re.search(r"\btaskkill\b", str(command), re.IGNORECASE):
-            if kind not in {"execute", "command"} or not (process_rules.chrome_cleanup(command) or (not step["parameters"].get("shell", False) and process_rules.python_operations_plan(command))):
+            if kind not in {"execute", "command"} or not (
+                process_rules.browser_cleanup_domain(command) or (not step["parameters"].get("shell", False) and process_rules.python_operations_plan(command))
+            ):
                 gaps.append({"stage": "setup", "rule": kind, "reason": "unverified_taskkill_not_supported", "category": "protocol"})
         if command and re.search(r"\bStop-Process\b.*-Name\b", str(command), re.IGNORECASE):
             safe_python = kind in {"execute", "command"} and not step["parameters"].get("shell", False) and process_rules.python_operations_plan(command) is not None
@@ -132,7 +134,7 @@ def case_coverage(config, *, domain=None):
                     if paint and (getter.get("shell", False) or process_rules.python_operations_plan(command) is None):
                         gaps.append({"stage": stage, "rule": kind, "reason": "python_operations_not_supported", "category": "implementation"})
                     if re.search(r"\btaskkill\b", str(command), re.IGNORECASE) and not (
-                        process_rules.chrome_cleanup(command) or (not getter.get("shell", False) and process_rules.python_operations_plan(command))
+                        process_rules.browser_cleanup_domain(command) or (not getter.get("shell", False) and process_rules.python_operations_plan(command))
                     ):
                         gaps.append({"stage": stage, "rule": kind, "reason": "unverified_taskkill_not_supported", "category": "protocol"})
                 if kind == "cloud_file":
@@ -423,10 +425,11 @@ class NativeEnvironment:
             return completed
         if plan is not None and not shell:
             return self._run_command(plan.command)
-        if process_rules.chrome_cleanup(command):
+        browser_domain = process_rules.browser_cleanup_domain(command)
+        if browser_domain is not None:
             from session_reset import GuestProcesses
 
-            stopped = GuestProcesses("chrome").close()
+            stopped = GuestProcesses(browser_domain).close()
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"verified_process_cleanup": stopped}), stderr="")
         if re.search(r"\btaskkill\b", str(command), re.IGNORECASE):
             raise BlockedRule("unverified_taskkill_not_supported", "protocol")

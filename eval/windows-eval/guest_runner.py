@@ -24,7 +24,7 @@ from cli_evidence import project as project_cli
 from fsq_evidence import export_run_evidence
 from goal_context import APPLICATIONS, CHROME_GOAL_POLICY, CHROME_OVERRIDES, build_goal_context
 from guest_readiness import check_guest_readiness
-from launch_context import calc_launch_context, chrome_launch_context, msedge_launch_context
+from launch_context import calc_launch_context, chrome_launch_context, filter_setup_steps, generic_launch_handoff, msedge_launch_context
 from native_rules import BlockedRule, NativeEnvironment, case_coverage, evaluate, require_guest
 from process_rules import require_task_owner, required_task_images
 from session_reset import (
@@ -232,6 +232,7 @@ def run_case(spec, *, retained=False, processes=None):
             return {**application_diagnostics(inventory, catalogue), **baseline}
         stage = "goal_context"
         workbook = None
+        edge_launch_urls = None
         if spec.get("domain") == "libreoffice_calc":
             baseline["launch_context"] = calc_launch_context(config, case_sha256=spec["case_sha256"])
             workbook = baseline["launch_context"]["document_path"]
@@ -239,7 +240,18 @@ def run_case(spec, *, retained=False, processes=None):
             edge_launch = msedge_launch_context(config, case_sha256=spec["case_sha256"])
             if edge_launch is not None:
                 baseline["launch_context"] = edge_launch
-        context = build_goal_context(config, case_sha256=spec["case_sha256"], retained=retained, **({"workbook_path": workbook} if workbook else {}))
+                edge_launch_urls = edge_launch["launch_urls"] or None
+        elif spec.get("domain") != "chrome":
+            generic_launch, _ = generic_launch_handoff(config, case_sha256=spec["case_sha256"])
+            if generic_launch is not None:
+                baseline["launch_context"] = generic_launch
+        context = build_goal_context(
+            config,
+            case_sha256=spec["case_sha256"],
+            retained=retained,
+            **({"workbook_path": workbook} if workbook else {}),
+            **({"launch_urls": edge_launch_urls} if edge_launch_urls else {}),
+        )
         baseline["goal_context"] = context
         if context["policy"] == CHROME_GOAL_POLICY:
             if spec.get("case_overrides_sha256") and sha256(CHROME_OVERRIDES) != spec["case_overrides_sha256"]:
@@ -273,7 +285,8 @@ def run_case(spec, *, retained=False, processes=None):
             if not Path(workbook).parent.samefile(HOME / "Downloads"):
                 raise BlockedRule("calc_Downloads_alias_mismatch")
             check_ancestors(HOME / "Downloads" / Path(workbook).name)
-        environment.setup(config.get("config", []))
+        setup_steps = filter_setup_steps(spec.get("domain"), config.get("config", []), config=config)
+        environment.setup(setup_steps)
         if workbook:
             prepared = HOME / "Downloads" / Path(workbook).name
             check_ancestors(prepared)

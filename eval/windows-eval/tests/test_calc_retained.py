@@ -253,7 +253,7 @@ def test_actual_calc_case_wires_same_workbook_to_cli_and_preserves_evaluation(tm
         def setup(self, steps):
             assert progress.snapshot()["phase"] == "setup"
             assert progress.snapshot()["phase_status"] == "running"
-            assert steps == config["config"]
+            assert steps == [s for s in config["config"] if s.get("type") not in {"open", "sleep"}]
             if prepared_file:
                 (downloads / Path(DOCUMENT).name).write_bytes(b"prepared workbook")
             events.append("setup")

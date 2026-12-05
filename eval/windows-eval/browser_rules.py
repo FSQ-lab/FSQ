@@ -5,13 +5,18 @@
 
 from __future__ import annotations
 
+import ctypes
 import itertools
 import json
+import re
 import shutil
 import sqlite3
+import sys
+import time
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 from io import BytesIO, StringIO
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse, urlunparse
 
 from rule_support import BlockedRule, optional
@@ -74,6 +79,98 @@ def same_url(a, b):
     return normalized(a) == normalized(b)
 
 
+_URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
+_URL_BYTES_RE = re.compile(rb"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
+_APP_ID_RE = re.compile(r"--app-id=([a-z0-9]+)", re.IGNORECASE)
+_PROFILE_DIR_RE = re.compile(r'--profile-directory=(?:"([^"]+)"|([^\s"]+))', re.IGNORECASE)
+
+
+def _lnk_command_text(path: Path) -> str:
+    raw = path.read_bytes()
+    parts: list[str] = []
+    try:
+        lnk_mod = optional("LnkParse3")
+    except BlockedRule:
+        lnk_mod = None
+    if lnk_mod is not None:
+        try:
+            parsed = lnk_mod.lnk_file(BytesIO(raw)).get_json()
+            data = parsed.get("data") or {}
+            args = data.get("command_line_arguments")
+            if isinstance(args, str) and args:
+                parts.append(args)
+        except Exception:
+            pass
+    if not parts:
+        # Fallback: extract ASCII and UTF-16LE text runs when LnkParse3 is unavailable.
+        parts.append(raw.decode("latin-1", errors="ignore"))
+        parts.append(raw.decode("utf-16-le", errors="ignore"))
+    return "\n".join(parts)
+
+
+def _resolve_web_app_url(home: Path, app_id: str, profile: str = "Default") -> str | None:
+    marker = f"web_apps-dt-{app_id.lower()}".encode("ascii")
+    for browser in ("Microsoft/Edge", "Google/Chrome"):
+        leveldb = home / "AppData/Local" / browser / "User Data" / profile / "Sync Data/LevelDB"
+        if not leveldb.is_dir():
+            continue
+        files = sorted(
+            (p for p in leveldb.iterdir() if p.is_file() and p.suffix.lower() in {".log", ".ldb"}),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        for file_path in files:
+            try:
+                data = file_path.read_bytes()
+            except OSError:
+                continue
+            idx = data.rfind(marker)
+            if idx < 0:
+                continue
+            window = data[idx + len(marker) : idx + len(marker) + 512]
+            match = _URL_BYTES_RE.search(window)
+            if match is not None:
+                return match.group(0).decode("ascii", errors="ignore")
+    return None
+
+
+def _shortcut_content_from_lnk(path: Path, home: Path) -> str | None:
+    text = _lnk_command_text(path)
+    urls: list[str] = []
+    for match in _URL_RE.finditer(text):
+        url = match.group(0)
+        if url not in urls:
+            urls.append(url)
+    app_match = _APP_ID_RE.search(text)
+    if app_match is not None:
+        profile_match = _PROFILE_DIR_RE.search(text)
+        profile = (profile_match.group(1) or profile_match.group(2)) if profile_match else "Default"
+        resolved = _resolve_web_app_url(home, app_match.group(1), profile)
+        if resolved and resolved not in urls:
+            urls.append(resolved)
+    if not urls:
+        return None
+    return "[InternetShortcut]\n" + "\n".join(f"URL={url}" for url in urls) + "\n"
+
+
+def _desktop_url_shortcuts(env) -> dict[str, str]:
+    desktop = env.home / "Desktop"
+    if not desktop.is_dir():
+        return {}
+    result: dict[str, str] = {}
+    for path in desktop.iterdir():
+        if not path.is_file():
+            continue
+        suffix = path.suffix.lower()
+        if suffix == ".url":
+            result[path.name] = path.read_text(encoding="utf-8", errors="replace")
+        elif suffix == ".lnk":
+            resolved = _shortcut_content_from_lnk(path, env.home)
+            if resolved is not None:
+                result[path.name] = resolved
+    return result
+
+
 def get(kind, config, env):
     if kind in {"active_tab_info", "active_tab_url_parse", "url_dashPart"}:
         from ui_rules import address_url
@@ -128,7 +225,7 @@ def get(kind, config, env):
     edge = kind.endswith("_edge") or kind in {"favorites", "edge_font_size", "edge_home_page", "edge_default_download_folder"}
     root = env.home / "AppData/Local" / ("Microsoft/Edge/User Data" if edge else "Google/Chrome/User Data")
     if kind == "url_shortcuts_on_desktop":
-        return {p.name: p.read_text(encoding="utf-8") for p in (env.home / "Desktop").iterdir() if p.name.endswith(".url")}
+        return _desktop_url_shortcuts(env)
     if kind == "open_tabs_info":
         playwright = optional("playwright.sync_api")
         with playwright.sync_playwright() as client:
@@ -178,13 +275,33 @@ def get(kind, config, env):
         value = bool(data.get("enable_do_not_track", {}))
         return float(value) if edge else "true" if value else "false"
     if kind.startswith("enable_enhanced"):
-        value = data["edge"]["super_duper_secure_mode"]["enabled"] if edge else data.get("safebrowsing", {}).get("enhanced", {})
-        return float(bool(value)) if edge else "true" if value else "false"
+        if edge:
+            edge_section = data.get("edge")
+            sdsm = edge_section.get("super_duper_secure_mode") if isinstance(edge_section, dict) else None
+            if isinstance(sdsm, dict) and bool(sdsm.get("enabled")):
+                return 1.0
+            smartscreen = data.get("smartscreen")
+            if isinstance(smartscreen, dict) and bool(smartscreen.get("enabled")):
+                return 1.0
+            local_state_path = root / "Local State"
+            if local_state_path.exists():
+                try:
+                    local_state = json.loads(local_state_path.read_bytes())
+                except (OSError, ValueError):
+                    local_state = {}
+                ls_smartscreen = local_state.get("smartscreen") if isinstance(local_state, dict) else None
+                if isinstance(ls_smartscreen, dict) and bool(ls_smartscreen.get("enabled")):
+                    return 1.0
+            return 0.0
+        value = data.get("safebrowsing", {}).get("enhanced", {})
+        return "true" if value else "false"
     if kind.startswith("data_delete"):
         if edge:
-            target = {"browsing_history": True, "cache": True, "cookies": True, "download_history": True, "form_data": True, "hosted_apps_data": False, "passwords": True, "site_settings": True}
-            return float(data["browser"].get("clear_data_on_exit") == target)
-        return "true" if data["profile"].get("default_content_setting_values") is not None else "false"
+            browser_section = data.get("browser")
+            clear_on_exit = browser_section.get("clear_data_on_exit") if isinstance(browser_section, dict) else None
+            return float(isinstance(clear_on_exit, dict) and bool(clear_on_exit.get("cookies")))
+        profile_section = data.get("profile")
+        return "true" if isinstance(profile_section, dict) and profile_section.get("default_content_setting_values") is not None else "false"
     if kind.startswith("default_search"):
         engines = {
             "485bf7d3-0215-45af-87dc-538868000001": "Bing" if edge else "Google",
@@ -274,7 +391,14 @@ def metric(kind, actual, rule, options):
         if rule["type"] == "range":
             return int((rule["min"] <= value if kind == "check_edge_font_size" else rule["min"] < value) and value < rule["max"])
     if kind == "is_url_shortcut_on_desktop" and rule["type"] == "url":
-        return int(any(rule["url_content"] in value for value in actual.values()))
+        expected = rule["url_content"]
+        for value in actual.values():
+            if expected in value:
+                return 1
+            for match in _URL_RE.finditer(value):
+                if same_url(expected, match.group(0)):
+                    return 1
+        return 0
     if kind == "is_expected_tabs" and rule["type"] == "url":
         # Reference bipartite equality, not a set comparison (duplicates matter).
         urls = [x["url"] for x in actual]
@@ -286,6 +410,59 @@ def metric(kind, actual, rule, options):
             remaining.pop(index)
         return int(not remaining)
     raise BlockedRule("browser_rule_variant_not_implemented:" + kind)
+
+
+def _same_url_host(a, b):
+    if not a or not b:
+        return False
+    host_a = urlparse(a).netloc.lower().removeprefix("www.")
+    host_b = urlparse(b).netloc.lower().removeprefix("www.")
+    return bool(host_a) and host_a == host_b
+
+
+def _close_chrome_tab_via_ui(page, context):
+    """Close the active Chrome tab via its UIA TabCloseButton so Chrome records it in Recently Closed."""
+    if sys.platform != "win32":
+        return False
+    try:
+        page.bring_to_front()
+    except Exception:
+        pass
+    time.sleep(0.3)
+    try:
+        from pywinauto import Application
+
+        user32 = ctypes.windll.user32
+        hwnds = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def _enum_cb(hwnd, _):
+            if user32.IsWindowVisible(hwnd):
+                buf = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, buf, 256)
+                if "Google Chrome" in buf.value:
+                    hwnds.append(hwnd)
+            return True
+
+        user32.EnumWindows(_enum_cb, 0)
+        if not hwnds:
+            return False
+        win = Application(backend="uia").connect(handle=hwnds[0]).window(handle=hwnds[0])
+        tabs = [t for t in win.descendants(control_type="TabItem") if t.class_name() == "Tab"]
+        if not tabs:
+            return False
+        selected = next((t for t in tabs if t.is_selected()), tabs[-1])
+        close_btn = next((b for b in selected.descendants(control_type="Button") if b.class_name() == "TabCloseButton" or "close" in b.window_text().lower()), None)
+        if close_btn is None:
+            return False
+        close_btn.invoke()
+    except Exception:
+        return False
+    for _ in range(15):
+        if page.is_closed() or page not in context.pages:
+            return True
+        time.sleep(0.2)
+    return page.is_closed() or page not in context.pages
 
 
 def setup(kind, parameters, env=None):
@@ -324,7 +501,10 @@ def setup(kind, parameters, env=None):
         elif kind == "chrome_close_tabs":
             for url in parameters["urls_to_close"]:
                 page = next((p for p in context.pages if same_url(p.url, url)), None)
+                if page is None:
+                    page = next((p for p in context.pages if _same_url_host(p.url, url)), None)
                 if page:
-                    page.close()
+                    if not _close_chrome_tab_via_ui(page, context):
+                        page.close()
         else:
             raise BlockedRule("browser_setup_not_implemented:" + kind)

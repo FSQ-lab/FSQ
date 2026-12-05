@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+
 from browser_rules import get as browser_get
 from browser_rules import metric as browser_metric
 from format_rules import chart_projection
@@ -119,6 +120,61 @@ def test_calendar_next_monday_and_first_replacement_only():
     config = {"rules": {"relativeTime": {"from": "next Monday"}, "expected": {"time": "{Year}-{Month0D}-{Day0D} {Year}"}}}
     assert get(config, datetime(2026, 11, 23))["expected"]["time"] == "2026-11-30 {Year}"
     assert config["rules"]["expected"]["time"] == "{Year}-{Month0D}-{Day0D} {Year}"
+
+
+def test_url_shortcuts_on_desktop_accepts_url_and_lnk_shortcuts(tmp_path):
+    target_url = "https://www.mathsisfun.com/games/2048.html"
+    rule = {"type": "url", "url_content": target_url}
+
+    # 1. Classic .url shortcut
+    env_url = NativeEnvironment(tmp_path / "cache_url", home=tmp_path / "home_url")
+    desktop = env_url.home / "Desktop"
+    desktop.mkdir(parents=True)
+    (desktop / "2048.url").write_text(f"[InternetShortcut]\nURL={target_url}\n", encoding="utf-8")
+    actual = browser_get("url_shortcuts_on_desktop", {}, env_url)
+    assert browser_metric("is_url_shortcut_on_desktop", actual, rule, {}) == 1
+
+    # 2. Direct-URL .lnk shortcut (UTF-16LE arguments)
+    env_direct = NativeEnvironment(tmp_path / "cache_direct", home=tmp_path / "home_direct")
+    desktop_direct = env_direct.home / "Desktop"
+    desktop_direct.mkdir(parents=True)
+    (desktop_direct / "2048.lnk").write_bytes(f"--app={target_url}".encode("utf-16-le"))
+    actual_direct = browser_get("url_shortcuts_on_desktop", {}, env_direct)
+    assert browser_metric("is_url_shortcut_on_desktop", actual_direct, rule, {}) == 1
+
+    # 3. Edge Web App .lnk shortcut (--app-id resolved via Sync Data/LevelDB)
+    env_pwa = NativeEnvironment(tmp_path / "cache_pwa", home=tmp_path / "home_pwa")
+    desktop_pwa = env_pwa.home / "Desktop"
+    desktop_pwa.mkdir(parents=True)
+    app_id = "poahllcmmahlafplfhgjomkjmeblpapf"
+    (desktop_pwa / "Play Puzzle Game 2048.lnk").write_bytes(f"--profile-directory=Default --app-id={app_id}".encode("utf-16-le"))
+    leveldb = env_pwa.home / "AppData/Local/Microsoft/Edge/User Data/Default/Sync Data/LevelDB"
+    leveldb.mkdir(parents=True)
+    (leveldb / "000003.log").write_bytes(b"\x00web_apps-dt-" + app_id.encode("ascii") + b"\x12\x2a" + target_url.encode("ascii") + b"\x1a\x16Play Puzzle Game 2048")
+    actual_pwa = browser_get("url_shortcuts_on_desktop", {}, env_pwa)
+    assert browser_metric("is_url_shortcut_on_desktop", actual_pwa, rule, {}) == 1
+
+    # 4. Unrelated .lnk does not falsely match
+    env_none = NativeEnvironment(tmp_path / "cache_none", home=tmp_path / "home_none")
+    desktop_none = env_none.home / "Desktop"
+    desktop_none.mkdir(parents=True)
+    (desktop_none / "Microsoft Edge.lnk").write_bytes(b"msedge.exe\x00")
+    actual_none = browser_get("url_shortcuts_on_desktop", {}, env_none)
+    assert browser_metric("is_url_shortcut_on_desktop", actual_none, rule, {}) == 0
+
+
+def test_msedge_postconfig_taskkill_maps_to_verified_browser_cleanup():
+    import process_rules
+    from native_rules import case_coverage
+
+    assert process_rules.browser_cleanup_domain("taskkill /IM msedge.exe /F") == "msedge"
+    assert process_rules.browser_cleanup_domain("taskkill /IM chrome.exe /F") == "chrome"
+    assert process_rules.browser_cleanup_domain("taskkill /IM notepad.exe /F") is None
+
+    case_path = Path(__file__).resolve().parents[1] / "waa_cases/evaluation_examples_windows/examples/msedge/1c9d2c6c-ae4b-4359-9a93-9d3c42f48417-wos.json"
+    coverage = case_coverage(json.loads(case_path.read_text(encoding="utf-8")), domain="msedge")
+    assert coverage["fully_supported"] is True
+    assert coverage["gaps"] == []
 
 
 def test_url_query_and_dash_projection_use_native_UIA_facts(monkeypatch):
@@ -254,3 +310,59 @@ def test_edge_default_search_engine_supports_legacy_and_modern_preferences(tmp_p
     root.mkdir(parents=True)
     (root / "Preferences").write_text(json.dumps(preferences), encoding="utf-8")
     assert browser_get("default_search_engine_from_edge", {}, env) == expected
+
+
+@pytest.mark.parametrize(
+    ("preferences", "local_state", "expected"),
+    [
+        ({}, None, 0.0),
+        ({"edge": {}}, None, 0.0),
+        ({"edge": {"super_duper_secure_mode": {}}}, None, 0.0),
+        ({"edge": {"super_duper_secure_mode": {"enabled": False}}}, {"smartscreen": {"enabled": False}}, 0.0),
+        ({"edge": {"super_duper_secure_mode": {"enabled": True}}}, None, 1.0),
+        ({"smartscreen": {"enabled": True}}, None, 1.0),
+        ({}, {"smartscreen": {"enabled": True}}, 1.0),
+    ],
+)
+def test_edge_enhanced_safety_browsing_handles_missing_keys_and_smartscreen(tmp_path, preferences, local_state, expected):
+    env = NativeEnvironment(tmp_path / "cache", home=tmp_path / "home")
+    user_data = env.home / "AppData/Local/Microsoft/Edge/User Data"
+    root = user_data / "Default"
+    root.mkdir(parents=True)
+    (root / "Preferences").write_text(json.dumps(preferences), encoding="utf-8")
+    if local_state is not None:
+        (user_data / "Local State").write_text(json.dumps(local_state), encoding="utf-8")
+    assert browser_get("enable_enhanced_safety_browsing_from_edge", {}, env) == expected
+
+
+@pytest.mark.parametrize(
+    ("preferences", "expected"),
+    [
+        ({}, 0.0),
+        ({"browser": {"clear_data_on_exit": {"cookies": False, "hosted_apps_data": False}}}, 0.0),
+        ({"browser": {"clear_data_on_exit": {"cookies": True, "hosted_apps_data": False}}}, 1.0),
+        (
+            {
+                "browser": {
+                    "clear_data_on_exit": {
+                        "browsing_history": True,
+                        "cache": True,
+                        "cookies": True,
+                        "download_history": True,
+                        "form_data": True,
+                        "hosted_apps_data": False,
+                        "passwords": True,
+                        "site_settings": True,
+                    }
+                }
+            },
+            1.0,
+        ),
+    ],
+)
+def test_edge_data_delete_accepts_cookies_and_full_clear_on_exit(tmp_path, preferences, expected):
+    env = NativeEnvironment(tmp_path / "cache", home=tmp_path / "home")
+    root = env.home / "AppData/Local/Microsoft/Edge/User Data/Default"
+    root.mkdir(parents=True)
+    (root / "Preferences").write_text(json.dumps(preferences), encoding="utf-8")
+    assert browser_get("data_delete_automacally_from_edge", {}, env) == expected

@@ -22,8 +22,20 @@ class PythonOperationsPlan:
     image: str | None
 
 
+_BROWSER_CLEANUP_DOMAINS = {
+    "taskkill /im chrome.exe /f": "chrome",
+    "taskkill /im msedge.exe /f": "msedge",
+}
+
+
+def browser_cleanup_domain(command):
+    if not isinstance(command, str):
+        return None
+    return _BROWSER_CLEANUP_DOMAINS.get(command.strip().casefold())
+
+
 def chrome_cleanup(command):
-    return isinstance(command, str) and command.strip().casefold() == "taskkill /im chrome.exe /f"
+    return browser_cleanup_domain(command) == "chrome"
 
 
 def _literal_arguments(call):

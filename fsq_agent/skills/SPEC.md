@@ -39,7 +39,7 @@ Invalid or missing required skill files raise `FsqAgentError` subclasses from `m
 
 Shared skill guidance belongs in `automation-basics.md`.
 
-Shared automation guidance applies the Agent contract for same-view action cadence, scoped search, delegated choices, observed relative-period grounding, and independent deliverables. Platform skills preserve required snapshots at view changes and ambiguity or failure, and goal-required assertions and final readback.
+Shared automation guidance applies the Agent contract for same-view action cadence, bounded locator recovery, grouped multi-app work, contextual evidence, delegated choices, observed relative-period grounding, and independent deliverables. Platform skills preserve fresh observations for view changes, stale or insufficient evidence, and unknown mutation outcomes, as well as goal-required assertions and final readback.
 
 Shared and mobile guidance covers verified-zero aggregation, time reserved for persistent deliverables, relevant segmented tabs, and first-attempt unique structured locators. Dedicated form fields are not merged into a generic field; single-body editors still accept structured prose. Economical multi-record entry and duplicate inspection preserve write reserves and require positive identity evidence before deletion. Video sampling reconciles exact text across stable segments under the existing privacy rules; route-builder selections require observed attachment to the current route.
 
@@ -76,6 +76,8 @@ iOS runs should configure `ios-harness.md` alongside shared automation guidance.
 The iOS harness skill instructs agents never to use `xpath` predicates on `@visible` or `@accessible`: WDA can perform slow per-element accessibility IPC across the tree to evaluate them. Agents prefer `accessibility_id`/`name`, exact `label`, `value` with `element_type`, or XCUITest predicate or class-chain locators. This guidance does not change the supported locator schema.
 
 The iOS harness skill describes `ui_snapshot` XML as the sole hierarchy, the 160-character text limit, and how to interpret `compaction.offscreen_nodes_omitted` as partial coverage rather than proof of absence. It distinguishes scrolling and observing again from an explicit `include_offscreen: true` inspection of the currently materialized tree.
+
+The iOS harness skill uses existing bounded ambiguity candidates as refinement hints, not as a complete match list or permission to select the first result. It distinguishes action-condition timeouts from definitive absence and directs recovery by observed target state and request acceptance instead of blind replay.
 
 Additional platform skills must be separate platform-specific Markdown bundles instead of expanding existing platform skill files with unrelated platform rules.
 

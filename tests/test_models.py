@@ -539,3 +539,92 @@ def test_android_swipe_duration_boundaries_and_nullable_point_fraction(duration:
     params = AndroidSwipeParams(start={"x": 1, "y": 2}, end={"x": 3, "y": 4}, percent=None, duration=duration)
     assert params.duration == duration
     assert params.percent is None
+
+
+@pytest.mark.parametrize("x, y", [(0, 0), (0.0, 0.0), (0.5, 0.5), (1, 1), (1.0, 1.0), (0.25, 0.875)])
+def test_windows_anchor_accepts_valid_normalized_bounds(x: float, y: float) -> None:
+    anchor = models.WindowsAnchor(x=x, y=y)
+    assert anchor.x == float(x)
+    assert anchor.y == float(y)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"x": True, "y": 0.5},
+        {"x": 0.5, "y": False},
+        {"x": "0.5", "y": 0.5},
+        {"x": float("nan"), "y": 0.5},
+        {"x": float("inf"), "y": 0.5},
+        {"x": float("-inf"), "y": 0.5},
+        {"x": -0.01, "y": 0.5},
+        {"x": 1.01, "y": 0.5},
+        {"x": 0.5, "y": -0.001},
+        {"x": 0.5, "y": 1.001},
+        {"x": 0.5, "y": 0.5, "extra": 1},
+    ],
+)
+def test_windows_anchor_rejects_invalid_values(payload: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        models.WindowsAnchor.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "model_cls, extra",
+    [
+        (WindowsClickOnParams, {}),
+        (models.WindowsDoubleClickOnParams, {}),
+        (models.WindowsRightClickOnParams, {}),
+        (models.WindowsHoverOnParams, {}),
+        (models.WindowsScrollOnParams, {"wheel_dist": -3}),
+    ],
+)
+def test_windows_pointer_models_anchor_validation(model_cls: type[object], extra: dict[str, object]) -> None:
+    valid = model_cls.model_validate({"locator": {"automation_id": "Canvas"}, "anchor": {"x": 0.25, "y": 0.75}, **extra})
+    assert valid.anchor == models.WindowsAnchor(x=0.25, y=0.75)
+
+    # anchor requires locator
+    with pytest.raises(ValidationError):
+        model_cls.model_validate({"anchor": {"x": 0.5, "y": 0.5}, **extra})
+
+    # anchor is mutually exclusive with point
+    with pytest.raises(ValidationError):
+        model_cls.model_validate({"point": {"x": 100, "y": 200}, "anchor": {"x": 0.5, "y": 0.5}, **extra})
+
+    # locator + point + anchor is rejected
+    with pytest.raises(ValidationError):
+        model_cls.model_validate({"locator": {"title": "Box"}, "point": {"x": 100, "y": 200}, "anchor": {"x": 0.5, "y": 0.5}, **extra})
+
+
+def test_windows_drag_source_and_destination_anchor_validation() -> None:
+    params = models.WindowsDragToParams.model_validate(
+        {
+            "target": "Drag between anchored containers",
+            "source": {"locator": {"automation_id": "ListA"}, "anchor": {"x": 0.1, "y": 0.2}},
+            "destination": {"locator": {"automation_id": "ListB"}, "anchor": {"x": 0.9, "y": 0.8}},
+        }
+    )
+    assert params.source.anchor == models.WindowsAnchor(x=0.1, y=0.2)
+    assert params.destination.anchor == models.WindowsAnchor(x=0.9, y=0.8)
+
+    # source.anchor alone or with point rejected
+    with pytest.raises(ValidationError):
+        models.WindowsMouseSource.model_validate({"anchor": {"x": 0.5, "y": 0.5}})
+    with pytest.raises(ValidationError):
+        models.WindowsMouseSource.model_validate({"point": {"x": 10, "y": 20}, "anchor": {"x": 0.5, "y": 0.5}})
+
+    # destination.anchor alone, with point, or with offset rejected
+    with pytest.raises(ValidationError):
+        models.WindowsMouseDestination.model_validate({"anchor": {"x": 0.5, "y": 0.5}})
+    with pytest.raises(ValidationError):
+        models.WindowsMouseDestination.model_validate({"point": {"x": 10, "y": 20}, "anchor": {"x": 0.5, "y": 0.5}})
+    with pytest.raises(ValidationError):
+        models.WindowsMouseDestination.model_validate({"offset": {"x": 20, "y": 0}, "anchor": {"x": 0.5, "y": 0.5}})
+
+    # Schema descriptions steer toward locator + anchor over point
+    click_schema = WindowsClickOnParams.model_json_schema()
+    assert "anchor" in click_schema["properties"]
+    assert "automatic Case recording" in click_schema["properties"]["point"]["description"]
+    drag_schema = models.WindowsDragToParams.model_json_schema()
+    assert "anchor" in drag_schema["$defs"]["WindowsMouseSource"]["properties"]
+    assert "anchor" in drag_schema["$defs"]["WindowsMouseDestination"]["properties"]

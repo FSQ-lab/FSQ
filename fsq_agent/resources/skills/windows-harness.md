@@ -20,8 +20,11 @@ Use when `harness.platform` is Windows. This skill contains Windows-specific sta
 - `title` matches the control name; `control_type` is the UIA control type (for example `Button`, `Edit`, `Document`, `Tab`); `automation_id` is the stable UIA automation id; `class_name` is the native class.
 - Extract `control_type` from the actual `ui_snapshot` output. Do not assume a control type from the displayed text.
 - Prefer `automation_id` when available because it is the most stable. Fall back to `title` + `control_type` when it is not.
-- Pointer actions (`clickOn`, `doubleClickOn`, `rightClickOn`, `hoverOn`, `scrollOn`) accept mutually exclusive `locator` or explicit screen `point: {"x": ..., "y": ...}` within the active bound window (`typeText`, `assertVisible`, and `assertNotVisible` remain `locator`-only; for custom-drawn text inputs, focus with `clickOn(point=...)` then `pressKey`). Always prefer `locator` when a UIA control exists; use `point` only for custom-drawn surfaces without UIA child controls, using a current validated `inspectWithAI(mode="locate")` `pointer_center` or verified `ui_snapshot` container `bounds`, never guessed offsets or raw image coordinates.
-- For `drag_to` (`dragTo`), always prefer `source.locator` paired with `destination.locator` (dropping onto a target control) or relative `destination.offset` (`{"x": dx, "y": dy}`, for directional or beside-control drags such as reordering tabs or dragging sliders). Use `source.point` or `destination.point` only as a last resort when neither `locator` nor relative `offset` can express the drag, because absolute `point` coordinates prevent automatic Case recording.
+- Pointer actions (`clickOn`, `doubleClickOn`, `rightClickOn`, `hoverOn`, `scrollOn`) follow a 3-tier targeting priority (`typeText`, `assertVisible`, and `assertNotVisible` remain `locator`-only; for custom-drawn text inputs, focus with `clickOn` then `pressKey`):
+  1. `locator` alone when a target UIA control exists.
+  2. `locator` + normalized relative `anchor: {"x": 0.0..1.0, "y": 0.0..1.0}` for blank areas or relative positions inside a resolved container control (for example, right-clicking blank space in a list/canvas or clicking a relative spot inside a pane); `anchor` requires `locator`, is mutually exclusive with `point`, and remains recordable in `.fsq.yaml`.
+  3. Explicit screen `point: {"x": ..., "y": ...}` within the active bound window only as a last resort for custom-drawn surfaces without usable UIA containers, using a current validated `inspectWithAI(mode="locate")` `pointer_center` or verified `ui_snapshot` container `bounds` (never guessed offsets or raw image coordinates; absolute `point` coordinates prevent automatic Case recording).
+- For `drag_to` (`dragTo`), prefer `source.locator` (with optional `source.anchor`) paired with `destination.locator` (with optional `destination.anchor`) or relative `destination.offset` (`{"x": dx, "y": dy}`, for directional or beside-control drags such as reordering tabs or sliders). Use `source.point` or `destination.point` only as a last resort when neither `locator` (+ `anchor`) nor relative `offset` can express the drag, because absolute `point` coordinates prevent automatic Case recording.
 ## Verification and Assertion Rules
 
 - Use `assert_visible` for required presence of a control.
@@ -33,7 +36,7 @@ Use when `harness.platform` is Windows. This skill contains Windows-specific sta
 ## Argument Rules
 
 - Use the Windows key syntax accepted by the active schema for shortcuts, such as `^s` for Ctrl+S or `{ENTER}`, only when that shortcut is the requested semantic action.
-- Mouse action `target` describes the step; use `locator`, `point`, or `offset` fields from the active schema for execution coordinates.
+- Mouse action `target` describes the step; use `locator` (with optional `anchor`), `point`, or `offset` fields from the active schema for execution coordinates.
 - `scrollOn.wheel_dist` is positive for up and negative for down.
 
 ## Correct Key Examples
@@ -78,6 +81,10 @@ Use one payload from the matching semantic action. Do not combine unrelated fiel
 
 ```json
 {"target": "Hover Save", "locator": {"title": "Save", "control_type": "Button"}}
+```
+
+```json
+{"target": "Right-click blank area in Files list", "locator": {"automation_id": "ItemsView", "control_type": "List"}, "anchor": {"x": 0.85, "y": 0.9}}
 ```
 
 ```json

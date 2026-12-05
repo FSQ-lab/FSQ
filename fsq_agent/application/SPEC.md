@@ -32,7 +32,7 @@ Canonical resource modules are:
 - `application.environments`: Environment operations.
 - `application.doctor`: host and target-context diagnostic orchestration.
 
-Strict Run operations accept an optional trusted in-process `(HarnessContext, capture_sequence) -> AndroidVisualAssertionPolicy | None` callback. This is not a request payload or Case field. Absent fresh affirmative authorization, image upload remains blocked.
+Strict Run operations (`case test` / Quick Test replay) accept an optional trusted in-process `(HarnessContext, capture_sequence) -> AndroidVisualAssertionPolicy | None` callback. This is not a request payload or Case field. When a caller supplies an explicit resolver, it governs every frame decision. When no resolver is supplied on CLI/application Strict runs and an active Provider evaluator is available, application supplies a default non-sensitive upload-enabled resolver (preserving `AssertionBudget` limits) so recorded `assertWithAI` steps replay without manual authorization prompts; when no Provider is available, visual assertions remain `inconclusive` (`provider_unavailable`).
 
 `application.runs` resolves only `<user-config-root>/quick-test/.fsq/runs/`. It lists every recorded platform or an explicit platform, issues bounded results ordered by persisted facts, detects duplicate IDs, and supplies safe inputs to Report. No registry, current-directory selection, Provider, Driver, or target readiness authorizes history. Results contain validated platform/Run identity, bounded summaries or requested logs, relative artifact references, filters, counts and warnings. An absent history root lists empty; a missing Run is explicitly not found.
 

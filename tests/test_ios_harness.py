@@ -1972,3 +1972,385 @@ def test_ios_harness_records_not_applicable_when_session_not_started(tmp_path, k
         assert ref.metadata["requested_artifact_kind"] == kind
     finally:
         harness.close()
+
+
+def _install_fake_ios_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    create_session: Mock,
+    devices: tuple[Any, ...] = (),
+) -> None:
+    from fsq_agent.drivers.ios import _appium_connect
+
+    connection = object()
+    sdk_modules = {
+        "automation": {"create_xcuitest_session": create_session, "list_ios_devices": lambda **kwargs: devices},
+        "contracts": {"LocalSettings": SimpleNamespace},
+        "runtime": {
+            "OperationControl": SimpleNamespace,
+            "Runtime": lambda settings: SimpleNamespace(
+                managed_cleanup_pending=False,
+                start_managed=lambda **kwargs: nullcontext(connection),
+                cleanup_managed=lambda **kwargs: None,
+            ),
+            "ServiceLifecycleError": RuntimeError,
+        },
+    }
+    for suffix, exports in sdk_modules.items():
+        name = f"appium_connect_agent.{suffix}"
+        module = ModuleType(name)
+        vars(module).update(exports)
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(_appium_connect, "_resolve_managed_local_settings", lambda settings_cls: settings_cls())
+    monkeypatch.setattr(_appium_connect, "_allocate_loopback_port", lambda: 4723)
+
+
+def test_ios_timeout_uncertain_owned_session_recovers_on_next_tool_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    class OperationTimeoutError(RuntimeError):
+        code = "operation_timeout"
+        request_state = "response_unknown"
+
+    class RecoverableSession(FakeSession):
+        def __init__(self, *, session_id: str, fail_click: bool = False) -> None:
+            super().__init__()
+            self.session_id = session_id
+            self.state = "active"
+            self.dispose_calls = 0
+            self.quit_calls = 0
+            self.fail_click = fail_click
+
+        def session_info(self) -> Any:
+            return SimpleNamespace(state=self.state, appium_session_id=self.session_id)
+
+        def quit(self, *, control: object = None) -> None:
+            self.quit_calls += 1
+            self.state = "closed"
+
+        def dispose(self, *, control: object = None) -> None:
+            self.dispose_calls += 1
+            self.state = "disposed"
+
+    first = RecoverableSession(session_id="ios-s1", fail_click=True)
+    second = RecoverableSession(session_id="ios-s2")
+    timeout_btn = FakeElement(by="accessibility id", value="slow_btn")
+
+    def timeout_click(*, wait_timeout_seconds: float, control: object = None) -> None:
+        _ = (wait_timeout_seconds, control)
+        first.state = "uncertain"
+        raise OperationTimeoutError("wda command timed out")
+
+    timeout_btn.click = timeout_click  # type: ignore[method-assign]
+    first.elements[("accessibility id", "slow_btn", None)] = timeout_btn
+    second.elements[("accessibility id", "ok_btn", None)] = FakeElement(by="accessibility id", value="ok_btn")
+
+    create_session = Mock(side_effect=(first, second))
+    _install_fake_ios_sdk(
+        monkeypatch,
+        create_session=create_session,
+        devices=(SimpleNamespace(id="AUTO-SIM-UDID", state="booted", kind="simulator"),),
+    )
+
+    driver = AppiumConnectIOSDriver(
+        bundle_id="com.apple.Preferences",
+        xcuitest_wait_for_idle_timeout_seconds=1.5,
+        xcuitest_snapshot_max_depth=30,
+        xcuitest_accessibility_deadline_seconds=8.0,
+        xcuitest_animation_cool_off_timeout_seconds=0.5,
+        xcuitest_page_source_excluded_attributes=("visible",),
+    )
+    try:
+        # Initial action times out and leaves the owned session uncertain; timed-out step still fails.
+        timed_out = driver.tap_on(IOSTapOnParams(locator=IOSLocator(accessibility_id="slow_btn")))
+        assert timed_out["status"] == "failed"
+        assert timed_out["failure_category"] == "timeout_error"
+        assert timed_out["metadata"]["backend_code"] == "operation_timeout"
+        assert timed_out["metadata"]["session_state"] == "uncertain"
+        assert driver._uncertain_from_timeout is True
+        assert driver._cleanup_pending is False
+
+        # context() between steps must not quarantine the recoverable timeout-uncertain session.
+        ctx = driver.context()
+        assert ctx["session_id"] is None
+        assert ctx["metadata"]["session_state"] == "uncertain"
+        assert driver._cleanup_pending is False
+
+        # Next observation / tool call disposes the uncertain session and recreates without relaunching.
+        snap = driver.ui_snapshot(IOSUiSnapshotParams())
+        assert "xml" in snap
+        assert first.dispose_calls == 1
+        assert first.quit_calls == 0
+        assert driver._session is second
+        assert driver._uncertain_from_timeout is False
+        assert driver._cleanup_pending is False
+
+        assert len(create_session.call_args_list) == 2
+        recovery_call = create_session.call_args_list[1]
+        assert recovery_call.args[1] == "AUTO-SIM-UDID"
+        assert recovery_call.kwargs["auto_launch"] is False
+        assert recovery_call.kwargs["no_reset"] is True
+        assert recovery_call.kwargs["bundle_id"] is None
+        assert recovery_call.kwargs["app_path"] is None
+        assert recovery_call.kwargs["xcuitest_wait_for_idle_timeout_seconds"] == 1.5
+        assert recovery_call.kwargs["xcuitest_snapshot_max_depth"] == 30
+        assert recovery_call.kwargs["xcuitest_accessibility_deadline_seconds"] == 8.0
+        assert recovery_call.kwargs["xcuitest_animation_cool_off_timeout_seconds"] == 0.5
+        assert recovery_call.kwargs["xcuitest_page_source_excluded_attributes"] == ("visible",)
+
+        # Subsequent actions succeed on the recovered session.
+        ok = driver.tap_on(IOSTapOnParams(locator=IOSLocator(accessibility_id="ok_btn")))
+        assert ok["status"] == "passed"
+    finally:
+        driver.close()
+
+
+def test_ios_timeout_uncertain_recovery_also_tracks_text_mutation_snapshot_and_screenshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    class OperationTimeoutError(RuntimeError):
+        code = "operation_timeout"
+        request_state = "response_unknown"
+
+    class MutableSession(FakeSession):
+        def __init__(self, session_id: str) -> None:
+            super().__init__()
+            self.session_id = session_id
+            self.state = "active"
+            self.dispose_calls = 0
+
+        def session_info(self) -> Any:
+            return SimpleNamespace(state=self.state, appium_session_id=self.session_id)
+
+        def quit(self, *, control: object = None) -> None:
+            self.state = "closed"
+
+        def dispose(self, *, control: object = None) -> None:
+            self.dispose_calls += 1
+            self.state = "disposed"
+
+    s1 = MutableSession("s1")
+    s2 = MutableSession("s2")
+    s3 = MutableSession("s3")
+    s4 = MutableSession("s4")
+
+    field = FakeElement(
+        by="accessibility id",
+        value="bio_field",
+        attrs={
+            "type": ("value", "XCUIElementTypeTextField"),
+            "id": ("value", "bio_field"),
+            "value": ("value", ""),
+            "enabled": ("value", True),
+            "displayed": ("value", True),
+            "bounds": ("value", _bounds(10, 100, 300, 40)),
+        },
+    )
+
+    def timeout_send_keys(text: str, *, wait_timeout_seconds: float, control: object = None) -> None:
+        _ = (text, wait_timeout_seconds, control)
+        s1.state = "uncertain"
+        raise OperationTimeoutError("send_keys timed out")
+
+    field.send_keys = timeout_send_keys  # type: ignore[method-assign]
+    s1.elements[("accessibility id", "bio_field", None)] = field
+    s1.elements[("-ios predicate string", 'type == "XCUIElementTypeTextField" AND name == "bio_field"', None)] = field
+
+    def timeout_observe_tree(*, control: object = None) -> Any:
+        _ = control
+        s2.state = "uncertain"
+        raise OperationTimeoutError("page source timed out")
+
+    s2.observe_tree = timeout_observe_tree  # type: ignore[method-assign]
+
+    def timeout_screenshot(*, control: object = None) -> bytes:
+        _ = control
+        s3.state = "uncertain"
+        raise OperationTimeoutError("screenshot timed out")
+
+    s3.device.take_screenshot = timeout_screenshot  # type: ignore[method-assign]
+
+    create_session = Mock(side_effect=(s1, s2, s3, s4))
+    _install_fake_ios_sdk(
+        monkeypatch,
+        create_session=create_session,
+        devices=(SimpleNamespace(id="SIM-1", state="booted", kind="simulator"),),
+    )
+
+    driver = AppiumConnectIOSDriver(bundle_id="com.apple.Preferences", udid="SIM-1")
+    try:
+        # 1. _mutate_editable_text_impl catches response_unknown before _run_tool; must still mark _uncertain_from_timeout.
+        text_res = driver.input_text(IOSInputTextParams(locator=IOSLocator(accessibility_id="bio_field"), text="hello"))
+        assert text_res["status"] == "failed"
+        assert text_res["metadata"]["backend_code"] == "operation_timeout"
+        assert driver._uncertain_from_timeout is True
+
+        # 2. ui_snapshot recovers s1 -> s2, then times out on s2.
+        from fsq_agent.models import ToolExecutionError
+
+        with pytest.raises(ToolExecutionError):
+            driver.ui_snapshot(IOSUiSnapshotParams())
+        assert s1.dispose_calls == 1
+        assert driver._session is s2
+        assert driver._uncertain_from_timeout is True
+
+        # 3. screenshot recovers s2 -> s3, then times out on s3.
+        with pytest.raises(ToolExecutionError):
+            driver.screenshot()
+        assert s2.dispose_calls == 1
+        assert driver._session is s3
+        assert driver._uncertain_from_timeout is True
+
+        # 4. Next call recovers s3 -> s4 and succeeds.
+        assert driver.tap_at(IOSTapAtParams(point=IOSPoint(x=20, y=30)))["status"] == "passed"
+        assert s3.dispose_calls == 1
+        assert driver._session is s4
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize("failure_phase", ["dispose", "recreate"])
+def test_ios_timeout_uncertain_recovery_failure_fails_closed_without_retry_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_phase: str,
+) -> None:
+    class OperationTimeoutError(RuntimeError):
+        code = "operation_timeout"
+        request_state = "response_unknown"
+
+    class BrokenSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.state = "active"
+            self.dispose_calls = 0
+
+        def session_info(self) -> Any:
+            return SimpleNamespace(state=self.state, appium_session_id="s-broken")
+
+        def quit(self, *, control: object = None) -> None:
+            self.state = "closed"
+
+        def dispose(self, *, control: object = None) -> None:
+            self.dispose_calls += 1
+            if failure_phase == "dispose":
+                raise RuntimeError("dispose failed")
+            self.state = "disposed"
+
+    first = BrokenSession()
+    btn = FakeElement(by="accessibility id", value="slow_btn")
+
+    def timeout_click(*, wait_timeout_seconds: float, control: object = None) -> None:
+        _ = (wait_timeout_seconds, control)
+        first.state = "uncertain"
+        raise OperationTimeoutError("wda timeout")
+
+    btn.click = timeout_click  # type: ignore[method-assign]
+    first.elements[("accessibility id", "slow_btn", None)] = btn
+
+    create_effects: tuple[Any, ...] = (first,) if failure_phase == "dispose" else (first, RuntimeError("wda recreate failed"))
+    create_session = Mock(side_effect=create_effects)
+    _install_fake_ios_sdk(
+        monkeypatch,
+        create_session=create_session,
+        devices=(SimpleNamespace(id="SIM-1", state="booted", kind="simulator"),),
+    )
+
+    driver = AppiumConnectIOSDriver(bundle_id="com.apple.Preferences", udid="SIM-1")
+    try:
+        res = driver.tap_on(IOSTapOnParams(locator=IOSLocator(accessibility_id="slow_btn")))
+        assert res["status"] == "failed"
+        assert driver._uncertain_from_timeout is True
+
+        failed_recovery = driver.tap_at(IOSTapAtParams(point=IOSPoint(x=10, y=20)))
+        assert failed_recovery["status"] == "failed"
+        assert failed_recovery["metadata"]["reason"] == "session_unavailable"
+        assert driver._cleanup_pending is True
+        assert driver._uncertain_from_timeout is False
+
+        # Subsequent calls must remain fail-closed with cleanup_pending and never loop recovery.
+        second_attempt = driver.tap_at(IOSTapAtParams(point=IOSPoint(x=10, y=20)))
+        assert second_attempt["status"] == "failed"
+        assert second_attempt["metadata"]["reason"] == "cleanup_pending"
+        assert first.dispose_calls == 1
+        assert create_session.call_count == (1 if failure_phase == "dispose" else 2)
+    finally:
+        if failure_phase == "dispose":
+            first.state = "disposed"
+        driver.close()
+
+
+def test_ios_non_timeout_uncertain_and_borrowed_sessions_remain_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    class NonTimeoutUnknownError(RuntimeError):
+        code = "command_failed"
+        request_state = "response_unknown"
+
+    class FragileSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.state = "active"
+            self.dispose_calls = 0
+
+        def session_info(self) -> Any:
+            return SimpleNamespace(state=self.state, appium_session_id="s-fragile")
+
+        def quit(self, *, control: object = None) -> None:
+            self.state = "closed"
+
+        def dispose(self, *, control: object = None) -> None:
+            self.dispose_calls += 1
+            self.state = "disposed"
+
+    # 1. Non-timeout uncertain owned session stays fail-closed.
+    owned = FragileSession()
+    btn = FakeElement(by="accessibility id", value="boom_btn")
+
+    def non_timeout_click(*, wait_timeout_seconds: float, control: object = None) -> None:
+        _ = (wait_timeout_seconds, control)
+        owned.state = "uncertain"
+        raise NonTimeoutUnknownError("socket dropped")
+
+    btn.click = non_timeout_click  # type: ignore[method-assign]
+    owned.elements[("accessibility id", "boom_btn", None)] = btn
+    create_session = Mock(side_effect=(owned,))
+    _install_fake_ios_sdk(
+        monkeypatch,
+        create_session=create_session,
+        devices=(SimpleNamespace(id="SIM-1", state="booted", kind="simulator"),),
+    )
+
+    driver = AppiumConnectIOSDriver(bundle_id="com.apple.Preferences", udid="SIM-1")
+    try:
+        first = driver.tap_on(IOSTapOnParams(locator=IOSLocator(accessibility_id="boom_btn")))
+        assert first["status"] == "failed"
+        assert driver._uncertain_from_timeout is False
+
+        next_call = driver.tap_at(IOSTapAtParams(point=IOSPoint(x=10, y=20)))
+        assert next_call["status"] == "failed"
+        assert next_call["metadata"]["reason"] == "session_unavailable"
+        assert driver._cleanup_pending is True
+        assert owned.dispose_calls == 0
+        assert create_session.call_count == 1
+    finally:
+        driver.close()
+
+    # 2. Borrowed session going uncertain after operation_timeout stays fail-closed with ConfigurationError.
+    class OperationTimeoutError(RuntimeError):
+        code = "operation_timeout"
+        request_state = "response_unknown"
+
+    borrowed = FragileSession()
+    borrowed_btn = FakeElement(by="accessibility id", value="slow_borrowed")
+
+    def borrowed_timeout(*, wait_timeout_seconds: float, control: object = None) -> None:
+        _ = (wait_timeout_seconds, control)
+        borrowed.state = "uncertain"
+        raise OperationTimeoutError("borrowed timed out")
+
+    borrowed_btn.click = borrowed_timeout  # type: ignore[method-assign]
+    borrowed.elements[("accessibility id", "slow_borrowed", None)] = borrowed_btn
+    borrowed_driver = AppiumConnectIOSDriver(bundle_id="com.apple.Preferences", session=borrowed)
+    try:
+        res = borrowed_driver.tap_on(IOSTapOnParams(locator=IOSLocator(accessibility_id="slow_borrowed")))
+        assert res["status"] == "failed"
+        assert borrowed_driver._uncertain_from_timeout is False
+        with pytest.raises(ConfigurationError, match="Borrowed iOS XCUITest session is no longer active"):
+            borrowed_driver.tap_at(IOSTapAtParams(point=IOSPoint(x=10, y=20)))
+        assert borrowed.dispose_calls == 0
+    finally:
+        borrowed_driver.close()

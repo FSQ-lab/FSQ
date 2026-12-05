@@ -305,10 +305,11 @@ def _run_visual_inspection(driver, params, *, platform=None):
             raise
         driver._propagate_if_cancelled(error)
         code = getattr(error, "code", None)
-        if platform == "macos":
-            driver._note_operation_timeout(error)
-            if isinstance(error, ToolExecutionError):
-                code = code or error.context.get("reason")
+        note_timeout = getattr(driver, "_note_operation_timeout", None)
+        if callable(note_timeout):
+            note_timeout(error)
+        if platform == "macos" and isinstance(error, ToolExecutionError):
+            code = code or error.context.get("reason")
         if code == "invalid_argument" and params.region is not None and not provider.calls:
             code = "region_invalid"
         reason = provider.reason or (code if code in _SDK_REASONS else "capture_failed")

@@ -1633,8 +1633,8 @@ def test_ios_text_view_paste_focuses_unfocused_element_before_long_click(monkeyp
 @pytest.mark.parametrize(
     ("text_len", "action_timeout", "expected_timeout"),
     [
-        (10, 15.0, 20.4),
-        (1500, 15.0, 80.0),
+        (10, 15.0, 25.4),
+        (1500, 15.0, 85.0),
         (10000, 15.0, 300.0),
         (10, 350.0, 355.0),
     ],
@@ -1925,10 +1925,47 @@ def test_ios_harness_settings_and_driver_policy_forwarding_and_borrowed_rejectio
     from fsq_agent.core.interfaces import DriverFactory
 
     defaults = IOSHarnessSettings()
-    assert defaults.xcuitest_wait_for_idle_timeout_seconds is None
+    assert defaults.xcuitest_wait_for_idle_timeout_seconds == 2.0
+    assert type(defaults.xcuitest_wait_for_idle_timeout_seconds) is float
     assert defaults.xcuitest_snapshot_max_depth is None
     assert defaults.xcuitest_accessibility_deadline_seconds is None
-    assert defaults.xcuitest_animation_cool_off_timeout_seconds is None
+    assert defaults.xcuitest_animation_cool_off_timeout_seconds == 1.0
+    assert type(defaults.xcuitest_animation_cool_off_timeout_seconds) is float
+
+    owned_default_driver = AppiumConnectIOSDriver(bundle_id="com.apple.Preferences", udid="SIM-UDID")
+    assert owned_default_driver.xcuitest_wait_for_idle_timeout_seconds == 2.0
+    assert owned_default_driver.xcuitest_animation_cool_off_timeout_seconds == 1.0
+    assert owned_default_driver._action_control_timeout_seconds() == 20.0
+    assert owned_default_driver._gesture_control_timeout_seconds(300) == pytest.approx(20.3)
+
+    upstream_default_driver = AppiumConnectIOSDriver(
+        bundle_id="com.apple.Preferences",
+        udid="SIM-UDID",
+        xcuitest_wait_for_idle_timeout_seconds=None,
+        xcuitest_animation_cool_off_timeout_seconds=None,
+    )
+    assert upstream_default_driver.xcuitest_wait_for_idle_timeout_seconds is None
+    assert upstream_default_driver.xcuitest_animation_cool_off_timeout_seconds is None
+    assert upstream_default_driver._action_control_timeout_seconds() == 25.0
+    assert upstream_default_driver._gesture_control_timeout_seconds(300) == pytest.approx(30.3)
+
+    short_action_driver = AppiumConnectIOSDriver(
+        bundle_id="com.apple.Preferences",
+        udid="SIM-UDID",
+        action_timeout_seconds=5,
+        xcuitest_wait_for_idle_timeout_seconds=2.0,
+    )
+    assert short_action_driver._action_control_timeout_seconds() == 10.0
+    assert short_action_driver._gesture_control_timeout_seconds(300) == pytest.approx(14.3)
+
+    high_idle_driver = AppiumConnectIOSDriver(
+        bundle_id="com.apple.Preferences",
+        udid="SIM-UDID",
+        action_timeout_seconds=15,
+        xcuitest_wait_for_idle_timeout_seconds=10.0,
+    )
+    assert high_idle_driver._action_control_timeout_seconds() == 25.0
+    assert high_idle_driver._gesture_control_timeout_seconds(300) == pytest.approx(30.3)
 
     tuned = IOSHarnessSettings(
         action_timeout_seconds=15,
@@ -1952,12 +1989,21 @@ def test_ios_harness_settings_and_driver_policy_forwarding_and_borrowed_rejectio
     assert driver.xcuitest_accessibility_deadline_seconds == 30.0
     assert driver._snapshot_timeout_seconds() == 40.0
     assert driver._action_control_timeout_seconds() == 35.0
+    assert driver._gesture_control_timeout_seconds(300) == pytest.approx(20.3)
 
     session = FakeSession()
+    borrowed_default = AppiumConnectIOSDriver(bundle_id="com.apple.Preferences", session=session)
+    assert borrowed_default.xcuitest_wait_for_idle_timeout_seconds is None
+    assert borrowed_default.xcuitest_animation_cool_off_timeout_seconds is None
+    assert borrowed_default._action_control_timeout_seconds() == 25.0
+    assert borrowed_default._gesture_control_timeout_seconds(300) == pytest.approx(30.3)
+
     for policy_kwarg in (
         {"xcuitest_wait_for_idle_timeout_seconds": 2.0},
+        {"xcuitest_wait_for_idle_timeout_seconds": 0.0},
         {"xcuitest_snapshot_max_depth": 25},
         {"xcuitest_accessibility_deadline_seconds": 10.0},
+        {"xcuitest_animation_cool_off_timeout_seconds": 1.0},
         {"xcuitest_animation_cool_off_timeout_seconds": 0.0},
     ):
         with pytest.raises(ConfigurationError, match="borrowed iOS Session"):
@@ -1965,12 +2011,19 @@ def test_ios_harness_settings_and_driver_policy_forwarding_and_borrowed_rejectio
 
 
 @pytest.mark.parametrize(
-    ("cool_off_seconds", "excluded_attributes"),
-    [(None, None), (0.0, ("visible", "accessible")), (0.25, ("nativeAccessibilityElement",)), (600.0, None)],
+    ("wait_for_idle_seconds", "cool_off_seconds", "excluded_attributes"),
+    [
+        (2.0, 1.0, None),
+        (None, None, None),
+        (0.0, 0.0, ("visible", "accessible")),
+        (10.0, 0.25, ("nativeAccessibilityElement",)),
+        (2.0, 600.0, None),
+    ],
 )
 def test_ios_policies_are_forwarded_to_initial_and_replacement_sessions(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    wait_for_idle_seconds: float | None,
     cool_off_seconds: float | None,
     excluded_attributes: tuple[str, ...] | None,
 ) -> None:
@@ -1979,10 +2032,12 @@ def test_ios_policies_are_forwarded_to_initial_and_replacement_sessions(
     from fsq_agent.drivers.ios import _appium_connect
 
     settings = load_platform_settings("ios", user_config_root=tmp_path).harness.ios
+    assert "xcuitest_wait_for_idle_timeout_seconds" not in settings.model_fields_set
+    assert settings.xcuitest_wait_for_idle_timeout_seconds == 2.0
     assert "xcuitest_animation_cool_off_timeout_seconds" not in settings.model_fields_set
-    assert settings.xcuitest_animation_cool_off_timeout_seconds is None
-    if cool_off_seconds is not None:
-        settings.xcuitest_animation_cool_off_timeout_seconds = cool_off_seconds
+    assert settings.xcuitest_animation_cool_off_timeout_seconds == 1.0
+    settings.xcuitest_wait_for_idle_timeout_seconds = wait_for_idle_seconds
+    settings.xcuitest_animation_cool_off_timeout_seconds = cool_off_seconds
     assert "xcuitest_page_source_excluded_attributes" not in settings.model_fields_set
     assert settings.xcuitest_page_source_excluded_attributes is None
     settings.xcuitest_page_source_excluded_attributes = excluded_attributes
@@ -2016,6 +2071,7 @@ def test_ios_policies_are_forwarded_to_initial_and_replacement_sessions(
         assert driver.ensure_session() is replacement
         assert len(create_session.call_args_list) == 2
         for call in create_session.call_args_list:
+            assert call.kwargs["xcuitest_wait_for_idle_timeout_seconds"] == wait_for_idle_seconds
             assert call.kwargs["xcuitest_animation_cool_off_timeout_seconds"] == cool_off_seconds
             if excluded_attributes is None:
                 assert "xcuitest_page_source_excluded_attributes" not in call.kwargs
@@ -2023,6 +2079,26 @@ def test_ios_policies_are_forwarded_to_initial_and_replacement_sessions(
                 assert call.kwargs["xcuitest_page_source_excluded_attributes"] == excluded_attributes
     finally:
         driver.close()
+
+
+def test_ios_swipe_passes_idle_scaled_control_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_controls: list[object] = []
+    session = FakeSession()
+    original_swipe_between = session.device.swipe_between
+
+    def recording_swipe_between(start_x: int, start_y: int, end_x: int, end_y: int, *, duration_ms: int, control: object = None) -> None:
+        captured_controls.append(control)
+        original_swipe_between(start_x, start_y, end_x, end_y, duration_ms=duration_ms, control=control)
+
+    session.device.swipe_between = recording_swipe_between  # type: ignore[method-assign]
+
+    driver = AppiumConnectIOSDriver(bundle_id="com.apple.Preferences", session=session, action_timeout_seconds=15)
+    monkeypatch.setattr(driver, "_operation_control", lambda timeout_seconds: SimpleNamespace(timeout_seconds=timeout_seconds))
+
+    result = driver.swipe(IOSSwipeParams(direction="up"))
+    assert result["status"] == "passed"
+    assert len(captured_controls) == 1
+    assert captured_controls[0].timeout_seconds == pytest.approx(30.3)
 
 
 @pytest.mark.parametrize("value", ["visible", b"visible", [], (), {"visible"}, ["visible", "visible"], ["visible", 1], [b"visible"], ["Visible"], ["visible "], ["bogus"]])

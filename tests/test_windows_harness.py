@@ -32,12 +32,14 @@ from fsq_agent.models import (
     SampleColorParams,
     VisualImageBounds,
     WindowsAssertNotVisibleParams,
+    WindowsAssertStateParams,
     WindowsAssertVisibleParams,
     WindowsAssertWithAIParams,
     WindowsClickOnParams,
     WindowsDoubleClickOnParams,
     WindowsDragToParams,
     WindowsHoverOnParams,
+    WindowsInspectElementParams,
     WindowsInspectWithAIParams,
     WindowsKillAppParams,
     WindowsLaunchAppParams,
@@ -131,6 +133,14 @@ class FakeWindowsDriver(AIAssertionBackendToolMixin):
     def assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]:
         return self._record("assert_not_visible", params)
 
+    @_windows_driver_tool("assertState", description="Assert deterministic text and/or boolean state on one uniquely located Windows control.")
+    def assert_state(self, params: WindowsAssertStateParams) -> dict[str, object]:
+        return self._record("assert_state", params)
+
+    @_windows_driver_tool("inspectElement", description="Inspect one uniquely resolved Windows control via locator.")
+    def inspect_element(self, params: WindowsInspectElementParams) -> dict[str, object]:
+        return self._record("inspect_element", params)
+
     @_windows_driver_tool("assertWithAI", description="Evaluate an explicit Windows visual assertion with AI.")
     def assert_with_ai(self, params: WindowsAssertWithAIParams) -> dict[str, object]:
         return self._run_ai_assertion_tool(params)
@@ -189,6 +199,8 @@ def test_windows_harness_dispatches_fsq_action_names_to_driver() -> None:
         ),
         ("assertVisible", {"target": "Verify Save is visible", "locator": {"title": "Save"}}, "assert_visible"),
         ("assertNotVisible", {"target": "Verify deleted item is absent", "locator": {"title": "Google", "parent_title": "Favorites bar"}}, "assert_not_visible"),
+        ("assertState", {"target": "Verify option is selected", "locator": {"title": "Open the new tab page", "control_type": "RadioButton"}, "selected": True}, "assert_state"),
+        ("inspectElement", {"target": "Read control attributes", "locator": {"title": "Save"}, "attributes": ["title", "enabled"]}, "inspect_element"),
         ("uiSnapshot", {}, "ui_snapshot"),
         ("killApp", {}, "kill_app"),
     ]
@@ -240,6 +252,14 @@ def test_windows_harness_action_space_returns_catalog_backed_schemas() -> None:
     assert schemas["drag_to"].fsq_action_name == "dragTo"
     assert schemas["ui_snapshot"].driver_method == "ui_snapshot"
     assert schemas["ui_snapshot"].fsq_action_name == "uiSnapshot"
+    assert "assert_state" in schemas
+    assert schemas["assert_state"].driver_method == "assert_state"
+    assert schemas["assert_state"].fsq_action_name == "assertState"
+    assert schemas["assert_state"].metadata["step_kind"] == "assertion"
+    assert "inspect_element" in schemas
+    assert schemas["inspect_element"].driver_method == "inspect_element"
+    assert schemas["inspect_element"].fsq_action_name == "inspectElement"
+    assert schemas["inspect_element"].metadata["step_kind"] == "observation"
 
 
 @pytest.mark.parametrize("private_param", ["app_path", "wait_for"])

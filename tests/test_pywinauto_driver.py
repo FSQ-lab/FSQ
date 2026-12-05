@@ -21,11 +21,13 @@ from fsq_agent.models import (
     SampleColorParams,
     WindowsAssertElementsOrderParams,
     WindowsAssertNotVisibleParams,
+    WindowsAssertStateParams,
     WindowsAssertVisibleParams,
     WindowsClickOnParams,
     WindowsDoubleClickOnParams,
     WindowsDragToParams,
     WindowsHoverOnParams,
+    WindowsInspectElementParams,
     WindowsLaunchAppParams,
     WindowsPressKeyParams,
     WindowsRightClickOnParams,
@@ -2611,5 +2613,392 @@ def test_retried_locator_polling_reconfirms_focus_before_dispatch(monkeypatch: p
         assert attempts == 2
         assert focus_checks == 2
         assert mouse_clicks == [(150, 150)]
+    finally:
+        driver.close()
+
+
+def _make_fake_uia_control(
+    *,
+    title: str = "Open the new tab page",
+    texts: list[str] | None = None,
+    value: str | None = None,
+    control_type: str = "RadioButton",
+    automation_id: str = "new-tab-radio",
+    class_name: str = "RadioBtn",
+    enabled: bool = True,
+    visible: bool = True,
+    focused: bool = False,
+    selected: bool | None = True,
+    toggle_state: int | None = None,
+    is_password: bool = False,
+    rect: tuple[int, int, int, int] = (10, 20, 210, 50),
+) -> Any:
+    class _Rect:
+        def __init__(self, bounds: tuple[int, int, int, int]) -> None:
+            self.left, self.top, self.right, self.bottom = bounds
+
+    class _Control:
+        def __init__(self) -> None:
+            self.element_info = SimpleNamespace(
+                control_type=control_type,
+                automation_id=automation_id,
+                class_name=class_name,
+                is_password=is_password,
+            )
+
+        def window_text(self) -> str:
+            return title
+
+        def texts(self) -> list[str]:
+            return list(texts) if texts is not None else [title]
+
+        def get_value(self) -> str | None:
+            return value
+
+        def is_enabled(self) -> bool:
+            return enabled
+
+        def is_visible(self) -> bool:
+            return visible
+
+        def has_keyboard_focus(self) -> bool:
+            return focused
+
+        def is_selected(self) -> bool | None:
+            return selected
+
+        def get_toggle_state(self) -> int | None:
+            return toggle_state
+
+        def rectangle(self) -> _Rect:
+            return _Rect(rect)
+
+    return _Control()
+
+
+def test_windows_inspect_element_reads_unclipped_attributes_and_withholds_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    long_value = "A" * 300
+    regular = _make_fake_uia_control(
+        title="Search",
+        texts=["Search", "Subtitle"],
+        value=long_value,
+        control_type="Edit",
+        automation_id="search-box",
+        class_name="EditBox",
+        enabled=True,
+        visible=True,
+        focused=True,
+        selected=False,
+        toggle_state=1,
+        rect=(10, 20, 210, 60),
+    )
+    password = _make_fake_uia_control(
+        title="top-secret-title",
+        texts=["top-secret-text"],
+        value="s3cr3t!",
+        control_type="PasswordBox",
+        automation_id="pwd-box",
+        class_name="PasswordEdit",
+        is_password=True,
+    )
+
+    driver = PywinautoWindowsDriver(window_title_re=".*App")
+    monkeypatch.setattr(
+        driver,
+        "_poll_control_from_kwargs",
+        lambda locator, *, deadline: (password if locator.get("automation_id") == "pwd-box" else regular, False),
+    )
+    try:
+        res = driver.inspect_element(
+            WindowsInspectElementParams(
+                locator={"automation_id": "search-box"},
+                attributes=(
+                    "title",
+                    "text",
+                    "value",
+                    "control_type",
+                    "automation_id",
+                    "class_name",
+                    "enabled",
+                    "visible",
+                    "focused",
+                    "selected",
+                    "checked",
+                    "bounds",
+                ),
+            )
+        )
+        assert res["status"] == "passed"
+        attrs = res["output"]["attributes"]
+        assert attrs["title"] == {"state": "value", "value": "Search"}
+        assert attrs["text"] == {"state": "value", "value": "Search\nSubtitle"}
+        assert attrs["value"] == {"state": "value", "value": long_value}
+        assert attrs["control_type"] == {"state": "value", "value": "Edit"}
+        assert attrs["automation_id"] == {"state": "value", "value": "search-box"}
+        assert attrs["class_name"] == {"state": "value", "value": "EditBox"}
+        assert attrs["enabled"] == {"state": "value", "value": True}
+        assert attrs["visible"] == {"state": "value", "value": True}
+        assert attrs["focused"] == {"state": "value", "value": True}
+        assert attrs["selected"] == {"state": "value", "value": False}
+        assert attrs["checked"] == {"state": "value", "value": True}
+        assert attrs["bounds"] == {"state": "value", "value": {"x": 10, "y": 20, "width": 200, "height": 40}}
+
+        pwd_res = driver.inspect_element(
+            WindowsInspectElementParams(
+                locator={"automation_id": "pwd-box"},
+                attributes=("title", "text", "value", "control_type", "enabled"),
+            )
+        )
+        assert pwd_res["status"] == "passed"
+        pwd_attrs = pwd_res["output"]["attributes"]
+        assert pwd_attrs["title"] == {"state": "not_applicable", "value": None}
+        assert pwd_attrs["text"] == {"state": "not_applicable", "value": None}
+        assert pwd_attrs["value"] == {"state": "not_applicable", "value": None}
+        assert pwd_attrs["control_type"] == {"state": "value", "value": "PasswordBox"}
+        assert pwd_attrs["enabled"] == {"state": "value", "value": True}
+    finally:
+        driver.close()
+
+
+def test_windows_assert_state_polls_until_satisfied_and_checks_text_and_booleans(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    reads = 0
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    def _poll(locator: dict[str, Any], *, deadline: float) -> tuple[Any, bool]:
+        nonlocal reads
+        reads += 1
+        # First read has selected=False and toggle_state=0; second read satisfies both.
+        return (
+            _make_fake_uia_control(
+                title="Open the new tab page",
+                value="edge://newtab",
+                selected=(reads >= 2),
+                toggle_state=(1 if reads >= 2 else 0),
+                enabled=True,
+            ),
+            False,
+        )
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_poll_control_from_kwargs", _poll)
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
+    try:
+        result = driver.assert_state(
+            WindowsAssertStateParams(
+                locator={"title": "Open the new tab page", "control_type": "RadioButton"},
+                text={"contains": "newtab", "attribute": "auto"},
+                selected=True,
+                checked=True,
+                enabled=True,
+            )
+        )
+        assert result["status"] == "passed"
+        assert reads == 2
+        assert result["output"]["selected"] is True
+        assert result["output"]["checked"] is True
+        assert result["output"]["text"]["attribute"] == "value"
+    finally:
+        driver.close()
+
+
+def test_windows_assert_state_timeout_password_and_optional(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    pwd_ctrl = _make_fake_uia_control(title="secret", value="secret", control_type="PasswordBox", is_password=True, selected=False)
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_poll_control_from_kwargs", lambda locator, *, deadline: (pwd_ctrl, False))
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
+    try:
+        failed = driver.assert_state(
+            WindowsAssertStateParams(
+                locator={"automation_id": "pwd"},
+                text={"equals": "secret"},
+            )
+        )
+        assert failed["status"] == "failed"
+        assert failed["failure_category"] == "assertion_error"
+        assert failed["output"]["state"] == "not_applicable"
+        assert failed["output"]["actual"] is None
+
+        now = 0.0
+        opt = driver.assert_state(
+            WindowsAssertStateParams(
+                locator={"automation_id": "pwd"},
+                selected=True,
+                optional=True,
+            )
+        )
+        assert opt["status"] == "passed"
+        assert opt["output"]["optional"] is True
+        assert opt["output"]["matched"] is False
+        assert opt["output"]["field"] == "selected"
+    finally:
+        driver.close()
+
+
+def test_windows_inspect_and_assert_state_model_validation() -> None:
+    from pydantic import ValidationError
+
+    from fsq_agent.models import WindowsTextAssertion
+
+    with pytest.raises(ValidationError):
+        WindowsInspectElementParams(locator={})
+    with pytest.raises(ValidationError):
+        WindowsInspectElementParams(locator={"title": "Save"}, attributes=())
+    with pytest.raises(ValidationError):
+        WindowsInspectElementParams(locator={"title": "Save"}, attributes=("title", "title"))
+    with pytest.raises(ValidationError):
+        WindowsInspectElementParams(locator={"title": "Save"}, attributes=("unknown_attr",))  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        WindowsInspectElementParams(locator={"title": "Save"}, extra_field=1)  # type: ignore[call-arg]
+
+    with pytest.raises(ValidationError):
+        WindowsTextAssertion()
+    with pytest.raises(ValidationError):
+        WindowsTextAssertion(contains="a", equals="a")
+    with pytest.raises(ValidationError):
+        WindowsTextAssertion(contains="a", attribute="unknown")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        WindowsAssertStateParams(locator={})
+    with pytest.raises(ValidationError):
+        WindowsAssertStateParams(locator={"title": "Save"})
+    with pytest.raises(ValidationError):
+        WindowsAssertStateParams(locator={"title": "Save"}, enabled=True, unexpected=1)  # type: ignore[call-arg]
+
+
+def test_windows_inspect_element_handles_unavailable_visibility_toggle_and_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _BrokenControl:
+        element_info = SimpleNamespace(control_type=None, automation_id=None, class_name=None, is_password=False)
+
+        def is_enabled(self) -> int:
+            return 1  # non-bool must be treated as unavailable
+
+        def is_selected(self) -> str:
+            return "true"
+
+        def has_keyboard_focus(self) -> None:
+            raise RuntimeError("non-transient getter failure")
+
+        def get_toggle_state(self) -> bool:
+            return True  # bool is a subclass of int, must not pass strict type(toggle) is int
+
+        def rectangle(self) -> object:
+            return SimpleNamespace(left="bad", top=0, right=10, bottom=10)
+
+    indeterminate = _make_fake_uia_control(toggle_state=2)
+    driver = PywinautoWindowsDriver(window_title_re=".*App")
+    monkeypatch.setattr(
+        driver,
+        "_poll_control_from_kwargs",
+        lambda locator, *, deadline: (indeterminate if locator.get("title") == "Indet" else _BrokenControl(), False),
+    )
+    try:
+        broken_res = driver.inspect_element(
+            WindowsInspectElementParams(
+                locator={"title": "Broken"},
+                attributes=("enabled", "visible", "focused", "selected", "checked", "bounds"),
+            )
+        )
+        attrs = broken_res["output"]["attributes"]
+        assert attrs["enabled"] == {"state": "unavailable", "value": None}
+        assert attrs["visible"] == {"state": "unavailable", "value": None}
+        assert attrs["focused"] == {"state": "unavailable", "value": None}
+        assert attrs["selected"] == {"state": "unavailable", "value": None}
+        assert attrs["checked"] == {"state": "unavailable", "value": None}
+        assert attrs["bounds"] == {"state": "unavailable", "value": None}
+
+        indet_res = driver.inspect_element(WindowsInspectElementParams(locator={"title": "Indet"}, attributes=("checked",)))
+        assert indet_res["output"]["attributes"]["checked"] == {"state": "value", "value": False}
+    finally:
+        driver.close()
+
+
+def test_windows_inspect_and_assert_state_retry_transient_com_and_text_auto_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeCOMError(Exception):
+        hresult = 0x80040201
+
+    _FakeCOMError.__name__ = "COMError"
+    _FakeCOMError.__module__ = "comtypes"
+
+    now = 0.0
+    inspect_calls = 0
+    assert_calls = 0
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    class _FlakyControl:
+        def __init__(self, fail_once: bool) -> None:
+            self.element_info = SimpleNamespace(control_type="Text", automation_id="lbl", class_name="Label", is_password=False)
+            self._fail_once = fail_once
+
+        def get_value(self) -> None:
+            return None
+
+        def window_text(self) -> str | None:
+            if self._fail_once:
+                raise _FakeCOMError("transient UIA")
+            return None
+
+        def texts(self) -> list[str]:
+            return ["Fallback body text"]
+
+        def is_enabled(self) -> bool:
+            if self._fail_once:
+                raise _FakeCOMError("transient UIA")
+            return True
+
+    def _poll_inspect(locator: dict[str, Any], *, deadline: float) -> tuple[Any, bool]:
+        nonlocal inspect_calls
+        inspect_calls += 1
+        return _FlakyControl(fail_once=(inspect_calls == 1)), False
+
+    def _poll_assert(locator: dict[str, Any], *, deadline: float) -> tuple[Any, bool]:
+        nonlocal assert_calls
+        assert_calls += 1
+        return _FlakyControl(fail_once=(assert_calls == 1)), False
+
+    driver = PywinautoWindowsDriver(window_title_re=".*App")
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
+    try:
+        monkeypatch.setattr(driver, "_poll_control_from_kwargs", _poll_inspect)
+        inspected = driver.inspect_element(WindowsInspectElementParams(locator={"automation_id": "lbl"}, attributes=("text", "enabled")))
+        assert inspect_calls == 2
+        assert inspected["output"]["attributes"]["text"] == {"state": "value", "value": "Fallback body text"}
+        assert inspected["output"]["attributes"]["enabled"] == {"state": "value", "value": True}
+
+        now = 0.0
+        monkeypatch.setattr(driver, "_poll_control_from_kwargs", _poll_assert)
+        asserted = driver.assert_state(
+            WindowsAssertStateParams(
+                locator={"automation_id": "lbl"},
+                text={"contains": "Fallback", "attribute": "auto"},
+                enabled=True,
+            )
+        )
+        assert assert_calls == 2
+        assert asserted["status"] == "passed"
+        assert asserted["output"]["text"]["attribute"] == "text"
+
+        # LookupError propagation vs optional=True on missing target
+        def _missing(locator: dict[str, Any], *, deadline: float) -> tuple[Any, bool]:
+            raise LookupError("missing control")
+
+        monkeypatch.setattr(driver, "_poll_control_from_kwargs", _missing)
+        with pytest.raises(LookupError, match="missing control"):
+            driver.assert_state(WindowsAssertStateParams(locator={"title": "Missing"}, enabled=True))
+        opt_missing = driver.assert_state(WindowsAssertStateParams(locator={"title": "Missing"}, enabled=True, optional=True))
+        assert opt_missing["status"] == "passed"
+        assert opt_missing["output"] == {"matched": False, "optional": True, "reason": "target_not_found"}
     finally:
         driver.close()

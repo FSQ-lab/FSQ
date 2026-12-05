@@ -52,6 +52,20 @@ WebWaitUntil: TypeAlias = Literal["commit", "domcontentloaded", "load", "network
 WebWaitForState: TypeAlias = Literal["visible", "hidden", "attached", "detached"]
 WindowsMouseButton: TypeAlias = Literal["left", "right", "middle"]
 WindowsOrderDirection: TypeAlias = Literal["vertical", "horizontal"]
+WindowsInspectAttribute: TypeAlias = Literal[
+    "title",
+    "text",
+    "value",
+    "control_type",
+    "automation_id",
+    "class_name",
+    "enabled",
+    "visible",
+    "focused",
+    "selected",
+    "checked",
+    "bounds",
+]
 MacOSOrderDirection: TypeAlias = Literal["vertical", "horizontal"]
 IOSSwipeDirection: TypeAlias = Literal["up", "down", "left", "right"]
 
@@ -1197,6 +1211,80 @@ class WindowsAssertElementsOrderParams(BaseModel):
         if self.expected_order is not None and sorted(self.expected_order) != list(range(len(self.elements))):
             raise ValueError("expected_order must contain each zero-based element index exactly once")
         return self
+
+
+class WindowsInspectElementParams(_WindowsTargetParams):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "description": (
+                "Inspect one uniquely resolved Windows control via locator. Returns unclipped safe values and explicit observation states; password control title, text, and value are withheld."
+            )
+        },
+    )
+
+    attributes: tuple[WindowsInspectAttribute, ...] = Field(
+        default=("title", "value", "control_type", "enabled", "visible", "selected", "checked"),
+        min_length=1,
+        max_length=12,
+        description="Non-empty, duplicate-free Windows UIA attribute selection. Password control text/value/title are withheld.",
+    )
+
+    @model_validator(mode="after")
+    def _require_unique_attributes(self) -> "WindowsInspectElementParams":
+        if len(set(self.attributes)) != len(self.attributes):
+            raise ValueError("attributes must not contain duplicates")
+        return self
+
+
+class WindowsTextAssertion(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "Windows deterministic text assertion on the located control. Provide exactly one of contains or equals."},
+    )
+
+    contains: str | None = Field(default=None, description="Expected substring in the selected Windows text attribute.")
+    equals: str | None = Field(default=None, description="Expected exact string in the selected Windows text attribute.")
+    attribute: Literal["auto", "value", "title", "text"] = Field(
+        default="auto",
+        description="Attribute to evaluate: 'auto' selects the first available string in (value, title, text).",
+    )
+
+    @model_validator(mode="after")
+    def _require_single_text_predicate(self) -> "WindowsTextAssertion":
+        has_contains = isinstance(self.contains, str)
+        has_equals = isinstance(self.equals, str)
+        if has_contains != has_equals:
+            return self
+        raise ValueError("requires exactly one of contains or equals")
+
+
+class WindowsAssertStateParams(_WindowsTargetParams):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "description": (
+                "Assert deterministic text and/or boolean state on one uniquely located Windows control. "
+                "Provide a non-empty locator plus at least one of text, enabled, visible, focused, selected, or checked."
+            )
+        },
+    )
+
+    text: WindowsTextAssertion | None = Field(default=None, description="Optional deterministic text predicate on the located control.")
+    enabled: bool | None = Field(default=None, description="Expected enabled state.")
+    visible: bool | None = Field(default=None, description="Expected visible state.")
+    focused: bool | None = Field(default=None, description="Expected keyboard-focused state.")
+    selected: bool | None = Field(default=None, description="Expected selected state (e.g. RadioButton, TabItem, ListItem).")
+    checked: bool | None = Field(default=None, description="Expected checked/toggled state (CheckBox/ToggleSwitch ToggleState == 1).")
+    optional: bool | None = Field(default=None, description="When true, treat assertion uncertainty as optional.")
+
+    @model_validator(mode="after")
+    def _require_assertion_predicate(self) -> "WindowsAssertStateParams":
+        if self.text is not None:
+            return self
+        if any(value is not None for value in (self.enabled, self.visible, self.focused, self.selected, self.checked)):
+            return self
+        raise ValueError("requires at least one of text, enabled, visible, focused, selected, or checked")
 
 
 class WindowsUiSnapshotParams(BaseModel):

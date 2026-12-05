@@ -42,12 +42,14 @@ from fsq_agent.models import (
     WindowsAnchor,
     WindowsAssertElementsOrderParams,
     WindowsAssertNotVisibleParams,
+    WindowsAssertStateParams,
     WindowsAssertVisibleParams,
     WindowsAssertWithAIParams,
     WindowsClickOnParams,
     WindowsDoubleClickOnParams,
     WindowsDragToParams,
     WindowsHoverOnParams,
+    WindowsInspectElementParams,
     WindowsInspectWithAIParams,
     WindowsKillAppParams,
     WindowsLaunchAppParams,
@@ -1001,6 +1003,132 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     def assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]:
         return self._run_sync(lambda: self._assert_not_visible(params))
 
+    @_windows_driver_tool(
+        "assertState",
+        description="Assert deterministic text and/or boolean state on one uniquely located Windows control.",
+    )
+    def assert_state(self, params: WindowsAssertStateParams) -> dict[str, object]:
+        return self._run_sync(lambda: self._assert_state(params))
+
+    def _assert_state(self, params: WindowsAssertStateParams) -> dict[str, object]:
+        deadline = time.monotonic() + _LOCATOR_LOOKUP_TIMEOUT_SECONDS
+        locator = params.locator.model_dump(mode="python", exclude_none=True)
+        state_checks = tuple(
+            (field, expected)
+            for field, expected in (
+                ("enabled", params.enabled),
+                ("visible", params.visible),
+                ("focused", params.focused),
+                ("selected", params.selected),
+                ("checked", params.checked),
+            )
+            if expected is not None
+        )
+        while True:
+            try:
+                control, _ = self._poll_control_from_kwargs(locator, deadline=deadline)
+            except LookupError:
+                if params.optional:
+                    return self._passed({"matched": False, "optional": True, "reason": "target_not_found"})
+                raise
+            except Exception as exc:
+                if _is_transient_uia_com_error(exc) and params.optional:
+                    return self._passed({"matched": False, "optional": True, "reason": "transient_error"})
+                raise
+            try:
+                passed, details = self._evaluate_control_state(control, params, state_checks)
+            except Exception as exc:
+                if not _is_transient_uia_com_error(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if params.optional:
+                        return self._passed({"matched": False, "optional": True, "reason": "transient_error"})
+                    raise
+                time.sleep(min(remaining, _LOCATOR_LOOKUP_POLL_SECONDS))
+                continue
+            if passed:
+                return self._passed(details)
+            if details.get("field") == "text" and details.get("state") == "not_applicable":
+                if params.optional:
+                    return self._passed({"matched": False, "optional": True, **details})
+                return self._failed(
+                    "assertion_error",
+                    "Windows control state assertion failed.",
+                    output=details,
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if params.optional:
+                    return self._passed({"matched": False, "optional": True, **details})
+                return self._failed(
+                    "assertion_error",
+                    "Windows control state assertion failed.",
+                    output=details,
+                )
+            time.sleep(min(remaining, _LOCATOR_LOOKUP_POLL_SECONDS))
+
+    def _evaluate_control_state(
+        self,
+        control: Any,
+        params: WindowsAssertStateParams,
+        state_checks: tuple[tuple[str, bool], ...],
+    ) -> tuple[bool, dict[str, object]]:
+        verified: dict[str, object] = {}
+        if params.text is not None:
+            text_assertion = params.text
+            actual_text, resolved_attr, text_state = self._read_control_text_for_assertion(control, text_assertion.attribute)
+            if text_assertion.equals is not None:
+                matched = actual_text is not None and actual_text == text_assertion.equals
+                expected_text: object = text_assertion.equals
+                operator = "equals"
+            else:
+                matched = actual_text is not None and text_assertion.contains is not None and text_assertion.contains in actual_text
+                expected_text = text_assertion.contains
+                operator = "contains"
+            if not matched:
+                return False, {
+                    "field": "text",
+                    "attribute": resolved_attr,
+                    "operator": operator,
+                    "expected": expected_text,
+                    "actual": actual_text,
+                    "state": text_state,
+                }
+            verified["text"] = {
+                "attribute": resolved_attr,
+                "operator": operator,
+                "expected": expected_text,
+                "actual": actual_text,
+            }
+        for field, expected in state_checks:
+            obs = self._read_control_inspect_attribute(control, field, is_password=False, control_type=None)
+            actual = obs["value"] if obs["state"] == "value" else None
+            if actual is not expected:
+                return False, {
+                    "field": field,
+                    "expected": expected,
+                    "actual": actual,
+                    "state": obs["state"],
+                }
+            verified[field] = expected
+        return True, verified
+
+    def _read_control_text_for_assertion(self, control: Any, attribute: str) -> tuple[str | None, str, str]:
+        control_type = self._element_attr(control, "control_type")
+        is_password = self._is_password_element(control, control_type=control_type)
+        if is_password:
+            return None, attribute, "not_applicable"
+        if attribute != "auto":
+            obs = self._read_control_inspect_attribute(control, attribute, is_password=False, control_type=control_type)
+            value = obs["value"] if obs["state"] == "value" and isinstance(obs["value"], str) else None
+            return value, attribute, str(obs["state"])
+        for candidate in ("value", "title", "text"):
+            obs = self._read_control_inspect_attribute(control, candidate, is_password=False, control_type=control_type)
+            if obs["state"] == "value" and isinstance(obs["value"], str):
+                return obs["value"], candidate, "value"
+        return None, "auto", "unavailable"
+
     def _assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]:
         window = self._require_window()
         locator = params.locator.model_dump(exclude_none=True)
@@ -1127,6 +1255,133 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     @_windows_driver_tool("uiSnapshot", description="Return the current Windows window control tree snapshot.")
     def ui_snapshot(self, params: WindowsUiSnapshotParams) -> dict[str, object]:
         return self._run_sync(self._ui_snapshot)
+
+    @_windows_driver_tool(
+        "inspectElement",
+        description=("Inspect one uniquely resolved Windows control via locator. Returns unclipped safe values and explicit observation states; password control title, text, and value are withheld."),
+    )
+    def inspect_element(self, params: WindowsInspectElementParams) -> dict[str, object]:
+        return self._run_sync(lambda: self._inspect_element(params))
+
+    def _inspect_element(self, params: WindowsInspectElementParams) -> dict[str, object]:
+        deadline = time.monotonic() + _LOCATOR_LOOKUP_TIMEOUT_SECONDS
+        locator = params.locator.model_dump(mode="python", exclude_none=True)
+        while True:
+            control, _ = self._poll_control_from_kwargs(locator, deadline=deadline)
+            try:
+                control_type = self._element_attr(control, "control_type")
+                is_password = self._is_password_element(control, control_type=control_type)
+                projected: dict[str, dict[str, object]] = {}
+                for attr in params.attributes:
+                    projected[attr] = self._read_control_inspect_attribute(
+                        control,
+                        attr,
+                        is_password=is_password,
+                        control_type=control_type,
+                    )
+                return self._passed({"attributes": projected})
+            except Exception as exc:
+                if not _is_transient_uia_com_error(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(remaining, _LOCATOR_LOOKUP_POLL_SECONDS))
+
+    def _read_control_inspect_attribute(
+        self,
+        control: Any,
+        attr: str,
+        *,
+        is_password: bool,
+        control_type: str | None,
+    ) -> dict[str, object]:
+        if is_password and attr in {"title", "text", "value"}:
+            return {"state": "not_applicable", "value": None}
+        if attr == "title":
+            raw = self._read_control_property(getattr(control, "window_text", None))
+            if isinstance(raw, str):
+                return {"state": "value", "value": raw}
+            return {"state": "unavailable", "value": None}
+        if attr == "text":
+            raw = self._read_control_property(getattr(control, "texts", None))
+            if isinstance(raw, (list, tuple)):
+                parts = [item for item in raw if isinstance(item, str) and item]
+                if parts:
+                    return {"state": "value", "value": "\n".join(parts)}
+            fallback = self._read_control_property(getattr(control, "window_text", None))
+            if isinstance(fallback, str):
+                return {"state": "value", "value": fallback}
+            return {"state": "unavailable", "value": None}
+        if attr == "value":
+            raw = self._read_control_property(getattr(control, "get_value", None))
+            if isinstance(raw, str):
+                return {"state": "value", "value": raw}
+            return {"state": "unavailable", "value": None}
+        if attr == "control_type":
+            val = control_type if control_type is not None else self._element_attr(control, "control_type")
+            return {"state": "value", "value": val} if val is not None else {"state": "unavailable", "value": None}
+        if attr in {"automation_id", "class_name"}:
+            val = self._element_attr(control, attr)
+            return {"state": "value", "value": val} if val is not None else {"state": "unavailable", "value": None}
+        if attr == "enabled":
+            raw = self._read_control_property(getattr(control, "is_enabled", None))
+            return {"state": "value", "value": raw} if type(raw) is bool else {"state": "unavailable", "value": None}
+        if attr == "visible":
+            raw = self._read_control_visibility_for_inspect(control)
+            return {"state": "value", "value": raw} if type(raw) is bool else {"state": "unavailable", "value": None}
+        if attr == "focused":
+            raw = self._read_control_property(getattr(control, "has_keyboard_focus", None))
+            return {"state": "value", "value": raw} if type(raw) is bool else {"state": "unavailable", "value": None}
+        if attr == "selected":
+            raw = self._read_control_property(getattr(control, "is_selected", None))
+            return {"state": "value", "value": raw} if type(raw) is bool else {"state": "unavailable", "value": None}
+        if attr == "checked":
+            toggle = self._read_control_property(getattr(control, "get_toggle_state", None))
+            if type(toggle) is int:
+                return {"state": "value", "value": toggle == 1}
+            return {"state": "unavailable", "value": None}
+        if attr == "bounds":
+            rect_fn = getattr(control, "rectangle", None)
+            rect = self._read_control_property(rect_fn)
+            if rect is not None:
+                try:
+                    left = int(rect.left)
+                    top = int(rect.top)
+                    right = int(rect.right)
+                    bottom = int(rect.bottom)
+                except (AttributeError, TypeError, ValueError):
+                    return {"state": "unavailable", "value": None}
+                return {
+                    "state": "value",
+                    "value": {"x": left, "y": top, "width": right - left, "height": bottom - top},
+                }
+            return {"state": "unavailable", "value": None}
+        return {"state": "unavailable", "value": None}
+
+    def _read_control_property(self, func: Any) -> Any:
+        if not callable(func):
+            return None
+        try:
+            return func()
+        except Exception as exc:
+            if _is_transient_uia_com_error(exc):
+                raise
+            return None
+
+    def _read_control_visibility_for_inspect(self, control: Any) -> bool | None:
+        if self._native_uia_element(control) is not None or self._native_win32_hwnd(control) is not None:
+            try:
+                return self._control_is_visible(control)
+            except Exception as exc:
+                if _is_transient_uia_com_error(exc):
+                    raise
+                return None
+        is_visible = getattr(control, "is_visible", None)
+        if callable(is_visible):
+            raw = self._read_control_property(is_visible)
+            return raw if type(raw) is bool else None
+        return is_visible if type(is_visible) is bool else None
 
     def _ui_snapshot(self) -> dict[str, object]:
         window = self._require_window()

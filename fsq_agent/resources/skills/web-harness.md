@@ -11,7 +11,7 @@ Use when `harness.platform` is Web. This skill contains Web-specific stability g
 - Refresh the snapshot after relevant state changes or when a target is stale or missing. Do not retry an ambiguous locator unchanged.
 - Do not infer that a page changed from a screenshot path alone. Use a fresh snapshot or assertion after the action.
 - Treat screenshots as evidence artifacts. They can support debugging, but they do not replace `ui_snapshot` for action targeting.
-- Use `inspect_with_ai` (`inspectWithAI`) with `mode: "extract"` only to read genuinely pixel-only Canvas, chart, map, or image content when `ui_snapshot` does not expose it. It is a read-only observation, never an assertion or UI action; `mode: "locate"` is unavailable on Web (`pointer_mapping_unavailable`). Host upload authorization defaults to `allow_provider_upload=False`; on `privacy_blocked` or `provider_unavailable`, stop all visual AI calls for this task and leave any required visual check unverified.
+- Use `inspect_with_ai` (`inspectWithAI`) with `mode: "extract"` only to read genuinely pixel-only Canvas, chart, map, or image content when `ui_snapshot` does not expose it. It is a read-only observation, never an assertion or UI action; `mode: "locate"` is unavailable on Web (`pointer_mapping_unavailable`). When eligible in current Run policy, invoke visual AI tools directly; per-frame upload authorization (`allow_provider_upload`) is enforced by the host runtime. On `privacy_blocked` or `provider_unavailable`, stop all visual AI calls for this task and leave any required visual check unverified.
 
 ## Verification and Assertion Rules
 

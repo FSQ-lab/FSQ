@@ -121,8 +121,37 @@ def _exit_code_label(exit_code: int) -> str:
     return _EXIT_CODE_LABELS.get(exit_code, "error")
 
 
+def _configure_standard_streams_utf8() -> None:
+    from contextlib import suppress
+
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with suppress(Exception):
+                reconfigure(encoding="utf-8", errors="replace")
+
+
+def _safe_echo(message: object, *, err: bool = False) -> None:
+    try:
+        click.echo(message, err=err)
+    except UnicodeEncodeError:
+        stream = sys.stderr if err else sys.stdout
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe_text = str(message).encode(encoding, errors="replace").decode(encoding, errors="replace")
+        click.echo(safe_text, err=err)
+
+
+def _echo_json(payload: object, *, indent: int | None = None, default: Any = None, err: bool = False) -> None:
+    text = json.dumps(payload, indent=indent, ensure_ascii=False, default=default)
+    try:
+        click.echo(text, err=err)
+    except UnicodeEncodeError:
+        click.echo(json.dumps(payload, indent=indent, ensure_ascii=True, default=default), err=err)
+
+
 class ProtocolGroup(click.Group):
     def main(self, args=None, prog_name=None, complete_var=None, standalone_mode=True, **extra):
+        _configure_standard_streams_utf8()
         invocation_args = list(args) if args is not None else sys.argv[1:]
         extra_obj = extra.get("obj")
         if isinstance(extra_obj, dict):
@@ -155,7 +184,7 @@ class ProtocolGroup(click.Group):
                 action="Run the command with --help and correct its arguments.",
             )
             op = _requested_operation(invocation_args)
-            click.echo(json.dumps(_error_record_with_diagnosis(error, operation=op), ensure_ascii=False))
+            _echo_json(_error_record_with_diagnosis(error, operation=op))
             if standalone_mode:
                 raise SystemExit(ExitCode.USAGE) from exc
             raise click.exceptions.Exit(ExitCode.USAGE) from exc
@@ -250,7 +279,7 @@ def _top_level_error(error: ApplicationError, output: str, operation: str, stand
     if output == "human":
         _emit_human_error(error, exit_code)
     else:
-        click.echo(json.dumps(_error_record_with_diagnosis(error, operation=operation), ensure_ascii=False, default=str))
+        _echo_json(_error_record_with_diagnosis(error, operation=operation), default=str)
     if standalone_mode:
         raise SystemExit(exit_code) from error
     raise click.exceptions.Exit(exit_code) from error
@@ -271,14 +300,11 @@ def _emit_version(context: click.Context, _param: click.Parameter, value: bool) 
     output = _requested_output(invocation_args if isinstance(invocation_args, list) else sys.argv[1:])
     if output == "human":
         prog_name = context.info_name or "fsq"
-        click.echo(f"{prog_name} {resolved_version}")
+        _safe_echo(f"{prog_name} {resolved_version}")
     else:
-        click.echo(
-            json.dumps(
-                result_record({"version": resolved_version}, operation="version", status="success"),
-                ensure_ascii=False,
-                default=str,
-            )
+        _echo_json(
+            result_record({"version": resolved_version}, operation="version", status="success"),
+            default=str,
         )
     context.exit(ExitCode.SUCCESS)
 
@@ -1144,7 +1170,7 @@ def runs_logs(context: click.Context, run_id: str, platform: str | None, levels:
                 if pf_tag:
                     suffix_parts.append(f"failure={pf_tag}")
             suffix = f"  [{' '.join(suffix_parts)}]" if suffix_parts else ""
-            click.echo(f"{event.time or '—'}  {event.level or 'info'}  {event.phase or '—'}  {event.tool or event.label or '—'}  {event.status or '—'}  {(event.message or '')[:160]}{suffix}")
+            _safe_echo(f"{event.time or '—'}  {event.level or 'info'}  {event.phase or '—'}  {event.tool or event.label or '—'}  {event.status or '—'}  {(event.message or '')[:160]}{suffix}")
     elif context.obj["output"] == "jsonl":
         terminal = {key: value for key, value in result.model_dump(mode="json").items() if key != "events"}
         _emit_terminal(context, terminal, events=[event.model_dump(mode="json") for event in result.events])
@@ -1290,24 +1316,18 @@ def _emit(context: click.Context, value: object) -> None:
             _render_case_suite(enriched)
         elif isinstance(enriched, list):
             for item in enriched:
-                click.echo(json.dumps(item, ensure_ascii=False) if isinstance(item, dict) else item)
+                _echo_json(item) if isinstance(item, dict) else _safe_echo(item)
         else:
-            click.echo(json.dumps(enriched, indent=2, ensure_ascii=False, default=str))
+            _echo_json(enriched, indent=2, default=str)
     else:
-        click.echo(
-            json.dumps(
-                _machine_result_record(operation, enriched),
-                ensure_ascii=False,
-                default=str,
-            )
-        )
+        _echo_json(_machine_result_record(operation, enriched), default=str)
 
 
 def _emit_terminal(context: click.Context, value: object, *, events: list[dict[str, object]] | None = None) -> None:
     if context.obj["output"] == "jsonl":
         operation = _context_operation(context)
         for event in events or []:
-            click.echo(json.dumps(event_record(event, operation=operation), ensure_ascii=False, default=str))
+            _echo_json(event_record(event, operation=operation), default=str)
     _emit(context, value)
 
 
@@ -1398,10 +1418,10 @@ def _emit_sandbox_outcome(context: click.Context, outcome: object) -> None:
 
 
 def _emit_human_error(error: ApplicationError, exit_code: int) -> None:
-    click.echo(f"Error: {error.message}", err=True)
-    click.echo(f"Code: {error.code.value} (exit {exit_code}, {_exit_code_label(exit_code)})", err=True)
+    _safe_echo(f"Error: {error.message}", err=True)
+    _safe_echo(f"Code: {error.code.value} (exit {exit_code}, {_exit_code_label(exit_code)})", err=True)
     if error.action:
-        click.echo(f"Action: {error.action}", err=True)
+        _safe_echo(f"Action: {error.action}", err=True)
     _emit_safe_internal_diagnostic(error)
 
 
@@ -1411,7 +1431,7 @@ def _application_error(context: click.Context, error: ApplicationError, *, exit_
         _emit_human_error(error, resolved_exit)
     else:
         try:
-            click.echo(json.dumps(_error_record_with_diagnosis(error, operation=_context_operation(context)), ensure_ascii=False, default=str))
+            _echo_json(_error_record_with_diagnosis(error, operation=_context_operation(context)), default=str)
         except OSError as exc:
             raise click.exceptions.Exit(ExitCode.INTERNAL) from exc
     raise click.exceptions.Exit(resolved_exit)
@@ -1540,9 +1560,9 @@ def _execution_progress(context: click.Context):
 
     def progress(event: dict[str, object]) -> None:
         if output == "jsonl":
-            click.echo(json.dumps(event_record(event, operation=operation), ensure_ascii=False, default=str))
+            _echo_json(event_record(event, operation=operation), default=str)
         elif output == "human":
-            click.echo(event.get("message") or event.get("title") or event.get("phase", ""))
+            _safe_echo(event.get("message") or event.get("title") or event.get("phase", ""))
 
     return progress
 

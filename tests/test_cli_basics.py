@@ -122,3 +122,73 @@ def test_all_public_commands_and_options_define_help_text() -> None:
 
     assert not missing_command_help, f"Commands missing help text: {missing_command_help}"
     assert not missing_option_help, f"Options missing help text: {missing_option_help}"
+
+
+def test_cli_entry_reconfigures_standard_streams_to_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.adapters.cli import _main as cli_main
+
+    calls: list[tuple[str, str, str]] = []
+
+    class _ReconfigurableStream:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        def reconfigure(self, *, encoding: str, errors: str) -> None:
+            calls.append((self._name, encoding, errors))
+
+    monkeypatch.setattr(cli_main.sys, "stdout", _ReconfigurableStream("stdout"))
+    monkeypatch.setattr(cli_main.sys, "stderr", _ReconfigurableStream("stderr"))
+
+    cli_main._configure_standard_streams_utf8()
+
+    assert calls == [
+        ("stdout", "utf-8", "replace"),
+        ("stderr", "utf-8", "replace"),
+    ]
+
+
+def test_cli_echo_helpers_fallback_on_non_utf8_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import json
+
+    from fsq_agent.adapters.cli import _main as cli_main
+
+    # Simulate a non-reconfigurable GBK/cp936 stdout that rejects emoji/curly-quotes.
+    raw_buf = io.BytesIO()
+    gbk_stdout = io.TextIOWrapper(raw_buf, encoding="gbk", errors="strict")
+    monkeypatch.setattr(cli_main.sys, "stdout", gbk_stdout)
+
+    payload = {"title": "中文标题 🚀 \u201cquoted\u201d", "status": "passed"}
+    cli_main._echo_json(payload)
+    gbk_stdout.flush()
+    emitted_json = raw_buf.getvalue().decode("gbk").strip()
+    assert json.loads(emitted_json) == payload
+
+    raw_buf.seek(0)
+    raw_buf.truncate(0)
+    cli_main._safe_echo("Hello 🚀 world")
+    gbk_stdout.flush()
+    emitted_text = raw_buf.getvalue().decode("gbk").strip()
+    assert emitted_text == "Hello ? world"
+
+
+def test_cli_jsonl_progress_survives_cp1252_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import json
+
+    from fsq_agent.adapters.cli import _main as cli_main
+
+    raw_buf = io.BytesIO()
+    cp1252_stdout = io.TextIOWrapper(raw_buf, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(cli_main.sys, "stdout", cp1252_stdout)
+
+    ctx = click.Context(main, info_name="fsq", obj={"output": "jsonl"})
+    sub_ctx = click.Context(click.Command("create"), parent=ctx, info_name="create", obj={"output": "jsonl"})
+    progress = cli_main._execution_progress(sub_ctx)
+
+    progress({"phase": "executing", "message": "ui_snapshot: 微软 Edge 🚀"})
+    cp1252_stdout.flush()
+
+    record = json.loads(raw_buf.getvalue().decode("cp1252").strip())
+    assert record["type"] == "event"
+    assert record["event"]["message"] == "ui_snapshot: 微软 Edge 🚀"

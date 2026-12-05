@@ -1594,6 +1594,90 @@ def test_ios_text_view_paste_restores_clipboard_without_replaying_unknown_write(
         assert result["status"] == "passed"
 
 
+@pytest.mark.parametrize("already_focused", [False, True])
+def test_ios_text_view_paste_focuses_unfocused_element_before_long_click(monkeypatch: pytest.MonkeyPatch, already_focused: bool) -> None:
+    session = FakeSession()
+    text = "Focused paste body"
+    editor = FakeElement(
+        by="accessibility id",
+        value="composer",
+        attrs={
+            "id": ("value", "composer"),
+            "type": ("value", "XCUIElementTypeTextView"),
+            "value": ("value", ""),
+            "focused": ("value", already_focused),
+        },
+    )
+    session.elements[("accessibility id", "composer", None)] = editor
+    monkeypatch.setattr(session.device, "get_clipboard_text", lambda **kwargs: "", raising=False)
+    monkeypatch.setattr(session.device, "set_clipboard_text", lambda value, **kwargs: None, raising=False)
+
+    def paste(**kwargs: object) -> None:
+        editor.attrs["value"] = ("value", text)
+
+    menu_query = '(type == "XCUIElementTypeMenuItem" OR type == "XCUIElementTypeButton") AND (label == "Paste" OR name == "Paste")'
+    menu = FakeElement(by="-ios predicate string", value=menu_query)
+    monkeypatch.setattr(menu, "click", Mock(side_effect=paste))
+    session.elements[("-ios predicate string", menu_query, None)] = menu
+    driver = AppiumConnectIOSDriver(session=session)
+    try:
+        result = driver.input_text(IOSInputTextParams(locator=IOSLocator(accessibility_id="composer"), text=text, clear=False))
+    finally:
+        driver.close()
+
+    assert result["status"] == "passed"
+    gesture_calls = [name for name, _ in editor.calls if name in {"click", "long_click"}]
+    assert gesture_calls == (["long_click"] if already_focused else ["click", "long_click"])
+
+
+@pytest.mark.parametrize(
+    ("text_len", "action_timeout", "expected_timeout"),
+    [
+        (10, 15.0, 20.4),
+        (1500, 15.0, 80.0),
+        (10000, 15.0, 300.0),
+        (10, 350.0, 355.0),
+    ],
+)
+def test_ios_send_editable_text_scales_operation_control_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    text_len: int,
+    action_timeout: float,
+    expected_timeout: float,
+) -> None:
+    session = FakeSession()
+    recorded_controls: list[tuple[str, Any]] = []
+    text = "a" * text_len
+    field = FakeElement(
+        by="accessibility id",
+        value="body_field",
+        attrs={"id": ("value", "body_field"), "type": ("value", "XCUIElementTypeTextField"), "value": ("value", "")},
+    )
+
+    def send_keys(value: str, *, wait_timeout_seconds: float, control: object = None) -> None:
+        recorded_controls.append(("send_keys", control))
+        raise type("CommandError", (RuntimeError,), {"code": "command_failed", "request_state": "response_received"})("fallback")
+
+    def send_macos_keys(keys: list[str], *, wait_timeout_seconds: float, control: object = None) -> None:
+        recorded_controls.append(("send_macos_keys", control))
+        field.attrs["value"] = ("value", "".join(keys))
+
+    monkeypatch.setattr(field, "send_keys", send_keys)
+    monkeypatch.setattr(field, "send_macos_keys", send_macos_keys)
+    session.elements[("accessibility id", "body_field", None)] = field
+    driver = AppiumConnectIOSDriver(session=session, action_timeout_seconds=action_timeout)
+    monkeypatch.setattr(driver, "_operation_control", lambda timeout_seconds: SimpleNamespace(timeout_seconds=timeout_seconds))
+    try:
+        result = driver.input_text(IOSInputTextParams(locator=IOSLocator(accessibility_id="body_field"), text=text, clear=False))
+    finally:
+        driver.close()
+
+    assert result["status"] == "passed"
+    assert [name for name, _ in recorded_controls] == ["send_keys", "send_macos_keys"]
+    for _, control in recorded_controls:
+        assert control.timeout_seconds == pytest.approx(expected_timeout)
+
+
 @pytest.mark.parametrize(("uid", "changed_id"), [(None, False), ("editor-uid", False), ("editor-uid", True)])
 def test_ios_input_binds_text_view_when_swiftui_container_shares_id(monkeypatch: pytest.MonkeyPatch, uid: str | None, changed_id: bool) -> None:
     session = FakeSession()

@@ -5,6 +5,8 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 ## [Unreleased]
 
 - Add Windows `assertElementsOrder` to record and replay deterministic horizontal or vertical control order checks, including Edge tab reordering (#138).
+- Accept verification evidence whose meaning is established by visible UI context without relaxing exact requirements. Ground open relative periods in observed application data and continue independent deliverables when a prerequisite is blocked (#72).
+- Reduce repeated locator recovery and app switching during dynamic runs. Report iOS action-condition timeouts distinctly from generic backend failures (#71).
 
 ## [0.4.8] - 2026-12-03
 

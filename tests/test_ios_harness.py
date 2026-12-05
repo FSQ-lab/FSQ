@@ -1243,6 +1243,37 @@ def test_ios_swipe_safe_interior_ranges_and_validated_element_insets() -> None:
     assert off_res["failure_category"] == "action_error"
 
 
+@pytest.mark.parametrize("request_state", ["not_sent", "response_unknown"])
+def test_ios_tap_condition_timeout_is_action_failure_without_replay(request_state: str) -> None:
+    session = FakeSession()
+    error = TargetError("condition_timeout", "private backend details")
+    error.request_state = request_state
+    click = Mock(side_effect=error)
+    session.default_element.click = click  # type: ignore[method-assign]
+    driver = AppiumConnectIOSDriver(session=session)
+    try:
+        result = IOSHarness(driver).invoke_action(
+            ExecutableStep(
+                step_id="tap",
+                kind="action",
+                action_name="tap_on",
+                params={"locator": {"accessibility_id": "btn_general"}},
+            ),
+            HarnessContext(platform="ios"),
+        )
+    finally:
+        driver.close()
+
+    assert result.status == "failed"
+    assert result.failure_category == "action_error"
+    assert result.error_message == "iOS action condition timed out."
+    assert result.metadata["backend_code"] == "condition_timeout"
+    assert result.metadata["request_state"] == request_state
+    assert result.metadata.get("resolution_reason") not in {"not_found", "ambiguous"}
+    assert "private backend details" not in result.model_dump_json()
+    click.assert_called_once()
+
+
 @pytest.mark.parametrize("fallback", [False, True])
 def test_ios_bare_ambiguity_attributes_only_actual_lookup_branch(fallback: bool) -> None:
     session = FakeSession()

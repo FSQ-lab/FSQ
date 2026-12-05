@@ -60,10 +60,14 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
 _T = TypeVar("_T")
+_UNSET: Any = object()
 
 DEFAULT_IOS_PAGE_SOURCE_MAX_DEPTH = 12
 DEFAULT_IOS_ACTION_TIMEOUT_SECONDS = 15
 DEFAULT_IOS_NEW_COMMAND_TIMEOUT_SECONDS = 900.0
+DEFAULT_IOS_XCUITEST_WAIT_FOR_IDLE_TIMEOUT_SECONDS = 2.0
+DEFAULT_IOS_XCUITEST_ANIMATION_COOL_OFF_TIMEOUT_SECONDS = 1.0
+DEFAULT_WDA_UPSTREAM_WAIT_FOR_IDLE_TIMEOUT_SECONDS = 10.0
 DEFAULT_IOS_SNAPSHOT_SOURCE_PREVIEW_CHARS = 2000
 DEFAULT_IOS_SNAPSHOT_TEXT_LIMIT_CHARS = 160
 DEFAULT_MANAGED_STARTUP_TIMEOUT_SECONDS = 60.0
@@ -423,34 +427,42 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
         action_timeout_seconds: int = DEFAULT_IOS_ACTION_TIMEOUT_SECONDS,
         new_command_timeout_seconds: float | None = DEFAULT_IOS_NEW_COMMAND_TIMEOUT_SECONDS,
         wda_launch_timeout_ms: int | None = None,
-        xcuitest_wait_for_idle_timeout_seconds: float | None = None,
+        xcuitest_wait_for_idle_timeout_seconds: float | None = _UNSET,
         xcuitest_snapshot_max_depth: int | None = None,
         xcuitest_accessibility_deadline_seconds: float | None = None,
-        xcuitest_animation_cool_off_timeout_seconds: float | None = None,
+        xcuitest_animation_cool_off_timeout_seconds: float | None = _UNSET,
         xcuitest_page_source_excluded_attributes: Sequence[str] | None = None,
         xcode_org_id: str | None = None,
         xcode_signing_id: str | None = None,
         updated_wda_bundle_id: str | None = None,
         session: object | None = None,
     ) -> None:
+        wait_for_idle_supplied = xcuitest_wait_for_idle_timeout_seconds is not _UNSET
+        animation_cool_off_supplied = xcuitest_animation_cool_off_timeout_seconds is not _UNSET
         if session is not None and (
-            xcuitest_wait_for_idle_timeout_seconds is not None
+            (wait_for_idle_supplied and xcuitest_wait_for_idle_timeout_seconds is not None)
             or xcuitest_snapshot_max_depth is not None
             or xcuitest_accessibility_deadline_seconds is not None
-            or xcuitest_animation_cool_off_timeout_seconds is not None
+            or (animation_cool_off_supplied and xcuitest_animation_cool_off_timeout_seconds is not None)
             or xcuitest_page_source_excluded_attributes is not None
         ):
             raise ConfigurationError("Initial XCUITest WDA session policies cannot be applied to a borrowed iOS Session.")
+        effective_wait_for_idle_timeout_seconds = (
+            None if session is not None else (xcuitest_wait_for_idle_timeout_seconds if wait_for_idle_supplied else DEFAULT_IOS_XCUITEST_WAIT_FOR_IDLE_TIMEOUT_SECONDS)
+        )
+        effective_animation_cool_off_timeout_seconds = (
+            None if session is not None else (xcuitest_animation_cool_off_timeout_seconds if animation_cool_off_supplied else DEFAULT_IOS_XCUITEST_ANIMATION_COOL_OFF_TIMEOUT_SECONDS)
+        )
         settings = IOSHarnessSettings.model_validate(
             {
                 "page_source_max_depth": page_source_max_depth,
                 "action_timeout_seconds": action_timeout_seconds,
                 "new_command_timeout_seconds": new_command_timeout_seconds,
                 "wda_launch_timeout_ms": wda_launch_timeout_ms,
-                "xcuitest_wait_for_idle_timeout_seconds": xcuitest_wait_for_idle_timeout_seconds,
+                "xcuitest_wait_for_idle_timeout_seconds": effective_wait_for_idle_timeout_seconds,
                 "xcuitest_snapshot_max_depth": xcuitest_snapshot_max_depth,
                 "xcuitest_accessibility_deadline_seconds": xcuitest_accessibility_deadline_seconds,
-                "xcuitest_animation_cool_off_timeout_seconds": xcuitest_animation_cool_off_timeout_seconds,
+                "xcuitest_animation_cool_off_timeout_seconds": effective_animation_cool_off_timeout_seconds,
                 "xcuitest_page_source_excluded_attributes": xcuitest_page_source_excluded_attributes,
             }
         )
@@ -579,7 +591,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
             element.long_click(
                 duration_ms=duration_ms,
                 wait_timeout_seconds=self._wait_timeout(),
-                control=self._operation_control(max(5.0, float(self.action_timeout_seconds) + (duration_ms / 1000.0) + 5.0)),
+                control=self._operation_control(self._gesture_control_timeout_seconds(duration_ms)),
             )
             return self._passed({"duration_ms": duration_ms})
 
@@ -920,7 +932,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
     def _swipe_impl(self, params: IOSSwipeParams, diagnostic_target: _TargetDiagnostics) -> dict[str, object]:
         session = self._ensure_session_impl()
         duration_ms = int(params.duration) if params.duration is not None else DEFAULT_SWIPE_DURATION_MS
-        control = self._operation_control(max(5.0, float(self.action_timeout_seconds) + (duration_ms / 1000.0) + 5.0))
+        control = self._operation_control(self._gesture_control_timeout_seconds(duration_ms))
 
         if params.start is not None and params.end is not None:
             data = params.model_dump(mode="json", exclude_none=True)
@@ -2557,11 +2569,24 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
             return max(base, float(self.xcuitest_accessibility_deadline_seconds) + 10.0)
         return base
 
+    def _effective_wait_for_idle_timeout_seconds(self) -> float:
+        if self.xcuitest_wait_for_idle_timeout_seconds is None:
+            return DEFAULT_WDA_UPSTREAM_WAIT_FOR_IDLE_TIMEOUT_SECONDS
+        return float(self.xcuitest_wait_for_idle_timeout_seconds)
+
     def _action_control_timeout_seconds(self) -> float:
         base = max(5.0, float(self.action_timeout_seconds) + 5.0)
+        effective_idle = self._effective_wait_for_idle_timeout_seconds()
+        timeout = max(base, (2.0 * effective_idle) + 5.0)
         if self.xcuitest_accessibility_deadline_seconds is not None:
-            return max(base, float(self.xcuitest_accessibility_deadline_seconds) + 5.0)
-        return base
+            timeout = max(timeout, float(self.xcuitest_accessibility_deadline_seconds) + 5.0)
+        return timeout
+
+    def _gesture_control_timeout_seconds(self, duration_ms: int) -> float:
+        duration_seconds = duration_ms / 1000.0
+        base = max(5.0, float(self.action_timeout_seconds) + duration_seconds + 5.0)
+        effective_idle = self._effective_wait_for_idle_timeout_seconds()
+        return max(base, (2.0 * effective_idle) + duration_seconds + 10.0)
 
     def _text_input_control_timeout_seconds(self, text: str) -> float:
         base = self._action_control_timeout_seconds()

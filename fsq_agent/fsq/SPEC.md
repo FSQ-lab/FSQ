@@ -126,7 +126,7 @@ Step kind mapping for known actions is owned by capability metadata:
 | `killApp` | `teardown` |
 | `startBrowser` | `setup` |
 | `closeBrowser` | `teardown` |
-| `assert`, `assertVisible`, `assertNotVisible`, `assertText`, `assertElementsOrder`, `assertWithAI` | `assertion` |
+| `assert`, `assertState`, `assertVisible`, `assertNotVisible`, `assertText`, `assertElementsOrder`, `assertWithAI` | `assertion` |
 | `takeScreenshot`, `startRecording`, `stopRecording`, `uiSnapshot`, `inspectElement`, `inspectWithAI`, `sampleColor` | `observation` |
 | `waitMs` | `action` |
 | all other commands | `action` |

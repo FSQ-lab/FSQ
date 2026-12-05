@@ -32,12 +32,14 @@ from fsq_agent.models import (
     SampleColorParams,
     VisualImageBounds,
     WindowsAssertNotVisibleParams,
+    WindowsAssertStateParams,
     WindowsAssertVisibleParams,
     WindowsAssertWithAIParams,
     WindowsClickOnParams,
     WindowsDoubleClickOnParams,
     WindowsDragToParams,
     WindowsHoverOnParams,
+    WindowsInspectElementParams,
     WindowsInspectWithAIParams,
     WindowsKillAppParams,
     WindowsLaunchAppParams,
@@ -131,6 +133,14 @@ class FakeWindowsDriver(AIAssertionBackendToolMixin):
     def assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]:
         return self._record("assert_not_visible", params)
 
+    @_windows_driver_tool("assertState", description="Assert deterministic text and/or boolean state on one uniquely located Windows control.")
+    def assert_state(self, params: WindowsAssertStateParams) -> dict[str, object]:
+        return self._record("assert_state", params)
+
+    @_windows_driver_tool("inspectElement", description="Inspect one uniquely resolved Windows control via locator.")
+    def inspect_element(self, params: WindowsInspectElementParams) -> dict[str, object]:
+        return self._record("inspect_element", params)
+
     @_windows_driver_tool("assertWithAI", description="Evaluate an explicit Windows visual assertion with AI.")
     def assert_with_ai(self, params: WindowsAssertWithAIParams) -> dict[str, object]:
         return self._run_ai_assertion_tool(params)
@@ -189,6 +199,8 @@ def test_windows_harness_dispatches_fsq_action_names_to_driver() -> None:
         ),
         ("assertVisible", {"target": "Verify Save is visible", "locator": {"title": "Save"}}, "assert_visible"),
         ("assertNotVisible", {"target": "Verify deleted item is absent", "locator": {"title": "Google", "parent_title": "Favorites bar"}}, "assert_not_visible"),
+        ("assertState", {"target": "Verify option is selected", "locator": {"title": "Open the new tab page", "control_type": "RadioButton"}, "selected": True}, "assert_state"),
+        ("inspectElement", {"target": "Read control attributes", "locator": {"title": "Save"}, "attributes": ["title", "enabled"]}, "inspect_element"),
         ("uiSnapshot", {}, "ui_snapshot"),
         ("killApp", {}, "kill_app"),
     ]
@@ -240,6 +252,14 @@ def test_windows_harness_action_space_returns_catalog_backed_schemas() -> None:
     assert schemas["drag_to"].fsq_action_name == "dragTo"
     assert schemas["ui_snapshot"].driver_method == "ui_snapshot"
     assert schemas["ui_snapshot"].fsq_action_name == "uiSnapshot"
+    assert "assert_state" in schemas
+    assert schemas["assert_state"].driver_method == "assert_state"
+    assert schemas["assert_state"].fsq_action_name == "assertState"
+    assert schemas["assert_state"].metadata["step_kind"] == "assertion"
+    assert "inspect_element" in schemas
+    assert schemas["inspect_element"].driver_method == "inspect_element"
+    assert schemas["inspect_element"].fsq_action_name == "inspectElement"
+    assert schemas["inspect_element"].metadata["step_kind"] == "observation"
 
 
 @pytest.mark.parametrize("private_param", ["app_path", "wait_for"])
@@ -2417,8 +2437,9 @@ def test_pywinauto_driver_control_returns_wrapper_for_exact_match() -> None:
     assert control is wrapper
 
 
-def test_pywinauto_driver_control_raises_without_title_match() -> None:
+def test_pywinauto_driver_control_raises_without_title_match(monkeypatch) -> None:
     from fsq_agent.core.harness._pywinauto_driver import PywinautoWindowsDriver
+    from fsq_agent.drivers.windows import _pywinauto
 
     class MissingControl:
         def exists(self) -> bool:
@@ -2432,9 +2453,16 @@ def test_pywinauto_driver_control_raises_without_title_match() -> None:
             self.calls.append(kwargs)
             return MissingControl()
 
+    now = 0.0
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
     window = FakeWindow()
     driver = PywinautoWindowsDriver()
     driver._resolve_main_window = lambda **kwargs: window  # type: ignore[method-assign]
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
 
     with pytest.raises(
         LookupError,
@@ -2442,7 +2470,8 @@ def test_pywinauto_driver_control_raises_without_title_match() -> None:
     ):
         driver._control_from_kwargs({"automation_id": "15"})  # type: ignore[attr-defined]
 
-    assert window.calls == [{"auto_id": "15", "found_index": 0}]
+    assert window.calls
+    assert all(call == {"auto_id": "15", "found_index": 0} for call in window.calls)
 
 
 def test_pywinauto_driver_hover_and_scroll_use_control_center(monkeypatch) -> None:
@@ -3363,3 +3392,59 @@ def test_windows_title_re_absence_distinguishes_win32_structure_read_failures(mo
             assert driver.assert_not_visible(params)["failure_category"] == "assertion_error"
     finally:
         driver.close()
+
+
+def test_windows_harness_capture_artifact_records_not_applicable_when_target_window_closed(tmp_path) -> None:
+    from fsq_agent.core.evidence import ArtifactStore
+    from fsq_agent.models import HarnessContext
+
+    class _ClosedWindowDriver:
+        backend = "pywinauto:uia"
+        app_path = r"C:\Apps\msedge.exe"
+        _launched = True
+
+        def screenshot(self) -> bytes:
+            raise RuntimeError("Failed to resolve Windows main window (no visible window)")
+
+        def ui_snapshot(self, params) -> dict[str, object]:
+            raise RuntimeError("Failed to resolve Windows main window (no visible window)")
+
+        def has_active_target_window(self) -> bool:
+            return False
+
+    store = ArtifactStore(run_dir=tmp_path)
+    harness = WindowsHarness(driver=_ClosedWindowDriver(), artifact_store=store)
+    ctx = HarnessContext(platform="windows", metadata={"app_launched": True, "app_path_configured": True})
+
+    shot_ref = harness.capture_artifact("screenshot", "after", ctx, "step-close", "settle")
+    assert shot_ref.availability == "not_applicable"
+    assert shot_ref.unavailable_reason == "windows_target_window_closed"
+    assert shot_ref.metadata.get("requested_artifact_kind") == "screenshot"
+
+    snap_ref = harness.capture_artifact("ui_snapshot", "after", ctx, "step-close", "settle")
+    assert snap_ref.availability == "not_applicable"
+    assert snap_ref.unavailable_reason == "windows_target_window_closed"
+    assert snap_ref.metadata.get("requested_artifact_kind") == "ui_snapshot"
+
+
+def test_windows_harness_capture_artifact_still_raises_when_target_window_is_active(tmp_path) -> None:
+    from fsq_agent.core.evidence import ArtifactStore
+    from fsq_agent.models import HarnessContext
+
+    class _ActiveWindowBrokenRenderDriver:
+        backend = "pywinauto:uia"
+        app_path = r"C:\Apps\msedge.exe"
+        _launched = True
+
+        def screenshot(self) -> bytes:
+            raise RuntimeError("PrintWindow failed for active bound window")
+
+        def has_active_target_window(self) -> bool:
+            return True
+
+    store = ArtifactStore(run_dir=tmp_path)
+    harness = WindowsHarness(driver=_ActiveWindowBrokenRenderDriver(), artifact_store=store)
+    ctx = HarnessContext(platform="windows", metadata={"app_launched": True, "app_path_configured": True})
+
+    with pytest.raises(RuntimeError, match="PrintWindow failed for active bound window"):
+        harness.capture_artifact("screenshot", "after", ctx, "step-render-fail", "settle")

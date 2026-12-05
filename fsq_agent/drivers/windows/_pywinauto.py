@@ -42,12 +42,14 @@ from fsq_agent.models import (
     WindowsAnchor,
     WindowsAssertElementsOrderParams,
     WindowsAssertNotVisibleParams,
+    WindowsAssertStateParams,
     WindowsAssertVisibleParams,
     WindowsAssertWithAIParams,
     WindowsClickOnParams,
     WindowsDoubleClickOnParams,
     WindowsDragToParams,
     WindowsHoverOnParams,
+    WindowsInspectElementParams,
     WindowsInspectWithAIParams,
     WindowsKillAppParams,
     WindowsLaunchAppParams,
@@ -64,9 +66,23 @@ WINDOW_LAUNCH_WAIT_FOR = "exists visible enabled"
 _WINDOW_READY_POLL_SECONDS = 0.200
 _STILL_ACTIVE_EXIT_CODE = 259
 _BORROWED_REUSE_HANDOFF_GRACE_SECONDS = 2.0
-_FOREGROUND_WAIT_SECONDS = 0.250
+_FOREGROUND_WAIT_SECONDS = 0.750
 _FOREGROUND_POLL_SECONDS = 0.010
 _FOREGROUND_ERROR = "Could not verify the Windows target or an owned popup as the foreground window (hwnd={hwnd})."
+_LOCATOR_LOOKUP_TIMEOUT_SECONDS = 4.0
+_LOCATOR_LOOKUP_POLL_SECONDS = 0.150
+_UIA_TRANSIENT_RETRY_MAX_ATTEMPTS = 3
+_UIA_TRANSIENT_RETRY_MAX_SECONDS = 1.5
+_UIA_TRANSIENT_RETRY_POLL_SECONDS = 0.100
+_TRANSIENT_UIA_COM_HRESULTS = frozenset(
+    {
+        0x80040201,  # UIA_E_ELEMENTNOTAVAILABLE
+        0x80131509,  # COR_E_INVALIDOPERATION (transient UIA tree refresh)
+        0x80010001,  # RPC_E_CALL_REJECTED
+        0x8001010A,  # RPC_E_SERVERCALL_RETRYLATER
+        0x80070578,  # HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE)
+    }
+)
 UI_SNAPSHOT_MAX_DEPTH = 48
 UI_SNAPSHOT_MAX_NODES = 2500
 UI_SNAPSHOT_MAX_CHILDREN = 250
@@ -138,6 +154,18 @@ _UWP_CORE_WINDOW_CLASS = "windows.ui.core.corewindow"
 
 class _PopupWindowDisappearedError(RuntimeError):
     """A popup vanished during the Win32 owner lookup without a native error code."""
+
+
+def _is_transient_uia_com_error(exc: BaseException) -> bool:
+    exc_type = type(exc)
+    exc_name = exc_type.__name__
+    exc_module = getattr(exc_type, "__module__", "")
+    if exc_name == "COMError" and exc_module.startswith("comtypes"):
+        hresult = getattr(exc, "hresult", None)
+        return isinstance(hresult, int) and (hresult & 0xFFFFFFFF) in _TRANSIENT_UIA_COM_HRESULTS
+    if isinstance(exc, OSError) and getattr(exc, "winerror", None) == _ERROR_INVALID_WINDOW_HANDLE:
+        return True
+    return exc_module.startswith("pywinauto.") and exc_name in {"ElementNotFoundError", "TimeoutError"}
 
 
 def _probe_foreground_diagnostic(probe: Callable[..., _T], *args: Any) -> _T | None:
@@ -351,6 +379,18 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 if owns_process is False:
                     self._owns_process = False
                 return window
+
+    def has_active_target_window(self) -> bool:
+        return self._run_sync(self._has_active_target_window)
+
+    def _has_active_target_window(self) -> bool:
+        if self.app_path and not self._launched:
+            return False
+        try:
+            self._resolve_main_window(wait=False)
+        except (LookupError, RuntimeError):
+            return False
+        return True
 
     def _select_target_window(
         self,
@@ -718,21 +758,34 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     def _cleanup_owned_target(self) -> None:
         if not self._launched:
             return
-        if self._session_binding_mode == "borrowed":
+        try:
+            if self._session_binding_mode == "borrowed":
+                return
+            if self._owns_process and self._app is not None:
+                kill = getattr(self._app, "kill", None)
+                if callable(kill):
+                    try:
+                        kill()
+                    except ProcessLookupError:
+                        return
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) in {87, _ERROR_INVALID_WINDOW_HANDLE}:
+                            return
+                        raise
+            elif self._bound_handle is not None and self._bound_handle not in self._pre_existing_handles and self._window_handle_exists(self._bound_handle):
+                try:
+                    application_cls = self._application_cls()
+                    connected = application_cls(backend=self.backend_kind).connect(handle=self._bound_handle)
+                    window = connected.window(handle=self._bound_handle)
+                    close_fn = getattr(window, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                except Exception:
+                    if not self._window_handle_exists(self._bound_handle):
+                        return
+                    raise
+        finally:
             self._reset_launch_state()
-            return
-        if self._owns_process and self._app is not None:
-            kill = getattr(self._app, "kill", None)
-            if callable(kill):
-                kill()
-        elif self._bound_handle is not None and self._bound_handle not in self._pre_existing_handles and self._window_handle_exists(self._bound_handle):
-            application_cls = self._application_cls()
-            connected = application_cls(backend=self.backend_kind).connect(handle=self._bound_handle)
-            window = connected.window(handle=self._bound_handle)
-            close_fn = getattr(window, "close", None)
-            if callable(close_fn):
-                close_fn()
-        self._reset_launch_state()
 
     def _reset_launch_state(self) -> None:
         self._app = None
@@ -766,9 +819,10 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             else:
                 mouse.click(coords=coords, button=button)
             return self._passed()
-        control = self._control(params)
-        if params.anchor is not None:
-            coords = self._anchored_control_point(control, params.anchor, hwnd)
+        if params.anchor is not None or hwnd is not None:
+            coords, retried = self._resolve_pointer_coords(params, hwnd, validate_center=params.anchor is not None or hwnd is not None)
+            if retried:
+                hwnd = self._ensure_window_foreground_if_configured()
             mouse = self._mouse_module()
             self._require_foreground(hwnd)
             if params.double:
@@ -776,6 +830,9 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             else:
                 mouse.click(coords=coords, button=button)
             return self._passed()
+        control, retried = self._control_with_retry_flag(params)
+        if retried:
+            hwnd = self._ensure_window_foreground_if_configured()
         self._require_foreground(hwnd)
         if params.double:
             control.double_click_input(button=button)
@@ -796,13 +853,17 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             self._require_foreground(hwnd)
             mouse.double_click(coords=coords, button=button)
             return self._passed()
-        control = self._control(params)
-        if params.anchor is not None:
-            coords = self._anchored_control_point(control, params.anchor, hwnd)
+        if params.anchor is not None or hwnd is not None:
+            coords, retried = self._resolve_pointer_coords(params, hwnd, validate_center=params.anchor is not None or hwnd is not None)
+            if retried:
+                hwnd = self._ensure_window_foreground_if_configured()
             mouse = self._mouse_module()
             self._require_foreground(hwnd)
             mouse.double_click(coords=coords, button=button)
             return self._passed()
+        control, retried = self._control_with_retry_flag(params)
+        if retried:
+            hwnd = self._ensure_window_foreground_if_configured()
         self._require_foreground(hwnd)
         control.double_click_input(button=button)
         return self._passed()
@@ -819,13 +880,17 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             self._require_foreground(hwnd)
             mouse.click(coords=coords, button="right")
             return self._passed()
-        control = self._control(params)
-        if params.anchor is not None:
-            coords = self._anchored_control_point(control, params.anchor, hwnd)
+        if params.anchor is not None or hwnd is not None:
+            coords, retried = self._resolve_pointer_coords(params, hwnd, validate_center=params.anchor is not None or hwnd is not None)
+            if retried:
+                hwnd = self._ensure_window_foreground_if_configured()
             mouse = self._mouse_module()
             self._require_foreground(hwnd)
             mouse.click(coords=coords, button="right")
             return self._passed()
+        control, retried = self._control_with_retry_flag(params)
+        if retried:
+            hwnd = self._ensure_window_foreground_if_configured()
         self._require_foreground(hwnd)
         control.click_input(button="right")
         return self._passed()
@@ -836,7 +901,9 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _type_text(self, params: WindowsTypeTextParams) -> dict[str, object]:
         hwnd = self._ensure_window_foreground_if_configured()
-        control = self._control(params)
+        control, retried = self._control_with_retry_flag(params)
+        if retried:
+            hwnd = self._ensure_window_foreground_if_configured()
         self._require_foreground(hwnd)
         control.click_input()
         if hwnd is not None:
@@ -865,12 +932,13 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _hover_on(self, params: WindowsHoverOnParams) -> dict[str, object]:
         hwnd = self._ensure_window_foreground_if_configured()
+        retried = False
         if params.point is not None:
             point = self._validated_pointer_point(params.point.x, params.point.y, hwnd)
-        elif params.anchor is not None:
-            point = self._anchored_control_point(self._control(params), params.anchor, hwnd)
         else:
-            point = self._control_center(self._control(params))
+            point, retried = self._resolve_pointer_coords(params, hwnd, validate_center=False)
+        if retried:
+            hwnd = self._ensure_window_foreground_if_configured()
         mouse = self._mouse_module()
         self._require_foreground(hwnd)
         mouse.move(coords=point)
@@ -882,12 +950,13 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _scroll_on(self, params: WindowsScrollOnParams) -> dict[str, object]:
         hwnd = self._ensure_window_foreground_if_configured()
+        retried = False
         if params.point is not None:
             point = self._validated_pointer_point(params.point.x, params.point.y, hwnd)
-        elif params.anchor is not None:
-            point = self._anchored_control_point(self._control(params), params.anchor, hwnd)
         else:
-            point = self._control_center(self._control(params))
+            point, retried = self._resolve_pointer_coords(params, hwnd, validate_center=False)
+        if retried:
+            hwnd = self._ensure_window_foreground_if_configured()
         mouse = self._mouse_module()
         self._require_foreground(hwnd)
         mouse.scroll(coords=point, wheel_dist=params.wheel_dist)
@@ -899,9 +968,13 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _drag_to(self, params: WindowsDragToParams) -> dict[str, object]:
         hwnd = self._ensure_window_foreground_if_configured()
-        start = self._mouse_source_point(params, hwnd=hwnd)
+        start, start_retried = self._mouse_source_point(params, hwnd=hwnd)
+        if start_retried:
+            hwnd = self._ensure_window_foreground_if_configured()
         self._require_foreground(hwnd)
-        end = self._mouse_destination_point(params, start, hwnd=hwnd)
+        end, end_retried = self._mouse_destination_point(params, start, hwnd=hwnd)
+        if end_retried:
+            hwnd = self._ensure_window_foreground_if_configured()
         mouse = self._mouse_module()
         self._require_foreground(hwnd)
         pressed = False
@@ -931,14 +1004,155 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         return self._run_sync(lambda: self._assert_visible(params))
 
     def _assert_visible(self, params: WindowsAssertVisibleParams) -> dict[str, object]:
-        control = self._control(params)
-        if self._control_is_visible(control):
-            return self._passed()
-        return self._target_missing(params)
+        deadline = time.monotonic() + _LOCATOR_LOOKUP_TIMEOUT_SECONDS
+        locator = params.locator.model_dump(mode="python", exclude_none=True)
+        while True:
+            control, _ = self._poll_control_from_kwargs(locator, deadline=deadline)
+            try:
+                if self._control_is_visible(control):
+                    return self._passed()
+            except Exception as exc:
+                if not _is_transient_uia_com_error(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(remaining, _LOCATOR_LOOKUP_POLL_SECONDS))
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self._target_missing(params)
+            time.sleep(min(remaining, _LOCATOR_LOOKUP_POLL_SECONDS))
 
     @_windows_driver_tool("assertNotVisible", description="Assert that a Windows control is absent or not visible.")
     def assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]:
         return self._run_sync(lambda: self._assert_not_visible(params))
+
+    @_windows_driver_tool(
+        "assertState",
+        description="Assert deterministic text and/or boolean state on one uniquely located Windows control.",
+    )
+    def assert_state(self, params: WindowsAssertStateParams) -> dict[str, object]:
+        return self._run_sync(lambda: self._assert_state(params))
+
+    def _assert_state(self, params: WindowsAssertStateParams) -> dict[str, object]:
+        deadline = time.monotonic() + _LOCATOR_LOOKUP_TIMEOUT_SECONDS
+        locator = params.locator.model_dump(mode="python", exclude_none=True)
+        state_checks = tuple(
+            (field, expected)
+            for field, expected in (
+                ("enabled", params.enabled),
+                ("visible", params.visible),
+                ("focused", params.focused),
+                ("selected", params.selected),
+                ("checked", params.checked),
+            )
+            if expected is not None
+        )
+        while True:
+            try:
+                control, _ = self._poll_control_from_kwargs(locator, deadline=deadline)
+            except LookupError:
+                if params.optional:
+                    return self._passed({"matched": False, "optional": True, "reason": "target_not_found"})
+                raise
+            except Exception as exc:
+                if _is_transient_uia_com_error(exc) and params.optional:
+                    return self._passed({"matched": False, "optional": True, "reason": "transient_error"})
+                raise
+            try:
+                passed, details = self._evaluate_control_state(control, params, state_checks)
+            except Exception as exc:
+                if not _is_transient_uia_com_error(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if params.optional:
+                        return self._passed({"matched": False, "optional": True, "reason": "transient_error"})
+                    raise
+                time.sleep(min(remaining, _LOCATOR_LOOKUP_POLL_SECONDS))
+                continue
+            if passed:
+                return self._passed(details)
+            if details.get("field") == "text" and details.get("state") == "not_applicable":
+                if params.optional:
+                    return self._passed({"matched": False, "optional": True, **details})
+                return self._failed(
+                    "assertion_error",
+                    "Windows control state assertion failed.",
+                    output=details,
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if params.optional:
+                    return self._passed({"matched": False, "optional": True, **details})
+                return self._failed(
+                    "assertion_error",
+                    "Windows control state assertion failed.",
+                    output=details,
+                )
+            time.sleep(min(remaining, _LOCATOR_LOOKUP_POLL_SECONDS))
+
+    def _evaluate_control_state(
+        self,
+        control: Any,
+        params: WindowsAssertStateParams,
+        state_checks: tuple[tuple[str, bool], ...],
+    ) -> tuple[bool, dict[str, object]]:
+        verified: dict[str, object] = {}
+        if params.text is not None:
+            text_assertion = params.text
+            actual_text, resolved_attr, text_state = self._read_control_text_for_assertion(control, text_assertion.attribute)
+            if text_assertion.equals is not None:
+                matched = actual_text is not None and actual_text == text_assertion.equals
+                expected_text: object = text_assertion.equals
+                operator = "equals"
+            else:
+                matched = actual_text is not None and text_assertion.contains is not None and text_assertion.contains in actual_text
+                expected_text = text_assertion.contains
+                operator = "contains"
+            if not matched:
+                return False, {
+                    "field": "text",
+                    "attribute": resolved_attr,
+                    "operator": operator,
+                    "expected": expected_text,
+                    "actual": actual_text,
+                    "state": text_state,
+                }
+            verified["text"] = {
+                "attribute": resolved_attr,
+                "operator": operator,
+                "expected": expected_text,
+                "actual": actual_text,
+            }
+        for field, expected in state_checks:
+            obs = self._read_control_inspect_attribute(control, field, is_password=False, control_type=None)
+            actual = obs["value"] if obs["state"] == "value" else None
+            if actual is not expected:
+                return False, {
+                    "field": field,
+                    "expected": expected,
+                    "actual": actual,
+                    "state": obs["state"],
+                }
+            verified[field] = expected
+        return True, verified
+
+    def _read_control_text_for_assertion(self, control: Any, attribute: str) -> tuple[str | None, str, str]:
+        control_type = self._element_attr(control, "control_type")
+        is_password = self._is_password_element(control, control_type=control_type)
+        if is_password:
+            return None, attribute, "not_applicable"
+        if attribute != "auto":
+            obs = self._read_control_inspect_attribute(control, attribute, is_password=False, control_type=control_type)
+            value = obs["value"] if obs["state"] == "value" and isinstance(obs["value"], str) else None
+            return value, attribute, str(obs["state"])
+        for candidate in ("value", "title", "text"):
+            obs = self._read_control_inspect_attribute(control, candidate, is_password=False, control_type=control_type)
+            if obs["state"] == "value" and isinstance(obs["value"], str):
+                return obs["value"], candidate, "value"
+        return None, "auto", "unavailable"
 
     def _assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]:
         window = self._require_window()
@@ -1066,6 +1280,133 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     @_windows_driver_tool("uiSnapshot", description="Return the current Windows window control tree snapshot.")
     def ui_snapshot(self, params: WindowsUiSnapshotParams) -> dict[str, object]:
         return self._run_sync(self._ui_snapshot)
+
+    @_windows_driver_tool(
+        "inspectElement",
+        description=("Inspect one uniquely resolved Windows control via locator. Returns unclipped safe values and explicit observation states; password control title, text, and value are withheld."),
+    )
+    def inspect_element(self, params: WindowsInspectElementParams) -> dict[str, object]:
+        return self._run_sync(lambda: self._inspect_element(params))
+
+    def _inspect_element(self, params: WindowsInspectElementParams) -> dict[str, object]:
+        deadline = time.monotonic() + _LOCATOR_LOOKUP_TIMEOUT_SECONDS
+        locator = params.locator.model_dump(mode="python", exclude_none=True)
+        while True:
+            control, _ = self._poll_control_from_kwargs(locator, deadline=deadline)
+            try:
+                control_type = self._element_attr(control, "control_type")
+                is_password = self._is_password_element(control, control_type=control_type)
+                projected: dict[str, dict[str, object]] = {}
+                for attr in params.attributes:
+                    projected[attr] = self._read_control_inspect_attribute(
+                        control,
+                        attr,
+                        is_password=is_password,
+                        control_type=control_type,
+                    )
+                return self._passed({"attributes": projected})
+            except Exception as exc:
+                if not _is_transient_uia_com_error(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(remaining, _LOCATOR_LOOKUP_POLL_SECONDS))
+
+    def _read_control_inspect_attribute(
+        self,
+        control: Any,
+        attr: str,
+        *,
+        is_password: bool,
+        control_type: str | None,
+    ) -> dict[str, object]:
+        if is_password and attr in {"title", "text", "value"}:
+            return {"state": "not_applicable", "value": None}
+        if attr == "title":
+            raw = self._read_control_property(getattr(control, "window_text", None))
+            if isinstance(raw, str):
+                return {"state": "value", "value": raw}
+            return {"state": "unavailable", "value": None}
+        if attr == "text":
+            raw = self._read_control_property(getattr(control, "texts", None))
+            if isinstance(raw, (list, tuple)):
+                parts = [item for item in raw if isinstance(item, str) and item]
+                if parts:
+                    return {"state": "value", "value": "\n".join(parts)}
+            fallback = self._read_control_property(getattr(control, "window_text", None))
+            if isinstance(fallback, str):
+                return {"state": "value", "value": fallback}
+            return {"state": "unavailable", "value": None}
+        if attr == "value":
+            raw = self._read_control_property(getattr(control, "get_value", None))
+            if isinstance(raw, str):
+                return {"state": "value", "value": raw}
+            return {"state": "unavailable", "value": None}
+        if attr == "control_type":
+            val = control_type if control_type is not None else self._element_attr(control, "control_type")
+            return {"state": "value", "value": val} if val is not None else {"state": "unavailable", "value": None}
+        if attr in {"automation_id", "class_name"}:
+            val = self._element_attr(control, attr)
+            return {"state": "value", "value": val} if val is not None else {"state": "unavailable", "value": None}
+        if attr == "enabled":
+            raw = self._read_control_property(getattr(control, "is_enabled", None))
+            return {"state": "value", "value": raw} if type(raw) is bool else {"state": "unavailable", "value": None}
+        if attr == "visible":
+            raw = self._read_control_visibility_for_inspect(control)
+            return {"state": "value", "value": raw} if type(raw) is bool else {"state": "unavailable", "value": None}
+        if attr == "focused":
+            raw = self._read_control_property(getattr(control, "has_keyboard_focus", None))
+            return {"state": "value", "value": raw} if type(raw) is bool else {"state": "unavailable", "value": None}
+        if attr == "selected":
+            raw = self._read_control_property(getattr(control, "is_selected", None))
+            return {"state": "value", "value": raw} if type(raw) is bool else {"state": "unavailable", "value": None}
+        if attr == "checked":
+            toggle = self._read_control_property(getattr(control, "get_toggle_state", None))
+            if type(toggle) is int:
+                return {"state": "value", "value": toggle == 1}
+            return {"state": "unavailable", "value": None}
+        if attr == "bounds":
+            rect_fn = getattr(control, "rectangle", None)
+            rect = self._read_control_property(rect_fn)
+            if rect is not None:
+                try:
+                    left = int(rect.left)
+                    top = int(rect.top)
+                    right = int(rect.right)
+                    bottom = int(rect.bottom)
+                except (AttributeError, TypeError, ValueError):
+                    return {"state": "unavailable", "value": None}
+                return {
+                    "state": "value",
+                    "value": {"x": left, "y": top, "width": right - left, "height": bottom - top},
+                }
+            return {"state": "unavailable", "value": None}
+        return {"state": "unavailable", "value": None}
+
+    def _read_control_property(self, func: Any) -> Any:
+        if not callable(func):
+            return None
+        try:
+            return func()
+        except Exception as exc:
+            if _is_transient_uia_com_error(exc):
+                raise
+            return None
+
+    def _read_control_visibility_for_inspect(self, control: Any) -> bool | None:
+        if self._native_uia_element(control) is not None or self._native_win32_hwnd(control) is not None:
+            try:
+                return self._control_is_visible(control)
+            except Exception as exc:
+                if _is_transient_uia_com_error(exc):
+                    raise
+                return None
+        is_visible = getattr(control, "is_visible", None)
+        if callable(is_visible):
+            raw = self._read_control_property(is_visible)
+            return raw if type(raw) is bool else None
+        return is_visible if type(is_visible) is bool else None
 
     def _ui_snapshot(self) -> dict[str, object]:
         window = self._require_window()
@@ -1408,18 +1749,27 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             ) from exc
         return mouse
 
-    def _control_center(self, control: Any) -> tuple[int, int]:
-        midpoint = control.rectangle().mid_point()
+    def _control_center(self, control: Any, *, require_positive_area: bool = False) -> tuple[int, int]:
+        rect = control.rectangle()
+        if require_positive_area and all(hasattr(rect, attr) for attr in ("left", "top", "right", "bottom")):
+            left, top, right, bottom = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+            if right <= left or bottom <= top:
+                raise LookupError(f"Windows control has non-positive bounds ({left}, {top}, {right}, {bottom}).")
+        midpoint = rect.mid_point()
         if hasattr(midpoint, "x") and hasattr(midpoint, "y"):
             return int(midpoint.x), int(midpoint.y)
         x, y = midpoint
         return int(x), int(y)
 
     def _anchored_control_point(self, control: Any, anchor: WindowsAnchor, hwnd: int | None) -> tuple[int, int]:
-        rect = self._element_rectangle(control)
-        if rect is None:
+        rect_fn = getattr(control, "rectangle", None)
+        raw_rect = rect_fn() if callable(rect_fn) else None
+        if raw_rect is None:
             raise LookupError("Cannot read Windows control rectangle for anchored pointer action.")
-        left, top, right, bottom = rect["left"], rect["top"], rect["right"], rect["bottom"]
+        try:
+            left, top, right, bottom = int(raw_rect.left), int(raw_rect.top), int(raw_rect.right), int(raw_rect.bottom)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise LookupError("Cannot read Windows control rectangle for anchored pointer action.") from exc
         width = right - left
         height = bottom - top
         if width <= 0 or height <= 0:
@@ -1466,34 +1816,28 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 return max(rect[2], rect[2] - rect[0]), max(rect[3], rect[3] - rect[1])
         return None
 
-    def _mouse_source_point(self, params: WindowsDragToParams, *, hwnd: int | None = None) -> tuple[int, int]:
+    def _mouse_source_point(self, params: WindowsDragToParams, *, hwnd: int | None = None) -> tuple[tuple[int, int], bool]:
         if params.source.locator is not None:
             locator = params.source.locator.model_dump(mode="python", exclude_none=True)
-            control = self._control_from_kwargs(locator)
-            if params.source.anchor is not None:
-                return self._anchored_control_point(control, params.source.anchor, hwnd)
-            return self._control_center(control)
+            return self._resolve_locator_point(locator, anchor=params.source.anchor, hwnd=hwnd, validate_center=False)
         point = params.source.point
         if point is None:
             raise ValueError("Windows drag source is missing.")
-        return self._validated_pointer_point(point.x, point.y, hwnd)
+        return self._validated_pointer_point(point.x, point.y, hwnd), False
 
-    def _mouse_destination_point(self, params: WindowsDragToParams, start: tuple[int, int], *, hwnd: int | None = None) -> tuple[int, int]:
+    def _mouse_destination_point(self, params: WindowsDragToParams, start: tuple[int, int], *, hwnd: int | None = None) -> tuple[tuple[int, int], bool]:
         destination = params.destination
         if destination.locator is not None:
             locator = destination.locator.model_dump(mode="python", exclude_none=True)
-            control = self._control_from_kwargs(locator)
-            if destination.anchor is not None:
-                return self._anchored_control_point(control, destination.anchor, hwnd)
-            return self._control_center(control)
+            return self._resolve_locator_point(locator, anchor=destination.anchor, hwnd=hwnd, validate_center=False)
         if destination.point is not None:
-            return self._validated_pointer_point(destination.point.x, destination.point.y, hwnd)
+            return self._validated_pointer_point(destination.point.x, destination.point.y, hwnd), False
         offset = destination.offset
         if offset is None:
             raise ValueError("Windows drag destination is missing.")
         if params.source.point is not None:
-            return self._validated_pointer_point(start[0] + offset.x, start[1] + offset.y, hwnd)
-        return start[0] + offset.x, start[1] + offset.y
+            return self._validated_pointer_point(start[0] + offset.x, start[1] + offset.y, hwnd), False
+        return (start[0] + offset.x, start[1] + offset.y), False
 
     def _drag_path(self, start: tuple[int, int], end: tuple[int, int]) -> list[tuple[int, int]]:
         distance = hypot(end[0] - start[0], end[1] - start[1])
@@ -1621,9 +1965,36 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             if foreground == hwnd:
                 return True
             target_pid = self._window_process_id(hwnd)
-            if target_pid is not None and self._is_owned_popup(foreground, hwnd, target_pid):
-                self._observed_foreground_hwnd = self._foreground_window_handle()
-                return self._observed_foreground_hwnd == foreground
+            if target_pid is not None:
+                try:
+                    owned = self._is_owned_popup(foreground, hwnd, target_pid)
+                except _PopupWindowDisappearedError:
+                    current = self._foreground_window_handle()
+                    self._observed_foreground_hwnd = current
+                    if current == hwnd or (current not in (0, foreground) and self._is_owned_popup(current, hwnd, target_pid)):
+                        return True
+                    raise
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) != _ERROR_INVALID_WINDOW_HANDLE:
+                        raise
+                    current = self._foreground_window_handle()
+                    self._observed_foreground_hwnd = current
+                    if current == hwnd or (current not in (0, foreground) and self._is_owned_popup(current, hwnd, target_pid)):
+                        return True
+                    raise
+                if owned:
+                    current = self._foreground_window_handle()
+                    self._observed_foreground_hwnd = current
+                    if current in (foreground, hwnd):
+                        return True
+                    try:
+                        return self._is_owned_popup(current, hwnd, target_pid)
+                    except _PopupWindowDisappearedError:
+                        return False
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) != _ERROR_INVALID_WINDOW_HANDLE:
+                            raise
+                        return False
         return False
 
     def _foreground_error(self, hwnd: int, *, phase: str) -> RuntimeError:
@@ -2018,10 +2389,37 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         return self._resolve_main_window()
 
     def _control(self, params: BaseModel) -> Any:
+        control, _ = self._control_with_retry_flag(params)
+        return control
+
+    def _control_with_retry_flag(self, params: BaseModel) -> tuple[Any, bool]:
         data = params.model_dump(mode="python", exclude_none=True)
-        return self._control_from_kwargs(data["locator"])
+        locator = data["locator"]
+        if "_control_from_kwargs" in self.__dict__:
+            return self._control_from_kwargs(locator), False
+        return self._poll_control_from_kwargs(locator)
 
     def _control_from_kwargs(self, locator: dict[str, Any]) -> Any:
+        control, _ = self._poll_control_from_kwargs(locator)
+        return control
+
+    def _poll_control_from_kwargs(self, locator: dict[str, Any], *, deadline: float | None = None) -> tuple[Any, bool]:
+        if deadline is None:
+            deadline = time.monotonic() + _LOCATOR_LOOKUP_TIMEOUT_SECONDS
+        retried = False
+        while True:
+            try:
+                return self._resolve_control_once(locator), retried
+            except Exception as exc:
+                if not isinstance(exc, LookupError) and not _is_transient_uia_com_error(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                retried = True
+                time.sleep(min(remaining, _LOCATOR_LOOKUP_POLL_SECONDS))
+
+    def _resolve_control_once(self, locator: dict[str, Any]) -> Any:
         if "title_re" in locator:
             return self._visible_control_from_locator(self._require_window(), locator)
 
@@ -2042,6 +2440,68 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         if control is not None and control.exists():
             return control.wrapper_object()
         raise self._control_lookup_error(kwargs)
+
+    def _resolve_pointer_coords(self, params: Any, hwnd: int | None, *, validate_center: bool) -> tuple[tuple[int, int], bool]:
+        if "_control" in self.__dict__:
+            control = self._control(params)
+            anchor = getattr(params, "anchor", None)
+            if anchor is not None:
+                return self._anchored_control_point(control, anchor, hwnd), False
+            return self._control_center(control), False
+        data = params.model_dump(mode="python", exclude_none=True)
+        return self._resolve_locator_point(
+            data["locator"],
+            anchor=getattr(params, "anchor", None),
+            hwnd=hwnd,
+            validate_center=validate_center,
+        )
+
+    def _resolve_locator_point(
+        self,
+        locator: dict[str, Any],
+        *,
+        anchor: WindowsAnchor | None,
+        hwnd: int | None,
+        validate_center: bool,
+    ) -> tuple[tuple[int, int], bool]:
+        lookup_deadline = time.monotonic() + _LOCATOR_LOOKUP_TIMEOUT_SECONDS
+        geom_deadline: float | None = None
+        geom_attempts = 0
+        retried = False
+        use_custom_lookup = "_control_from_kwargs" in self.__dict__
+        while True:
+            if use_custom_lookup:
+                control = self._control_from_kwargs(locator)
+                control_retried = False
+            else:
+                control, control_retried = self._poll_control_from_kwargs(locator, deadline=lookup_deadline)
+            retried = retried or control_retried
+            try:
+                if anchor is not None:
+                    point = self._anchored_control_point(control, anchor, hwnd)
+                else:
+                    point = self._control_center(control, require_positive_area=validate_center)
+            except Exception as exc:
+                if not _is_transient_uia_com_error(exc):
+                    raise
+                geom_attempts += 1
+                now = time.monotonic()
+                if geom_deadline is None:
+                    geom_deadline = min(lookup_deadline, now + _UIA_TRANSIENT_RETRY_MAX_SECONDS)
+                remaining = min(lookup_deadline, geom_deadline) - now
+                if geom_attempts >= _UIA_TRANSIENT_RETRY_MAX_ATTEMPTS or remaining <= 0:
+                    raise
+                retried = True
+                time.sleep(min(remaining, _UIA_TRANSIENT_RETRY_POLL_SECONDS))
+            else:
+                if anchor is None and validate_center and hwnd is not None:
+                    # Validate center against bound window when bounds are readable.
+                    rect = self._win32_window_rect(hwnd)
+                    if rect is not None:
+                        left, top, right, bottom = rect
+                        if right > left and bottom > top and not (left <= point[0] < right and top <= point[1] < bottom):
+                            raise LookupError(f"Windows pointer coordinate ({point[0]}, {point[1]}) is outside the bound window bounds ({left}, {top}, {right}, {bottom}).")
+                return point, retried
 
     def _visible_control_from_locator(self, scope: Any, locator: dict[str, Any], *, exact_control_titles: bool = False) -> Any:
         parent_kwargs = self._parent_locator_kwargs(locator)

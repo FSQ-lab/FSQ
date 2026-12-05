@@ -496,12 +496,14 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
         self._session: Any | None = session
         self._borrowed_session: bool = session is not None
         self._cleanup_pending: bool = False
+        self._uncertain_from_timeout: bool = False
         self._session_settled: bool = False
         self._scope_exit_attempted: bool = False
         self._cleanup_primary: BaseException | None = None
         self._terminal_disposal_diagnostic: dict[str, object] | None = None
         self._closed: bool = False
         self._resolved_device_target: str | None = None
+        self._resolved_udid: str | None = None
         self._last_session_activity_monotonic: float | None = time.monotonic() if session is not None else None
         self._diagnostic_private_values: tuple[str, ...] = ()
 
@@ -679,6 +681,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
             self._propagate_if_cancelled(exc)
             if getattr(exc, "request_state", None) != "response_unknown":
                 raise
+            self._note_operation_timeout(exc)
             return self._failed(
                 "action_error",
                 f"iOS {action_label} outcome is unknown; verify field content before retrying.",
@@ -1072,6 +1075,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
                 raise
             except Exception as exc:  # noqa: BLE001
                 self._propagate_if_cancelled(exc)
+                self._note_operation_timeout(exc)
                 raise ToolExecutionError(
                     "iOS UI snapshot is unavailable.",
                     context={"capture_diagnostics": self.safe_diagnostics(exc, stage="ui_snapshot")},
@@ -1096,6 +1100,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
             }
         except Exception as exc:  # noqa: BLE001
             self._propagate_if_cancelled(exc)
+            self._note_operation_timeout(exc)
             return {
                 "status": "unavailable",
                 "reason": "device_time_unavailable",
@@ -1157,6 +1162,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
                 raise
             except Exception as exc:  # noqa: BLE001 - SDK observation failures are normalized without raw diagnostics.
                 self._propagate_if_cancelled(exc)
+                self._note_operation_timeout(exc)
                 return self._failed("observation_error", "iOS color sampling failed.", metadata=self._safe_diagnostics(exc, stage="sample_color"))
 
         return self._run_tool(observe)
@@ -1321,6 +1327,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
             self._propagate_if_cancelled(error)
             if not isinstance(error, Exception):
                 raise
+            self._note_operation_timeout(error)
             raise ToolExecutionError(
                 "iOS screenshot is unavailable.",
                 context={"capture_diagnostics": self.safe_diagnostics(error, stage="screenshot")},
@@ -1456,9 +1463,23 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
                 },
             }
         if not self._session_is_active(session):
+            state = self._local_session_state(session)
+            if not self._borrowed_session and self._uncertain_from_timeout and state == "uncertain":
+                return {
+                    "session_id": None,
+                    "screen_size": None,
+                    "capabilities": {},
+                    "metadata": {
+                        "backend": self.backend,
+                        "target_kind": self._resolved_device_target,
+                        "session_state": state,
+                        "udid_configured": self.udid is not None,
+                        "bundle_id_configured": self.bundle_id is not None,
+                        "app_path_configured": self.app_path is not None,
+                    },
+                }
             if not self._borrowed_session:
                 self._cleanup_pending = True
-            state = self._local_session_state(session)
             ctx = {"reason": "session_unavailable"}
             if state is not None:
                 ctx["session_state"] = state
@@ -1510,6 +1531,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
         primary_error = self._cleanup_primary
         self._cleanup_primary = None
         self._cleanup_pending = False
+        self._uncertain_from_timeout = False
         self._closed = True
         if self._terminal_disposal_diagnostic is not None:
             if not self._terminal_disposal_diagnostic["terminal_disposal_completed"]:
@@ -1597,6 +1619,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
 
     def _settle_owned_session_for_replacement(self) -> None:
         self._terminal_disposal_diagnostic = None
+        self._uncertain_from_timeout = False
         self._close_owned_resources()
         primary_error = self._cleanup_primary
         self._cleanup_primary = None
@@ -1610,6 +1633,37 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
             self._terminal_disposal_diagnostic = None
         elif primary_error is not None:
             raise primary_error
+
+    def _note_operation_timeout(self, exc: BaseException | None) -> None:
+        if self._borrowed_session or self._session is None or exc is None:
+            return
+        cls_name = type(exc).__name__
+        code = getattr(exc, "code", None)
+        while code is None and cls_name != "OperationTimeoutError" and isinstance(exc, ToolExecutionError) and isinstance(cause := exc.context.get("cause"), BaseException):
+            exc = cause
+            cls_name = type(exc).__name__
+            code = getattr(exc, "code", None)
+        if (cls_name == "OperationTimeoutError" or code == "operation_timeout") and self._local_session_state(self._session) == "uncertain":
+            self._uncertain_from_timeout = True
+
+    def _try_recover_uncertain_owned_session(self) -> bool:
+        session = self._session
+        if self._borrowed_session or self._cleanup_pending or session is None or not self._uncertain_from_timeout or self._local_session_state(session) != "uncertain":
+            return False
+        self._uncertain_from_timeout = False
+        try:
+            self._settle_owned_session_for_replacement()
+        except Exception as exc:  # noqa: BLE001
+            self._propagate_if_cancelled(exc)
+            self._cleanup_pending = True
+            return False
+        try:
+            self._create_session(IOSLaunchAppParams(), recovering=True)
+        except Exception as exc:  # noqa: BLE001
+            self._propagate_if_cancelled(exc)
+            self._cleanup_pending = True
+            return False
+        return self._session is not None and self._session_is_active(self._session)
 
     def _ensure_session_impl(self, params: IOSLaunchAppParams | None = None, *, explicit_launch: bool = False) -> Any:
         if self._closed:
@@ -1626,15 +1680,16 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
             if not self._session_is_active(self._session):
                 if self._borrowed_session:
                     raise ConfigurationError("Borrowed iOS XCUITest session is no longer active.")
-                self._cleanup_pending = True
-                state = self._local_session_state(self._session)
-                ctx = {"reason": "session_unavailable"}
-                if state is not None:
-                    ctx["session_state"] = state
-                raise ToolExecutionError(
-                    "Owned iOS XCUITest session is no longer active; explicit close() is required before new work.",
-                    context=ctx,
-                )
+                if not self._try_recover_uncertain_owned_session():
+                    self._cleanup_pending = True
+                    state = self._local_session_state(self._session)
+                    ctx = {"reason": "session_unavailable"}
+                    if state is not None:
+                        ctx["session_state"] = state
+                    raise ToolExecutionError(
+                        "Owned iOS XCUITest session is no longer active; explicit close() is required before new work.",
+                        context=ctx,
+                    )
             self._ensure_idle_session_alive(self._session)
             if not explicit_launch:
                 self._last_session_activity_monotonic = time.monotonic()
@@ -1693,12 +1748,19 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
     def _session_is_active(cls, session: Any) -> bool:
         return cls._local_session_state(session) == "active"
 
-    def _select_target_device(self, list_ios_devices_fn: Callable[..., Sequence[Any]], operation_control_cls: type[Any]) -> tuple[str, str]:
+    def _select_target_device(
+        self,
+        list_ios_devices_fn: Callable[..., Sequence[Any]],
+        operation_control_cls: type[Any],
+        *,
+        preferred_udid: str | None = None,
+    ) -> tuple[str, str]:
         devices = list(list_ios_devices_fn(control=operation_control_cls(timeout_seconds=15.0)))
-        if self.udid:
+        target_udid = preferred_udid or self.udid
+        if target_udid:
             for item in devices:
                 item_udid = getattr(item, "id", None) or getattr(item, "udid", None)
-                if item_udid == self.udid:
+                if item_udid == target_udid:
                     state = getattr(item, "state", "")
                     target = str(getattr(item, "kind", None) or getattr(item, "target", "simulator"))
                     if state not in {"booted", "connected"}:
@@ -1706,9 +1768,8 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
                             state if isinstance(state, str) and state in {"shutdown", "booting", "creating", "shutting_down", "disconnected", "offline", "unauthorized", "unknown"} else "not_ready"
                         )
                         raise ConfigurationError("Configured iOS target device is not ready.", context={"device_state": safe_state})
-                    return self.udid, target
-            return self.udid, "unknown"
-
+                    return target_udid, target
+            return target_udid, "unknown"
         ready = [item for item in devices if getattr(item, "state", None) in {"booted", "connected"}]
         if not ready:
             raise ConfigurationError(
@@ -1725,7 +1786,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
         chosen_kind = getattr(chosen, "kind", None) or getattr(chosen, "target", "simulator")
         return str(chosen_udid), str(chosen_kind)
 
-    def _create_session(self, params: IOSLaunchAppParams) -> Any:
+    def _create_session(self, params: IOSLaunchAppParams, *, recovering: bool = False) -> Any:
         try:
             from appium_connect_agent.automation import create_xcuitest_session, list_ios_devices
             from appium_connect_agent.contracts import LocalSettings
@@ -1736,9 +1797,13 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
                 context={"action": "Reinstall or repair fsq-agent."},
             ) from exc
 
-        selected_udid, target_kind = self._select_target_device(list_ios_devices, OperationControl)
-        bundle_id = self._effective_bundle_id(params.bundle_id)
-        raw_app_path = self._effective_app_path(params.app_path)
+        selected_udid, target_kind = self._select_target_device(
+            list_ios_devices,
+            OperationControl,
+            preferred_udid=self._resolved_udid if recovering else None,
+        )
+        bundle_id = None if recovering else self._effective_bundle_id(params.bundle_id)
+        raw_app_path = None if recovering else self._effective_app_path(params.app_path)
         resolved_app_path = _resolve_ios_app_artifact_path(raw_app_path) if raw_app_path else None
         if resolved_app_path is not None:
             suffix = resolved_app_path.name.lower()
@@ -1746,7 +1811,6 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
                 raise ConfigurationError("iOS Simulator requires a .app bundle directory, not a .ipa archive.")
             if target_kind == "device" and suffix.endswith(".app"):
                 raise ConfigurationError("Real iOS devices require a signed .ipa package or installed bundle_id, not a Simulator .app directory.")
-
         local_settings = _resolve_managed_local_settings(LocalSettings)
         runtime = Runtime(local_settings)
         self._borrowed_session = False
@@ -1809,8 +1873,8 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
                 selected_udid,
                 bundle_id=bundle_id,
                 app_path=resolved_app_path,
-                arguments=params.arguments,
-                auto_launch=has_target_app,
+                arguments=None if recovering else params.arguments,
+                auto_launch=False if recovering else has_target_app,
                 no_reset=True,
                 xcode_org_id=self.xcode_org_id,
                 xcode_signing_id=self.xcode_signing_id,
@@ -1831,6 +1895,8 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
 
         self._session = session
         self._cleanup_pending = False
+        self._uncertain_from_timeout = False
+        self._resolved_udid = selected_udid
         self._resolved_device_target = target_kind
         self._last_session_activity_monotonic = time.monotonic()
         return session
@@ -2652,6 +2718,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
                         metadata={"resolution_reason": code, **self.safe_diagnostics(exc)},
                     )
             if cls_name == "OperationTimeoutError" or code == "operation_timeout":
+                self._note_operation_timeout(exc)
                 return self._failed("timeout_error", "iOS operation timed out.", metadata=self.safe_diagnostics(exc))
             if cls_name in {"InvalidRequestError", "ElementValidationError"}:
                 return self._failed("configuration_error", "Invalid iOS backend request.", metadata=self.safe_diagnostics(exc))

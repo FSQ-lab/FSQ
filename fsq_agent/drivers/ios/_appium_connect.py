@@ -2720,6 +2720,8 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
             if cls_name == "OperationTimeoutError" or code == "operation_timeout":
                 self._note_operation_timeout(exc)
                 return self._failed("timeout_error", "iOS operation timed out.", metadata=self.safe_diagnostics(exc))
+            if code == "condition_timeout":
+                return self._failed("action_error", "iOS action condition timed out.", metadata=self.safe_diagnostics(exc))
             if cls_name in {"InvalidRequestError", "ElementValidationError"}:
                 return self._failed("configuration_error", "Invalid iOS backend request.", metadata=self.safe_diagnostics(exc))
             return self._failed("action_error", "iOS backend operation failed.", metadata=self.safe_diagnostics(exc))

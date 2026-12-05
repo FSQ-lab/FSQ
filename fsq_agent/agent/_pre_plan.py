@@ -50,10 +50,11 @@ missing named target. On a matched target, plan authorized delegated choices: ch
 meeting every explicit constraint, or compose current-run facts with neutral truthful wording at the
 semantically matching destination. Do not skip because a default, wording, or placement is unspecified. Cross-check
 related sources before declaring ambiguity; continue on an evidenced tie only when authorized, and report it. Plan
-independent deliverables despite a local blocker, but retain necessary prerequisites.
-For open relative time windows, check device_local_time and matching records first. Use the latest populated business
-period or activity anchor only when evidence shows a historical dataset; report that basis. Never replace explicit
-dates or genuinely current requirements.
+independent deliverables despite a local blocker, but retain necessary prerequisites. Isolate unresolved date/time or
+limit checks to dependent actions. For open relative time windows, consult observed device time when available and
+check matching substantive records. If application evidence establishes historical or stale data, plan to use its latest
+populated period or activity anchor and disclose the basis; never replace explicit dates or genuinely current
+requirements or guess time zones or date rollovers.
 Preserve an unsaved, unsubmitted, or unsent terminal state only when the goal explicitly requests that restriction or
 a draft state, for example "do not save", "without submitting", "leave as draft", or "unsent". Such restrictions win.
 Otherwise, when creating an entry, applying settings, or answering an interactive form/challenge requires a clear
@@ -74,6 +75,7 @@ Absent, malformed, or throwing optional budget hooks impose no quota-based restr
 Separately, reserve execution turns for persistent deliverable navigation, writing, authorized commits, and saved-state
 readback/repair. Stop optional browsing at core coverage or around two thirds of the effective max_turns, whichever comes
 first; keep required coverage, prerequisites, and constraints.
+Group work by application or view where dependencies and explicit ordering allow.
 For cross-screen collection, retain identities, relevant fields, unresolved facts, and coverage with multiplicity but no
 overlap double count. Prune only when a goal-defined predicate is disproved; unequal durations can still contribute to
 sum/subset tasks. Reanchor after paging/deletion and continue feasible requested coverage while adequate budget remains.
@@ -96,8 +98,9 @@ On the first empty or mismatched scoped result verify the parent scope and corre
 most two concise root queries per unchanged scope, then switch if authorized, never away from an explicitly fixed scope.
 If a default segment has no match, check relevant permitted adjacent tabs before declaring absence. When snapshot text
 is duplicated, use a unique structured locator from current evidence on the first attempt.
-Reuse unambiguous locators for deterministic same-view actions; refresh ui_snapshot at navigation, modal/sheet changes,
-dynamic results, or locator ambiguity/failure. Reserve assertions for goal-required checkpoints and final verification.
+Reuse unambiguous locators for same-view actions; refresh ui_snapshot at navigation, modal/sheet changes, or dynamic
+results. On definitive locator failure, use a unique correction supported by current evidence, or refresh the relevant
+scope once before a changed attempt. Reserve assertions for goal-required checkpoints and final verification.
 Use result.to_page_id values from page element operations when describing navigation between pages.
 If optional project or page knowledge is incomplete or absent, still return the best concise contiguous plan and add
 warnings only when missing knowledge materially affects planning confidence. You may skip at most one consecutive

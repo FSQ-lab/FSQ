@@ -1265,7 +1265,10 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                     raise RuntimeError(f"Cannot restore the minimized Windows screenshot target (hwnd={hwnd}).")
             if self._window_process_id(hwnd) != target_pid:
                 raise RuntimeError(f"Windows screenshot target disappeared or changed ownership (hwnd={hwnd}).")
+            base_rect = self._win32_window_rect(hwnd)
             image = self._capture_window_via_print_window(hwnd)
+            if not was_iconic and base_rect is not None:
+                self._composite_owned_popups(image, hwnd, target_pid, base_rect)
         finally:
             if was_iconic and self._window_process_id(hwnd) == target_pid:
                 self._minimize_window_no_activate(hwnd)
@@ -1307,6 +1310,8 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 raise RuntimeError(f"Windows screenshot target disappeared or changed ownership (hwnd={hwnd}).")
             rect_before = self._win32_window_rect(hwnd)
             image = self._capture_window_via_print_window(hwnd)
+            if not was_iconic and rect_before is not None:
+                self._composite_owned_popups(image, hwnd, target_pid, rect_before)
             rect_after = self._win32_window_rect(hwnd)
             if not was_iconic and rect_before is not None and rect_before == rect_after:
                 active_rect = rect_after
@@ -1811,6 +1816,70 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             seen.add(candidate)
             candidate = self._window_owner_handle(candidate)
         return True
+
+    def _enumerate_visible_owned_popups(self, hwnd: int, target_pid: int, base_rect: _WindowRect) -> list[tuple[int, _WindowRect]]:
+        if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:
+            return []
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        enum_windows = user32.EnumWindows
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        enum_windows.argtypes = [enum_proc, wintypes.LPARAM]
+        enum_windows.restype = wintypes.BOOL
+        is_window_visible = user32.IsWindowVisible
+        is_window_visible.argtypes = [wintypes.HWND]
+        is_window_visible.restype = wintypes.BOOL
+
+        base_left, base_top, base_right, base_bottom = base_rect
+        popups_top_to_bottom: list[tuple[int, _WindowRect]] = []
+
+        def _callback(candidate: int, _lparam: int) -> bool:
+            cand = int(candidate)
+            if cand == hwnd or cand <= 0:
+                return True
+            if not is_window_visible(cand) or self._is_window_iconic(cand):
+                return True
+            if self._window_process_id(cand) != target_pid:
+                return True
+            try:
+                if not self._is_owned_popup(cand, hwnd, target_pid):
+                    return True
+            except (_PopupWindowDisappearedError, OSError):
+                return True
+            popup_rect = self._win32_window_rect(cand)
+            if popup_rect is None:
+                return True
+            p_left, p_top, p_right, p_bottom = popup_rect
+            if p_right <= p_left or p_bottom <= p_top:
+                return True
+            if p_right <= base_left or p_left >= base_right or p_bottom <= base_top or p_top >= base_bottom:
+                return True
+            popups_top_to_bottom.append((cand, popup_rect))
+            return True
+
+        with suppress(OSError):
+            enum_windows(enum_proc(_callback), 0)
+        popups_top_to_bottom.reverse()
+        return popups_top_to_bottom
+
+    def _composite_owned_popups(self, base_image: Any, hwnd: int, target_pid: int, base_rect: _WindowRect) -> None:
+        base_left, base_top, _base_right, _base_bottom = base_rect
+        for popup_hwnd, popup_rect in self._enumerate_visible_owned_popups(hwnd, target_pid, base_rect):
+            popup_image: Any | None = None
+            try:
+                with suppress(Exception):
+                    popup_image = self._capture_window_via_print_window(popup_hwnd)
+                    if self._window_process_id(popup_hwnd) != target_pid:
+                        continue
+                    offset_x = popup_rect[0] - base_left
+                    offset_y = popup_rect[1] - base_top
+                    base_image.paste(popup_image, (offset_x, offset_y))
+            finally:
+                if popup_image is not None:
+                    with suppress(Exception):
+                        popup_image.close()
 
     def _capture_window_via_print_window(self, hwnd: int) -> Any:
         if os.name != "nt":

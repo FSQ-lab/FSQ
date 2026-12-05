@@ -126,7 +126,23 @@ def test_loaded_platform_guidance_preserves_web_and_windows_assertions(platform:
     platform_guidance = next(bundle.instructions for bundle in bundles if bundle.name == f"{platform}-harness")
     assert "`inspect_with_ai`" in platform_guidance
     assert "`assert_with_ai`" in platform_guidance
-    assert "`allow_provider_upload=False`" in platform_guidance
+    assert "`allow_provider_upload`" in platform_guidance
+    assert "invoke visual AI tools directly" in platform_guidance
+    assert "allow_provider_upload=False" not in platform_guidance
+
+
+def test_agent_instructions_and_shared_skills_direct_eligible_visual_invocation() -> None:
+    root = Path(__file__).resolve().parents[1] / "fsq_agent"
+    template = (root / "agent" / "templates" / "agent_instructions.j2").read_text(encoding="utf-8")
+    assert "do not wait for separate prompt-level upload approval" in template
+    assert "requires fresh upload approval" not in template
+
+    skills_dir = root / "resources" / "skills"
+    for skill_name in ("automation-basics.md", "android-harness.md", "ios-harness.md", "macos-harness.md", "web-harness.md", "windows-harness.md"):
+        content = (skills_dir / skill_name).read_text(encoding="utf-8")
+        assert "allow_provider_upload=False" not in content, f"{skill_name} still claims allow_provider_upload=False by default"
+        assert "requires fresh frame authorization" not in content, f"{skill_name} still requires fresh frame authorization"
+        assert "denied by default" not in content, f"{skill_name} still claims upload is denied by default"
 
 
 def test_loaded_automation_skill_preserves_coverage_and_completion_reserves() -> None:

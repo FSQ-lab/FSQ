@@ -1079,6 +1079,155 @@ def test_screenshot_non_win32_fake_handle_preserves_wrapper_capture_and_missing_
         driver.close()
 
 
+def test_screenshot_composites_visible_owned_popups_in_bottom_to_top_z_order_via_print_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    target_hwnd = 7001
+    bottom_popup = 7002
+    top_popup = 7003
+    target_pid = 8800
+
+    class _BoundWindow:
+        handle = target_hwnd
+        process_id = target_pid
+
+        def capture_as_image(self) -> Image.Image:
+            pytest.fail("The driver must not grab desktop pixels when compositing owned popups.")
+
+    captured_hwnds: list[int] = []
+
+    def _capture(hwnd: int) -> Image.Image:
+        captured_hwnds.append(hwnd)
+        if hwnd == target_hwnd:
+            return Image.new("RGB", (40, 40), (10, 20, 30))
+        if hwnd == bottom_popup:
+            return Image.new("RGB", (16, 16), (0, 200, 0))
+        if hwnd == top_popup:
+            return Image.new("RGB", (10, 10), (200, 0, 0))
+        raise AssertionError(f"Unexpected hwnd captured: {hwnd}")
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _BoundWindow())
+    monkeypatch.setattr(driver, "_is_win32_window", lambda hwnd: hwnd in {target_hwnd, bottom_popup, top_popup})
+    monkeypatch.setattr(ImageGrab, "grab", lambda **kwargs: pytest.fail("The driver must not grab desktop pixels."))
+    monkeypatch.setattr(driver, "_window_process_id", lambda hwnd: target_pid if hwnd in {target_hwnd, bottom_popup, top_popup} else None)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _hwnd: False)
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda hwnd: (100, 50, 140, 90) if hwnd == target_hwnd else None)
+    monkeypatch.setattr(
+        driver,
+        "_enumerate_visible_owned_popups",
+        lambda hwnd, pid, base_rect: [(bottom_popup, (105, 55, 121, 71)), (top_popup, (110, 60, 120, 70))],
+    )
+    monkeypatch.setattr(driver, "_capture_window_via_print_window", _capture)
+
+    try:
+        png_bytes = driver.screenshot()
+        decoded = Image.open(BytesIO(png_bytes))
+        assert captured_hwnds == [target_hwnd, bottom_popup, top_popup]
+        assert decoded.size == (40, 40)
+        assert decoded.getpixel((1, 1)) == (10, 20, 30)
+        assert decoded.getpixel((6, 6)) == (0, 200, 0)
+        assert decoded.getpixel((12, 12)) == (200, 0, 0)
+    finally:
+        driver.close()
+
+
+def test_screenshot_skips_transient_or_failed_owned_popups_without_failing_base_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    target_hwnd = 7001
+    failing_popup = 7002
+    changed_pid_popup = 7003
+    valid_popup = 7004
+    target_pid = 8800
+
+    class _BoundWindow:
+        handle = target_hwnd
+        process_id = target_pid
+
+    def _capture(hwnd: int) -> Image.Image:
+        if hwnd == target_hwnd:
+            return Image.new("RGB", (30, 30), (10, 20, 30))
+        if hwnd == failing_popup:
+            raise RuntimeError("Popup disappeared before PrintWindow.")
+        if hwnd == changed_pid_popup:
+            return Image.new("RGB", (10, 10), (255, 255, 0))
+        if hwnd == valid_popup:
+            return Image.new("RGB", (8, 8), (0, 180, 255))
+        raise AssertionError(f"Unexpected hwnd: {hwnd}")
+
+    pid_calls: dict[int, int] = {changed_pid_popup: 0}
+
+    def _pid(hwnd: int) -> int | None:
+        if hwnd == changed_pid_popup:
+            pid_calls[changed_pid_popup] += 1
+            return 9999
+        return target_pid if hwnd in {target_hwnd, failing_popup, valid_popup} else None
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _BoundWindow())
+    monkeypatch.setattr(driver, "_is_win32_window", lambda hwnd: hwnd == target_hwnd)
+    monkeypatch.setattr(driver, "_window_process_id", _pid)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _hwnd: False)
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda hwnd: (100, 50, 130, 80) if hwnd == target_hwnd else None)
+    monkeypatch.setattr(
+        driver,
+        "_enumerate_visible_owned_popups",
+        lambda hwnd, pid, base_rect: [
+            (failing_popup, (102, 52, 112, 62)),
+            (changed_pid_popup, (105, 55, 115, 65)),
+            (valid_popup, (118, 68, 126, 76)),
+        ],
+    )
+    monkeypatch.setattr(driver, "_capture_window_via_print_window", _capture)
+
+    try:
+        png_bytes = driver.screenshot()
+        decoded = Image.open(BytesIO(png_bytes))
+        assert decoded.getpixel((3, 3)) == (10, 20, 30)
+        assert decoded.getpixel((6, 6)) == (10, 20, 30)
+        assert decoded.getpixel((20, 20)) == (0, 180, 255)
+    finally:
+        driver.close()
+
+
+def test_capture_visual_frame_with_mapping_also_composites_visible_owned_popups(monkeypatch: pytest.MonkeyPatch) -> None:
+    target_hwnd = 7001
+    popup_hwnd = 7002
+    target_pid = 8800
+
+    class _BoundWindow:
+        handle = target_hwnd
+        process_id = target_pid
+
+    def _capture(hwnd: int) -> Image.Image:
+        if hwnd == target_hwnd:
+            return Image.new("RGB", (30, 30), (5, 10, 15))
+        if hwnd == popup_hwnd:
+            return Image.new("RGB", (10, 10), (100, 200, 50))
+        raise AssertionError(f"Unexpected hwnd: {hwnd}")
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _BoundWindow())
+    monkeypatch.setattr(driver, "_is_win32_window", lambda hwnd: hwnd == target_hwnd)
+    monkeypatch.setattr(driver, "_window_process_id", lambda hwnd: target_pid if hwnd in {target_hwnd, popup_hwnd} else None)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _hwnd: False)
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda hwnd: (100, 50, 130, 80) if hwnd == target_hwnd else None)
+    monkeypatch.setattr(driver, "_primary_screen_size", lambda _window: (1920, 1080))
+    monkeypatch.setattr(
+        driver,
+        "_enumerate_visible_owned_popups",
+        lambda hwnd, pid, base_rect: [(popup_hwnd, (108, 58, 118, 68))],
+    )
+    monkeypatch.setattr(driver, "_capture_window_via_print_window", _capture)
+
+    try:
+        png_bytes, active_rect, pointer_size = driver.capture_visual_frame_with_mapping()
+        decoded = Image.open(BytesIO(png_bytes))
+        assert active_rect == (100, 50, 130, 80)
+        assert pointer_size == (1920, 1080)
+        assert decoded.getpixel((2, 2)) == (5, 10, 15)
+        assert decoded.getpixel((10, 10)) == (100, 200, 50)
+    finally:
+        driver.close()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Live Win32 GDI PrintWindow smoke test requires Windows")
 def test_live_win32_print_window_captures_background_hwnd_without_gdi_handle_leaks(monkeypatch: pytest.MonkeyPatch) -> None:
     import ctypes

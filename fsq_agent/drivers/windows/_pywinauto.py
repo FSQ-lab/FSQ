@@ -380,6 +380,18 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                     self._owns_process = False
                 return window
 
+    def has_active_target_window(self) -> bool:
+        return self._run_sync(self._has_active_target_window)
+
+    def _has_active_target_window(self) -> bool:
+        if self.app_path and not self._launched:
+            return False
+        try:
+            self._resolve_main_window(wait=False)
+        except (LookupError, RuntimeError):
+            return False
+        return True
+
     def _select_target_window(
         self,
         application_cls: Any,
@@ -746,21 +758,34 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     def _cleanup_owned_target(self) -> None:
         if not self._launched:
             return
-        if self._session_binding_mode == "borrowed":
+        try:
+            if self._session_binding_mode == "borrowed":
+                return
+            if self._owns_process and self._app is not None:
+                kill = getattr(self._app, "kill", None)
+                if callable(kill):
+                    try:
+                        kill()
+                    except ProcessLookupError:
+                        return
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) in {87, _ERROR_INVALID_WINDOW_HANDLE}:
+                            return
+                        raise
+            elif self._bound_handle is not None and self._bound_handle not in self._pre_existing_handles and self._window_handle_exists(self._bound_handle):
+                try:
+                    application_cls = self._application_cls()
+                    connected = application_cls(backend=self.backend_kind).connect(handle=self._bound_handle)
+                    window = connected.window(handle=self._bound_handle)
+                    close_fn = getattr(window, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                except Exception:
+                    if not self._window_handle_exists(self._bound_handle):
+                        return
+                    raise
+        finally:
             self._reset_launch_state()
-            return
-        if self._owns_process and self._app is not None:
-            kill = getattr(self._app, "kill", None)
-            if callable(kill):
-                kill()
-        elif self._bound_handle is not None and self._bound_handle not in self._pre_existing_handles and self._window_handle_exists(self._bound_handle):
-            application_cls = self._application_cls()
-            connected = application_cls(backend=self.backend_kind).connect(handle=self._bound_handle)
-            window = connected.window(handle=self._bound_handle)
-            close_fn = getattr(window, "close", None)
-            if callable(close_fn):
-                close_fn()
-        self._reset_launch_state()
 
     def _reset_launch_state(self) -> None:
         self._app = None

@@ -3392,3 +3392,59 @@ def test_windows_title_re_absence_distinguishes_win32_structure_read_failures(mo
             assert driver.assert_not_visible(params)["failure_category"] == "assertion_error"
     finally:
         driver.close()
+
+
+def test_windows_harness_capture_artifact_records_not_applicable_when_target_window_closed(tmp_path) -> None:
+    from fsq_agent.core.evidence import ArtifactStore
+    from fsq_agent.models import HarnessContext
+
+    class _ClosedWindowDriver:
+        backend = "pywinauto:uia"
+        app_path = r"C:\Apps\msedge.exe"
+        _launched = True
+
+        def screenshot(self) -> bytes:
+            raise RuntimeError("Failed to resolve Windows main window (no visible window)")
+
+        def ui_snapshot(self, params) -> dict[str, object]:
+            raise RuntimeError("Failed to resolve Windows main window (no visible window)")
+
+        def has_active_target_window(self) -> bool:
+            return False
+
+    store = ArtifactStore(run_dir=tmp_path)
+    harness = WindowsHarness(driver=_ClosedWindowDriver(), artifact_store=store)
+    ctx = HarnessContext(platform="windows", metadata={"app_launched": True, "app_path_configured": True})
+
+    shot_ref = harness.capture_artifact("screenshot", "after", ctx, "step-close", "settle")
+    assert shot_ref.availability == "not_applicable"
+    assert shot_ref.unavailable_reason == "windows_target_window_closed"
+    assert shot_ref.metadata.get("requested_artifact_kind") == "screenshot"
+
+    snap_ref = harness.capture_artifact("ui_snapshot", "after", ctx, "step-close", "settle")
+    assert snap_ref.availability == "not_applicable"
+    assert snap_ref.unavailable_reason == "windows_target_window_closed"
+    assert snap_ref.metadata.get("requested_artifact_kind") == "ui_snapshot"
+
+
+def test_windows_harness_capture_artifact_still_raises_when_target_window_is_active(tmp_path) -> None:
+    from fsq_agent.core.evidence import ArtifactStore
+    from fsq_agent.models import HarnessContext
+
+    class _ActiveWindowBrokenRenderDriver:
+        backend = "pywinauto:uia"
+        app_path = r"C:\Apps\msedge.exe"
+        _launched = True
+
+        def screenshot(self) -> bytes:
+            raise RuntimeError("PrintWindow failed for active bound window")
+
+        def has_active_target_window(self) -> bool:
+            return True
+
+    store = ArtifactStore(run_dir=tmp_path)
+    harness = WindowsHarness(driver=_ActiveWindowBrokenRenderDriver(), artifact_store=store)
+    ctx = HarnessContext(platform="windows", metadata={"app_launched": True, "app_path_configured": True})
+
+    with pytest.raises(RuntimeError, match="PrintWindow failed for active bound window"):
+        harness.capture_artifact("screenshot", "after", ctx, "step-render-fail", "settle")

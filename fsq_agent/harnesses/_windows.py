@@ -217,23 +217,49 @@ class WindowsHarness:
                 )
             )
         if kind == "screenshot":
+            try:
+                data = self._capture_screenshot(phase)
+            except Exception:
+                if self._target_window_closed():
+                    return self._write_unavailable_artifact(
+                        kind=kind,
+                        reason=reason,
+                        step_id=step_id,
+                        phase=phase,
+                        unavailable_reason="windows_target_window_closed",
+                        message="Windows target application window is no longer active.",
+                    )
+                raise
             return self._to_harness_artifact_ref(
                 self.artifact_store.write_bytes(
                     kind="screenshot",
                     step_id=step_id,
                     phase=phase,
                     name=reason,
-                    data=self._capture_screenshot(phase),
+                    data=data,
                 )
             )
         if kind == "ui_snapshot":
+            try:
+                payload = self._capture_ui_snapshot(phase)
+            except Exception:
+                if self._target_window_closed():
+                    return self._write_unavailable_artifact(
+                        kind=kind,
+                        reason=reason,
+                        step_id=step_id,
+                        phase=phase,
+                        unavailable_reason="windows_target_window_closed",
+                        message="Windows target application window is no longer active.",
+                    )
+                raise
             return self._to_harness_artifact_ref(
                 self.artifact_store.write_json(
                     kind="ui_snapshot",
                     step_id=step_id,
                     phase=phase,
                     name=reason,
-                    payload=self._capture_ui_snapshot(phase),
+                    payload=payload,
                 )
             )
         raise RuntimeError(f"Unsupported Windows artifact kind: {kind}")
@@ -421,6 +447,42 @@ class WindowsHarness:
         if context.metadata.get("app_launched") is False:
             return True
         return context.metadata.get("app_path_configured") is False and context.metadata.get("window_title_re_configured") is False
+
+    def _target_window_closed(self) -> bool:
+        checker = getattr(self.driver, "has_active_target_window", None)
+        if not callable(checker):
+            return False
+        try:
+            return not bool(checker())
+        except (LookupError, RuntimeError, OSError):
+            return False
+
+    def _write_unavailable_artifact(
+        self,
+        *,
+        kind: str,
+        reason: str,
+        step_id: str,
+        phase: StepPhase,
+        unavailable_reason: str,
+        message: str,
+    ) -> HarnessArtifactRef:
+        if self.artifact_store is None:
+            raise RuntimeError("Artifact capture requires an ArtifactStore.")
+        return self._to_harness_artifact_ref(
+            self.artifact_store.write_json(
+                kind="json",
+                step_id=step_id,
+                phase=phase,
+                name=f"{reason}-{kind}-unavailable",
+                payload={
+                    "status": "unavailable",
+                    "reason": unavailable_reason,
+                    "message": message,
+                    "requested_artifact_kind": kind,
+                },
+            )
+        )
 
     def _metadata_str(self, metadata: dict[str, object], key: str) -> str | None:
         value = metadata.get(key)

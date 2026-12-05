@@ -3002,3 +3002,38 @@ def test_windows_inspect_and_assert_state_retry_transient_com_and_text_auto_fall
         assert opt_missing["output"] == {"matched": False, "optional": True, "reason": "target_not_found"}
     finally:
         driver.close()
+
+
+def test_cleanup_owned_target_tolerates_exited_process_and_resets_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _DeadApp:
+        def kill(self) -> None:
+            raise ProcessLookupError("process already exited")
+
+    driver = PywinautoWindowsDriver(app_path=r"C:\Apps\msedge.exe", backend_kind="uia")
+    driver._launched = True
+    driver._owns_process = True
+    driver._app = _DeadApp()
+    driver._bound_handle = 12345
+    driver._launched_pid = 9999
+    driver._session_binding_mode = "post_launch"
+
+    try:
+        driver._cleanup_owned_target()
+        assert driver._launched is False
+        assert driver._app is None
+        assert driver._bound_handle is None
+        assert driver._launched_pid is None
+        assert driver._owns_process is False
+        assert driver._session_binding_mode is None
+    finally:
+        driver.close()
+
+
+def test_has_active_target_window_reports_false_when_launched_app_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    driver = PywinautoWindowsDriver(app_path=r"C:\Apps\msedge.exe", backend_kind="uia")
+    driver._launched = True
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda *, wait=False, wait_for="exists visible": (_ for _ in ()).throw(RuntimeError("No visible top-level window")))
+    try:
+        assert driver.has_active_target_window() is False
+    finally:
+        driver.close()

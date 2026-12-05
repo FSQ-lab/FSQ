@@ -190,6 +190,7 @@ IOS_INPUT_PRE_ATTRIBUTES = (
     "displayed",
     "value",
     "placeholder_value",
+    "focused",
     "bounds",
 )
 IOS_INPUT_POST_ATTRIBUTES = (
@@ -660,7 +661,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
                 bound_element.clear(wait_timeout_seconds=self._wait_timeout(), control=self._ActionControl(self))
             if submitted_text:
                 stage = "input_text"
-                if short_type != "TextView" or not self._paste_text_into_ios_element(session, bound_element, submitted_text):
+                if short_type != "TextView" or not self._paste_text_into_ios_element(session, bound_element, submitted_text, already_focused=attrs.get("focused") == ("value", True)):
                     self._send_editable_text(session, bound_element, submitted_text)
         except Exception as exc:
             self._propagate_if_cancelled(exc)
@@ -686,7 +687,7 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
             return verify_error
         return self._passed()
 
-    def _paste_text_into_ios_element(self, session: Any, element: Any, text: str) -> bool:
+    def _paste_text_into_ios_element(self, session: Any, element: Any, text: str, *, already_focused: bool = False) -> bool:
         device = session.device
         try:
             prior_clipboard = device.get_clipboard_text(control=self._ActionControl(self))
@@ -696,6 +697,8 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
 
         try:
             device.set_clipboard_text(text, control=self._ActionControl(self))
+            if not already_focused:
+                element.click(wait_timeout_seconds=self._wait_timeout(), control=self._ActionControl(self))
             element.long_click(duration_ms=600, wait_timeout_seconds=self._wait_timeout(), control=self._ActionControl(self))
             paste = session.element("-ios predicate string", IOS_PASTE_MENU_PREDICATE)
             paste.click(wait_timeout_seconds=3.0, control=self._ActionControl(self))
@@ -713,13 +716,14 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
         return True
 
     def _send_editable_text(self, session: Any, element: Any, text: str) -> None:
+        control = self._operation_control(self._text_input_control_timeout_seconds(text))
         try:
-            element.send_keys(text, wait_timeout_seconds=self._wait_timeout(), control=self._ActionControl(self))
+            element.send_keys(text, wait_timeout_seconds=self._wait_timeout(), control=control)
         except Exception as exc:
             self._propagate_if_cancelled(exc)
             if getattr(exc, "request_state", None) not in {"not_sent", "response_received"} or not self._session_is_active(session):
                 raise
-            element.send_macos_keys(list(text), wait_timeout_seconds=self._wait_timeout(), control=self._ActionControl(self))
+            element.send_macos_keys(list(text), wait_timeout_seconds=self._wait_timeout(), control=control)
 
     def _inspect_editable_attributes(self, element: Any, attributes: tuple[str, ...]) -> dict[str, tuple[str, object]]:
         try:
@@ -2558,6 +2562,10 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
         if self.xcuitest_accessibility_deadline_seconds is not None:
             return max(base, float(self.xcuitest_accessibility_deadline_seconds) + 5.0)
         return base
+
+    def _text_input_control_timeout_seconds(self, text: str) -> float:
+        base = self._action_control_timeout_seconds()
+        return max(base, min(300.0, base + (len(text) / 25.0)))
 
     @staticmethod
     def _ActionControl(driver: AppiumConnectIOSDriver) -> Any:

@@ -2417,8 +2417,9 @@ def test_pywinauto_driver_control_returns_wrapper_for_exact_match() -> None:
     assert control is wrapper
 
 
-def test_pywinauto_driver_control_raises_without_title_match() -> None:
+def test_pywinauto_driver_control_raises_without_title_match(monkeypatch) -> None:
     from fsq_agent.core.harness._pywinauto_driver import PywinautoWindowsDriver
+    from fsq_agent.drivers.windows import _pywinauto
 
     class MissingControl:
         def exists(self) -> bool:
@@ -2432,9 +2433,16 @@ def test_pywinauto_driver_control_raises_without_title_match() -> None:
             self.calls.append(kwargs)
             return MissingControl()
 
+    now = 0.0
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
     window = FakeWindow()
     driver = PywinautoWindowsDriver()
     driver._resolve_main_window = lambda **kwargs: window  # type: ignore[method-assign]
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
 
     with pytest.raises(
         LookupError,
@@ -2442,7 +2450,8 @@ def test_pywinauto_driver_control_raises_without_title_match() -> None:
     ):
         driver._control_from_kwargs({"automation_id": "15"})  # type: ignore[attr-defined]
 
-    assert window.calls == [{"auto_id": "15", "found_index": 0}]
+    assert window.calls
+    assert all(call == {"auto_id": "15", "found_index": 0} for call in window.calls)
 
 
 def test_pywinauto_driver_hover_and_scroll_use_control_center(monkeypatch) -> None:

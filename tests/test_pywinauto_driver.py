@@ -19,6 +19,9 @@ from fsq_agent.drivers.windows._pywinauto import PW_RENDERFULLCONTENT, Pywinauto
 from fsq_agent.models import (
     ConfigurationError,
     SampleColorParams,
+    WindowsAssertElementsOrderParams,
+    WindowsAssertNotVisibleParams,
+    WindowsAssertVisibleParams,
     WindowsClickOnParams,
     WindowsDoubleClickOnParams,
     WindowsDragToParams,
@@ -188,17 +191,17 @@ def test_launch_app_restores_iconic_hwnd_and_sets_focus_after_binding(monkeypatc
         (
             "click_on",
             lambda d: d.click_on(WindowsClickOnParams(target="Click Save", locator={"title": "Save"})),
-            ["child_window:iconic=False:focused=True", "click:left:iconic=False:focused=True"],
+            ["child_window:iconic=False:focused=True", "rect:iconic=False:focused=True", "mouse_click:(240, 180):left"],
         ),
         (
             "double_click_on",
             lambda d: d.double_click_on(WindowsDoubleClickOnParams(target="Open item", locator={"title": "Item"})),
-            ["child_window:iconic=False:focused=True", "double_click:left:iconic=False:focused=True"],
+            ["child_window:iconic=False:focused=True", "rect:iconic=False:focused=True", "mouse_double_click:(240, 180):left"],
         ),
         (
             "right_click_on",
             lambda d: d.right_click_on(WindowsRightClickOnParams(target="Context menu", locator={"title": "Item"})),
-            ["child_window:iconic=False:focused=True", "click:right:iconic=False:focused=True"],
+            ["child_window:iconic=False:focused=True", "rect:iconic=False:focused=True", "mouse_click:(240, 180):right"],
         ),
         (
             "type_text",
@@ -393,14 +396,14 @@ def test_press_key_waits_only_for_an_authorized_foreground_after_focus(monkeypat
         assert events == [f"set_focus:{hwnd}:iconic=False"]
         assert 0 < seconds <= 0.010
         now += seconds
-        assert now <= 0.250
+        assert now <= 0.750
 
     monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
     try:
         if focus_delay is None:
             with pytest.raises(RuntimeError, match="foreground window"):
                 driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
-            assert now == pytest.approx(0.250)
+            assert now == pytest.approx(0.750)
             assert events == [f"set_focus:{hwnd}:iconic=False"]
         else:
             assert driver.press_key(WindowsPressKeyParams(key="{ENTER}"))["status"] == "passed"
@@ -410,7 +413,7 @@ def test_press_key_waits_only_for_an_authorized_foreground_after_focus(monkeypat
         driver.close()
 
 
-@pytest.mark.parametrize("observation_end", [0.250, 0.251], ids=["at-deadline", "past-deadline"])
+@pytest.mark.parametrize("observation_end", [0.750, 0.751], ids=["at-deadline", "past-deadline"])
 def test_press_key_rejects_successful_foreground_observation_completed_at_or_after_deadline(monkeypatch: pytest.MonkeyPatch, observation_end: float) -> None:
     hwnd = 7001
     events: list[str] = []
@@ -433,7 +436,7 @@ def test_press_key_rejects_successful_foreground_observation_completed_at_or_aft
     def _sleep(seconds: float) -> None:
         nonlocal now
         now += seconds
-        assert 0 < now < 0.250
+        assert 0 < now < 0.750
 
     monkeypatch.setattr(driver, "_foreground_window_handle", _foreground)
     monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
@@ -460,7 +463,7 @@ def test_press_key_retries_disappearing_popup_only_during_foreground_wait(monkey
     window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
     driver = PywinautoWindowsDriver(window_title_re=".*Target")
     driver._bound_handle = hwnd
-    observations = iter([hwnd, popup, hwnd] if at_dispatch else [0, popup, hwnd, hwnd])
+    observations = iter([hwnd, popup, 0] if at_dispatch else [0, popup, 0, hwnd, hwnd])
     popup_pid_read = False
     popup_closed = False
 
@@ -584,7 +587,7 @@ def test_press_key_foreground_failure_reports_safe_diagnostics(
         assert "private-profile" not in message
         assert "classified" not in message
         assert "\n" not in message
-        assert sum(sleeps) == pytest.approx(0.250 if phase == "activation_wait" else 0.0)
+        assert sum(sleeps) == pytest.approx(0.750 if phase == "activation_wait" else 0.0)
         assert events == ([f"set_focus:{hwnd}:iconic=False"] if focus_available else [])
     finally:
         driver.close()
@@ -639,7 +642,7 @@ def test_press_key_foreground_diagnostic_probe_errors_preserve_runtime_error(mon
         (
             "click_on_locator",
             lambda d: d.click_on(WindowsClickOnParams(target="Install button", locator={"title": "Install"})),
-            ["child_window:iconic=False:focused=False", "click:left:iconic=False:focused=False"],
+            ["child_window:iconic=False:focused=False", "rect:iconic=False:focused=False", "mouse_click:(240, 180):left"],
         ),
         (
             "click_on_point",
@@ -649,12 +652,12 @@ def test_press_key_foreground_diagnostic_probe_errors_preserve_runtime_error(mon
         (
             "double_click_on",
             lambda d: d.double_click_on(WindowsDoubleClickOnParams(target="Install button", locator={"title": "Install"})),
-            ["child_window:iconic=False:focused=False", "double_click:left:iconic=False:focused=False"],
+            ["child_window:iconic=False:focused=False", "rect:iconic=False:focused=False", "mouse_double_click:(240, 180):left"],
         ),
         (
             "right_click_on",
             lambda d: d.right_click_on(WindowsRightClickOnParams(target="Install button", locator={"title": "Install"})),
-            ["child_window:iconic=False:focused=False", "click:right:iconic=False:focused=False"],
+            ["child_window:iconic=False:focused=False", "rect:iconic=False:focused=False", "mouse_click:(240, 180):right"],
         ),
         (
             "type_text",
@@ -746,7 +749,7 @@ def test_ensure_window_foreground_falls_back_to_set_focus_when_popup_disappears_
     window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
     driver = PywinautoWindowsDriver(window_title_re=".*Target")
     driver._bound_handle = hwnd
-    observations = iter([popup, hwnd, hwnd])
+    observations = iter([popup, 0, hwnd, hwnd])
     popup_closed = False
 
     def _get_window(handle: int, command: int) -> int:
@@ -2074,5 +2077,539 @@ def test_pywinauto_driver_anchored_pointer_and_drag_actions(monkeypatch: pytest.
         with pytest.raises(LookupError, match="non-positive bounds"):
             driver.right_click_on(WindowsRightClickOnParams(locator={"title": "ZeroArea"}, anchor={"x": 0.5, "y": 0.5}))
         assert events == []
+    finally:
+        driver.close()
+
+
+class _FakeCOMError(Exception):
+    """Stand-in for comtypes.COMError with an hresult attribute."""
+
+    __module__ = "comtypes"
+
+    def __init__(self, hresult: int, text: str = "COM error") -> None:
+        super().__init__(text)
+        self.hresult = hresult
+
+
+_FakeCOMError.__name__ = "COMError"
+
+
+@pytest.mark.parametrize("locator", [{"title": "Settings"}, {"title_re": "^Settings$"}], ids=["exact-title", "title-re"])
+def test_control_lookup_polls_within_monotonic_budget_until_found(monkeypatch: pytest.MonkeyPatch, locator: dict[str, Any]) -> None:
+    now = 0.0
+    sleeps: list[float] = []
+    attempts = 0
+
+    class _Control:
+        def window_text(self) -> str:
+            return "Settings"
+
+        def is_visible(self) -> bool:
+            return True
+
+    control = _Control()
+
+    class _Spec:
+        def exists(self) -> bool:
+            return attempts >= 3
+
+        def wrapper_object(self) -> _Control:
+            return control
+
+    class _Window:
+        def child_window(self, **kwargs: Any) -> _Spec:
+            nonlocal attempts
+            attempts += 1
+            return _Spec()
+
+        def descendants(self, **kwargs: Any) -> list[_Control]:
+            nonlocal attempts
+            attempts += 1
+            return [control] if attempts >= 3 else []
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _Window())
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
+
+    try:
+        resolved = driver._control_from_kwargs(locator)
+        assert resolved is control
+        assert attempts == 3
+        assert sleeps == [pytest.approx(0.150), pytest.approx(0.150)]
+    finally:
+        driver.close()
+
+
+def test_control_lookup_timeout_raises_last_lookup_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    sleeps: list[float] = []
+    attempts = 0
+
+    class _MissingSpec:
+        def exists(self) -> bool:
+            return False
+
+    class _Window:
+        def child_window(self, **kwargs: Any) -> _MissingSpec:
+            nonlocal attempts
+            attempts += 1
+            return _MissingSpec()
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _Window())
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
+
+    try:
+        with pytest.raises(LookupError, match="query_dict=") as exc_info:
+            driver._control_from_kwargs({"title": "Missing"})
+        assert '"title": "Missing"' in str(exc_info.value)
+        assert sum(sleeps) == pytest.approx(4.0)
+        assert attempts >= 2
+    finally:
+        driver.close()
+
+
+def test_assert_visible_polls_until_control_becomes_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    sleeps: list[float] = []
+    checks = 0
+
+    class _Control:
+        def is_visible(self) -> bool:
+            nonlocal checks
+            checks += 1
+            return checks >= 3
+
+    control = _Control()
+
+    class _Spec:
+        def exists(self) -> bool:
+            return True
+
+        def wrapper_object(self) -> _Control:
+            return control
+
+    class _Window:
+        def child_window(self, **kwargs: Any) -> _Spec:
+            return _Spec()
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _Window())
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
+
+    try:
+        result = driver.assert_visible(WindowsAssertVisibleParams(locator={"title": "Menu"}))
+        assert result["status"] == "passed"
+        assert checks == 3
+        assert sleeps == [pytest.approx(0.150), pytest.approx(0.150)]
+    finally:
+        driver.close()
+
+
+def test_assert_not_visible_and_assert_elements_order_do_not_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Window:
+        def descendants(self, **kwargs: Any) -> list[Any]:
+            return []
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _Window())
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _s: pytest.fail("must not poll")))
+
+    try:
+        assert driver.assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Toast"}))["status"] == "passed"
+        order_result = driver.assert_elements_order(
+            WindowsAssertElementsOrderParams(
+                direction="horizontal",
+                elements=[{"locator": {"title": "A"}}, {"locator": {"title": "B"}}],
+            )
+        )
+        assert order_result["status"] == "failed"
+        assert order_result["failure_category"] == "target_resolution_error"
+    finally:
+        driver.close()
+
+
+def test_transient_uia_com_error_retries_in_readonly_geometry_and_never_retries_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd = 7001
+    now = 0.0
+    sleeps: list[float] = []
+    rect_attempts = 0
+    click_calls = 0
+
+    class _FlakyRectControl:
+        def rectangle(self) -> Any:
+            nonlocal rect_attempts
+            rect_attempts += 1
+            if rect_attempts < 3:
+                raise _FakeCOMError(-2147220991, "UIA_E_ELEMENTNOTAVAILABLE")
+            return SimpleNamespace(left=200, top=150, right=280, bottom=210, mid_point=lambda: (240, 180))
+
+    class _Spec:
+        def exists(self) -> bool:
+            return True
+
+        def wrapper_object(self) -> _FlakyRectControl:
+            return _FlakyRectControl()
+
+    class _Window:
+        handle = hwnd
+
+        def child_window(self, **kwargs: Any) -> _Spec:
+            return _Spec()
+
+    class _Mouse:
+        def click(self, *, coords: tuple[int, int], button: str = "left") -> None:
+            nonlocal click_calls
+            click_calls += 1
+            if click_calls == 1 and button == "right":
+                raise _FakeCOMError(-2147220991, "dispatch error must not retry")
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    driver._bound_handle = hwnd
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _Window())
+    monkeypatch.setattr(driver, "_mouse_module", _Mouse)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda candidate: candidate == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _candidate: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: hwnd)
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda _candidate: (0, 0, 800, 600))
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
+
+    try:
+        assert driver.click_on(WindowsClickOnParams(locator={"title": "Tab"}))["status"] == "passed"
+        assert rect_attempts == 3
+        assert click_calls == 1
+        assert len(sleeps) == 2
+
+        # Dispatch failure must never be retried even if it looks like a transient COMError.
+        click_calls = 0
+        with pytest.raises(_FakeCOMError, match="dispatch error must not retry"):
+            driver.right_click_on(WindowsRightClickOnParams(locator={"title": "Tab"}))
+        assert click_calls == 1
+    finally:
+        driver.close()
+
+
+def test_non_transient_com_error_fails_immediately_without_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = 0
+
+    class _Window:
+        def child_window(self, **kwargs: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            raise _FakeCOMError(-2147024891, "E_ACCESSDENIED")
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _Window())
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _s: pytest.fail("must not retry")))
+
+    try:
+        with pytest.raises(_FakeCOMError, match="E_ACCESSDENIED"):
+            driver._control_from_kwargs({"title": "Settings"})
+        assert attempts == 1
+    finally:
+        driver.close()
+
+
+def test_is_target_foreground_accepts_owned_popup_handoff_back_to_target_hwnd(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd, popup_hwnd, other_hwnd = 7001, 7002, 7009
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    driver._bound_handle = hwnd
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _candidate: False)
+    monkeypatch.setattr(driver, "_window_process_id", {hwnd: 8800, popup_hwnd: 8800, other_hwnd: 9900}.__getitem__)
+    monkeypatch.setattr(driver, "_window_owner_handle", {popup_hwnd: hwnd, other_hwnd: 0}.__getitem__)
+
+    try:
+        # Popup owns foreground on first read, then closes and hands focus back to target hwnd on re-read.
+        observations = iter([popup_hwnd, hwnd])
+        monkeypatch.setattr(driver, "_foreground_window_handle", lambda: next(observations))
+        assert driver._is_target_foreground(hwnd) is True
+
+        # Unrelated process taking foreground on re-read is still rejected.
+        observations_other = iter([popup_hwnd, other_hwnd])
+        monkeypatch.setattr(driver, "_foreground_window_handle", lambda: next(observations_other))
+        assert driver._is_target_foreground(hwnd) is False
+    finally:
+        driver.close()
+
+
+def test_is_target_foreground_handles_disappeared_popup_when_focus_returns_to_hwnd(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd, popup_hwnd = 7001, 7002
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    driver._bound_handle = hwnd
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _candidate: False)
+    monkeypatch.setattr(driver, "_window_process_id", {hwnd: 8800, popup_hwnd: 8800}.__getitem__)
+
+    def _disappeared(_candidate: int) -> int:
+        err = OSError("Invalid window handle")
+        err.winerror = 1400
+        raise err
+
+    monkeypatch.setattr(driver, "_window_owner_handle", _disappeared)
+    observations = iter([popup_hwnd, hwnd])
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: next(observations))
+
+    try:
+        assert driver._is_target_foreground(hwnd) is True
+    finally:
+        driver.close()
+
+
+def test_anchored_pointer_action_retries_transient_com_error_and_caps_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd = 7001
+    now = 0.0
+    sleeps: list[float] = []
+    rect_attempts = 0
+    mouse_clicks: list[tuple[int, int]] = []
+
+    class _FlakyAnchoredControl:
+        def rectangle(self) -> Any:
+            nonlocal rect_attempts
+            rect_attempts += 1
+            if rect_attempts < 3:
+                raise _FakeCOMError(-2147220991, "UIA_E_ELEMENTNOTAVAILABLE")
+            return SimpleNamespace(left=100, top=100, right=200, bottom=200)
+
+    class _AlwaysFailingAnchoredControl:
+        def rectangle(self) -> Any:
+            nonlocal rect_attempts
+            rect_attempts += 1
+            raise _FakeCOMError(-2147220991, "UIA_E_ELEMENTNOTAVAILABLE")
+
+    current_control: Any = _FlakyAnchoredControl()
+
+    class _Spec:
+        def exists(self) -> bool:
+            return True
+
+        def wrapper_object(self) -> Any:
+            return current_control
+
+    class _Window:
+        handle = hwnd
+
+        def child_window(self, **kwargs: Any) -> _Spec:
+            return _Spec()
+
+    class _Mouse:
+        def click(self, *, coords: tuple[int, int], button: str = "left") -> None:
+            mouse_clicks.append(coords)
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    driver._bound_handle = hwnd
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _Window())
+    monkeypatch.setattr(driver, "_mouse_module", _Mouse)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda candidate: candidate == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _candidate: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: hwnd)
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda _candidate: (0, 0, 800, 600))
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
+
+    try:
+        result = driver.click_on(WindowsClickOnParams(locator={"title": "Panel"}, anchor={"x": 0.5, "y": 0.5}))
+        assert result["status"] == "passed"
+        assert rect_attempts == 3
+        assert mouse_clicks == [(150, 150)]
+        assert len(sleeps) == 2
+
+        # Persistent transient COMError stops at <= 3 attempts.
+        rect_attempts = 0
+        sleeps.clear()
+        current_control = _AlwaysFailingAnchoredControl()
+        with pytest.raises(_FakeCOMError, match="UIA_E_ELEMENTNOTAVAILABLE"):
+            driver.click_on(WindowsClickOnParams(locator={"title": "Panel"}, anchor={"x": 0.5, "y": 0.5}))
+        assert rect_attempts == 3
+        assert len(sleeps) == 2
+    finally:
+        driver.close()
+
+
+def test_unanchored_native_click_rejects_zero_area_control_rectangle(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd = 7001
+    mouse_clicks: list[tuple[int, int]] = []
+
+    class _ZeroAreaControl:
+        def rectangle(self) -> Any:
+            return SimpleNamespace(left=100, top=100, right=100, bottom=100, mid_point=lambda: (100, 100))
+
+    class _Spec:
+        def exists(self) -> bool:
+            return True
+
+        def wrapper_object(self) -> _ZeroAreaControl:
+            return _ZeroAreaControl()
+
+    class _Window:
+        handle = hwnd
+
+        def child_window(self, **kwargs: Any) -> _Spec:
+            return _Spec()
+
+    class _Mouse:
+        def click(self, *, coords: tuple[int, int], button: str = "left") -> None:
+            mouse_clicks.append(coords)
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    driver._bound_handle = hwnd
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _Window())
+    monkeypatch.setattr(driver, "_mouse_module", _Mouse)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda candidate: candidate == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _candidate: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: hwnd)
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda _candidate: (0, 0, 800, 600))
+
+    try:
+        with pytest.raises(LookupError, match="non-positive bounds"):
+            driver.click_on(WindowsClickOnParams(locator={"title": "Empty"}))
+        assert mouse_clicks == []
+    finally:
+        driver.close()
+
+
+def test_is_target_foreground_accepts_disappeared_popup_handoff_to_another_owned_popup(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd, popup_a, popup_b = 7001, 7002, 7003
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    driver._bound_handle = hwnd
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _candidate: False)
+    monkeypatch.setattr(driver, "_window_process_id", {hwnd: 8800, popup_a: 8800, popup_b: 8800}.__getitem__)
+
+    def _owner(candidate: int) -> int:
+        if candidate == popup_a:
+            err = OSError("Invalid window handle")
+            err.winerror = 1400
+            raise err
+        if candidate == popup_b:
+            return hwnd
+        return 0
+
+    monkeypatch.setattr(driver, "_window_owner_handle", _owner)
+    observations = iter([popup_a, popup_b])
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: next(observations))
+
+    try:
+        assert driver._is_target_foreground(hwnd) is True
+    finally:
+        driver.close()
+
+
+def test_assert_visible_timeout_returns_target_missing_when_control_stays_invisible(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    sleeps: list[float] = []
+
+    class _InvisibleControl:
+        def is_visible(self) -> bool:
+            return False
+
+    class _Spec:
+        def exists(self) -> bool:
+            return True
+
+        def wrapper_object(self) -> _InvisibleControl:
+            return _InvisibleControl()
+
+    class _Window:
+        def child_window(self, **kwargs: Any) -> _Spec:
+            return _Spec()
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _Window())
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
+
+    try:
+        result = driver.assert_visible(WindowsAssertVisibleParams(locator={"title": "Hidden"}))
+        assert result["status"] == "failed"
+        assert result["failure_category"] == "target_resolution_error"
+        assert sum(sleeps) == pytest.approx(4.0)
+    finally:
+        driver.close()
+
+
+def test_retried_locator_polling_reconfirms_focus_before_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd = 7001
+    now = 0.0
+    attempts = 0
+    focus_checks = 0
+    mouse_clicks: list[tuple[int, int]] = []
+
+    class _Control:
+        def rectangle(self) -> Any:
+            return SimpleNamespace(left=100, top=100, right=200, bottom=200, mid_point=lambda: (150, 150))
+
+    class _Spec:
+        def exists(self) -> bool:
+            return attempts >= 2
+
+        def wrapper_object(self) -> _Control:
+            return _Control()
+
+    class _Window:
+        handle = hwnd
+
+        def child_window(self, **kwargs: Any) -> _Spec:
+            nonlocal attempts
+            attempts += 1
+            return _Spec()
+
+    class _Mouse:
+        def click(self, *, coords: tuple[int, int], button: str = "left") -> None:
+            mouse_clicks.append(coords)
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    driver._bound_handle = hwnd
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _Window())
+    monkeypatch.setattr(driver, "_mouse_module", _Mouse)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda candidate: candidate == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _candidate: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: hwnd)
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda _candidate: (0, 0, 800, 600))
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep))
+
+    original_ensure = driver._ensure_window_foreground_if_configured
+
+    def _counting_ensure() -> int | None:
+        nonlocal focus_checks
+        focus_checks += 1
+        return original_ensure()
+
+    monkeypatch.setattr(driver, "_ensure_window_foreground_if_configured", _counting_ensure)
+
+    try:
+        assert driver.click_on(WindowsClickOnParams(locator={"title": "Delayed"}))["status"] == "passed"
+        assert attempts == 2
+        assert focus_checks == 2
+        assert mouse_clicks == [(150, 150)]
     finally:
         driver.close()

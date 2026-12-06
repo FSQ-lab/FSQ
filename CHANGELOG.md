@@ -4,9 +4,13 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
-- Add Windows `assertElementsOrder` to record and replay deterministic horizontal or vertical control order checks, including Edge tab reordering (#138).
-- Accept verification evidence whose meaning is established by visible UI context without relaxing exact requirements. Ground open relative periods in observed application data and continue independent deliverables when a prerequisite is blocked (#72).
-- Reduce repeated locator recovery and app switching during dynamic runs. Report iOS action-condition timeouts distinctly from generic backend failures (#71).
+## [0.4.9] - 2026-12-06
+
+- Add Windows `assertElementsOrder` (#144), `assertState` and `inspectElement` (#156), recordable normalized `anchor` targeting (#153), and recordable drag/automation arguments (#143).
+- Harden Windows Strict Replay stability: bounded positive locator polling (`8.0s`, `150ms` interval), transient UIA/COM retry matching both `comtypes` and `_ctypes` `COMError`, owned-popup foreground handoff & single `pre_dispatch` external-process focus recovery, owned-popup screenshot compositing, `not_applicable` evidence when the target window closes, UTF-8 CLI stream reconfiguration, `60s` default `AssertionBudget` timeout, and updated `windows-harness.md` cold-start/anti-volatile-locator guidance (#142, #155, #156, #157).
+- Enable default CLI visual AI eligibility (`allow_provider_upload` when an authorized provider is configured) (#153, #155).
+- Improve iOS reliability and bump `appium-connect-agent` to `0.1.7`: focus unfocused `TextView` before paste with scaled `send_keys` timeout (#145, #150), bound default WDA idle wait and scale gesture timeouts (#149), and recover owned sessions after operation timeout without losing app state (#151).
+- Accept verification evidence grounded by visible UI context without relaxing exact requirements, reduce repeated locator recovery and app switching during dynamic runs, and report iOS action-condition timeouts distinctly (#154).
 
 ## [0.4.8] - 2026-12-03
 
@@ -252,7 +256,8 @@ Release preparation; this entry does not establish a published package, tag, or 
 
 - This is an alpha release. Public APIs and Case authoring details may evolve before 1.0.
 
-[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.4.8...HEAD
+[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.4.9...HEAD
+[0.4.9]: https://github.com/FSQ-lab/FSQ/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/FSQ-lab/FSQ/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/FSQ-lab/FSQ/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/FSQ-lab/FSQ/compare/v0.4.5...v0.4.6

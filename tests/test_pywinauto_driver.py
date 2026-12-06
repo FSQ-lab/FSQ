@@ -2325,7 +2325,7 @@ def test_control_lookup_timeout_raises_last_lookup_error(monkeypatch: pytest.Mon
         with pytest.raises(LookupError, match="query_dict=") as exc_info:
             driver._control_from_kwargs({"title": "Missing"})
         assert '"title": "Missing"' in str(exc_info.value)
-        assert sum(sleeps) == pytest.approx(4.0)
+        assert sum(sleeps) == pytest.approx(8.0)
         assert attempts >= 2
     finally:
         driver.close()
@@ -2714,7 +2714,7 @@ def test_assert_visible_timeout_returns_target_missing_when_control_stays_invisi
         result = driver.assert_visible(WindowsAssertVisibleParams(locator={"title": "Hidden"}))
         assert result["status"] == "failed"
         assert result["failure_category"] == "target_resolution_error"
-        assert sum(sleeps) == pytest.approx(4.0)
+        assert sum(sleeps) == pytest.approx(8.0)
     finally:
         driver.close()
 

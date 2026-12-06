@@ -69,7 +69,7 @@ _BORROWED_REUSE_HANDOFF_GRACE_SECONDS = 2.0
 _FOREGROUND_WAIT_SECONDS = 0.750
 _FOREGROUND_POLL_SECONDS = 0.010
 _FOREGROUND_ERROR = "Could not verify the Windows target or an owned popup as the foreground window (hwnd={hwnd})."
-_LOCATOR_LOOKUP_TIMEOUT_SECONDS = 4.0
+_LOCATOR_LOOKUP_TIMEOUT_SECONDS = 8.0
 _LOCATOR_LOOKUP_POLL_SECONDS = 0.150
 _UIA_TRANSIENT_RETRY_MAX_ATTEMPTS = 3
 _UIA_TRANSIENT_RETRY_MAX_SECONDS = 1.5
@@ -160,7 +160,7 @@ def _is_transient_uia_com_error(exc: BaseException) -> bool:
     exc_type = type(exc)
     exc_name = exc_type.__name__
     exc_module = getattr(exc_type, "__module__", "")
-    if exc_name == "COMError" and exc_module.startswith("comtypes"):
+    if exc_name == "COMError" and (exc_module.startswith("comtypes") or exc_module == "_ctypes"):
         hresult = getattr(exc, "hresult", None)
         return isinstance(hresult, int) and (hresult & 0xFFFFFFFF) in _TRANSIENT_UIA_COM_HRESULTS
     if isinstance(exc, OSError) and getattr(exc, "winerror", None) == _ERROR_INVALID_WINDOW_HANDLE:
@@ -276,6 +276,8 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         self._launched_at: float | None = None
         self._bound_handle: int | None = None
         self._set_focus_error = "not_called"
+        self._action_set_focus_attempted = False
+        self._action_pre_dispatch_recovered = False
         self._observed_foreground_hwnd: int | None = None
         self._pre_existing_handles: set[int] = set()
         self._pre_existing_visible_non_iconic_handles: set[int] = set()
@@ -908,6 +910,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         control.click_input()
         if hwnd is not None:
             self._require_foreground(hwnd)
+            self._action_set_focus_attempted = True
             self._set_focus_error = _focus_request_outcome(control.set_focus)
         if params.clear:
             self._require_foreground(hwnd)
@@ -1678,9 +1681,14 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             self._shutdown_executor()
 
     def _run_sync(self, func: Callable[[], _T]) -> _T:
-        if self._executor is None:
+        def _wrapped() -> _T:
+            self._action_set_focus_attempted = False
+            self._action_pre_dispatch_recovered = False
             return func()
-        return self._executor.submit(func).result()
+
+        if self._executor is None:
+            return _wrapped()
+        return self._executor.submit(_wrapped).result()
 
     def _shutdown_executor(self) -> None:
         executor = self._executor
@@ -1924,7 +1932,11 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             if minimized and callable(restore):
                 restore()
         set_focus = getattr(window, "set_focus", None)
-        self._set_focus_error = _focus_request_outcome(set_focus) if callable(set_focus) else "not_called"
+        if callable(set_focus):
+            self._action_set_focus_attempted = True
+            self._set_focus_error = _focus_request_outcome(set_focus)
+        else:
+            self._set_focus_error = "not_called"
         if hwnd is not None:
             self._wait_for_foreground(hwnd)
         return window, hwnd
@@ -1954,8 +1966,20 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         raise self._foreground_error(hwnd, phase="activation_wait")
 
     def _require_foreground(self, hwnd: int | None) -> None:
-        if hwnd is not None and not self._is_target_foreground(hwnd):
-            raise self._foreground_error(hwnd, phase="pre_dispatch")
+        if hwnd is None or self._is_target_foreground(hwnd):
+            return
+        if not self._action_set_focus_attempted and not self._action_pre_dispatch_recovered and self._set_focus_error == "not_called" and not self._is_window_iconic(hwnd):
+            fg_hwnd = self._observed_foreground_hwnd
+            target_pid = _probe_foreground_diagnostic(self._window_process_id, hwnd)
+            fg_pid = _probe_foreground_diagnostic(self._window_process_id, fg_hwnd) if fg_hwnd else None
+            if target_pid is not None and fg_pid is not None and fg_pid != target_pid:
+                window = self._require_window()
+                if callable(getattr(window, "set_focus", None)):
+                    self._action_pre_dispatch_recovered = True
+                    self._ensure_window_foreground(window)
+                    if self._is_target_foreground(hwnd):
+                        return
+        raise self._foreground_error(hwnd, phase="pre_dispatch")
 
     def _is_target_foreground(self, hwnd: int) -> bool:
         self._observed_foreground_hwnd = None

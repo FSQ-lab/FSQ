@@ -628,3 +628,8 @@ def test_windows_drag_source_and_destination_anchor_validation() -> None:
     drag_schema = models.WindowsDragToParams.model_json_schema()
     assert "anchor" in drag_schema["$defs"]["WindowsMouseSource"]["properties"]
     assert "anchor" in drag_schema["$defs"]["WindowsMouseDestination"]["properties"]
+
+
+def test_assertion_budget_default_timeout_is_60_seconds() -> None:
+    assert models.AssertionBudget().timeout_seconds == 60.0
+    assert models.AIVisualInspectionRequest.model_fields["timeout_seconds"].default == 60.0

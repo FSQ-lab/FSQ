@@ -787,6 +787,7 @@ def test_press_key_pre_dispatch_failure_after_skipped_focus_reports_set_focus_no
     hwnd, competing_hwnd = 7001, 7003
     events: list[str] = []
     window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
+    monkeypatch.setattr(window, "set_focus", None)
     driver = PywinautoWindowsDriver(window_title_re=".*Target")
     driver._bound_handle = hwnd
     driver._set_focus_error = "stale_error"
@@ -804,6 +805,155 @@ def test_press_key_pre_dispatch_failure_after_skipped_focus_reports_set_focus_no
         with pytest.raises(RuntimeError, match=r"phase=pre_dispatch.*set_focus_error=not_called"):
             driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
         assert events == []
+    finally:
+        driver.close()
+
+
+def test_pre_dispatch_recovers_once_when_unrelated_process_steals_focus_after_skipped_set_focus(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd, competing_hwnd = 7001, 7003
+    events: list[str] = []
+    window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    driver._bound_handle = hwnd
+    # Initial precheck sees hwnd (skips set_focus); pre_dispatch sees external rgnupdt.exe;
+    # single recovery calls set_focus() -> _wait_for_foreground sees hwnd -> final pre_dispatch sees hwnd.
+    observations = iter([hwnd, competing_hwnd, competing_hwnd, hwnd, hwnd])
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda handle: handle == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _handle: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: next(observations))
+    monkeypatch.setattr(driver, "_window_process_id", {hwnd: 8800, competing_hwnd: 9900}.__getitem__)
+    monkeypatch.setattr(driver, "_process_executable_path", {9900: r"C:\Windows\System32\rgnupdt.exe"}.__getitem__)
+    monkeypatch.setattr(driver, "_window_class_name", {competing_hwnd: "ConsoleWindowClass"}.__getitem__)
+    monkeypatch.setattr(driver, "_window_owner_handle", {competing_hwnd: 0}.__getitem__)
+    sleeps: list[float] = []
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+
+    try:
+        assert driver.press_key(WindowsPressKeyParams(key="{ENTER}"))["status"] == "passed"
+        assert events == [f"set_focus:{hwnd}:iconic=False", "window_type_keys:{ENTER}:iconic=False:focused=True"]
+    finally:
+        driver.close()
+
+
+def test_pre_dispatch_recovery_fails_when_unrelated_process_remains_foreground(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd, competing_hwnd = 7001, 7003
+    events: list[str] = []
+    window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    driver._bound_handle = hwnd
+    # Initial precheck sees hwnd; pre_dispatch sees competing_hwnd; recovery sees competing_hwnd -> hwnd -> competing_hwnd.
+    observations = iter([hwnd, competing_hwnd, competing_hwnd, hwnd, competing_hwnd])
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda handle: handle == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _handle: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: next(observations))
+    monkeypatch.setattr(driver, "_window_process_id", {hwnd: 8800, competing_hwnd: 9900}.__getitem__)
+    monkeypatch.setattr(driver, "_process_executable_path", {9900: r"C:\Windows\System32\rgnupdt.exe"}.__getitem__)
+    monkeypatch.setattr(driver, "_window_class_name", {competing_hwnd: "ConsoleWindowClass"}.__getitem__)
+    monkeypatch.setattr(driver, "_window_owner_handle", {competing_hwnd: 0}.__getitem__)
+    sleeps: list[float] = []
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+
+    try:
+        with pytest.raises(RuntimeError, match=r"phase=pre_dispatch.*fg_process=rgnupdt\.exe.*set_focus_error=not_raised"):
+            driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
+        assert events == [f"set_focus:{hwnd}:iconic=False"]
+    finally:
+        driver.close()
+
+
+def test_pre_dispatch_does_not_recover_more_than_once_per_action_even_if_recovery_short_circuits(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd, competing_hwnd = 7001, 7003
+    events: list[str] = []
+    window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    driver._bound_handle = hwnd
+    ensure_calls = 0
+    orig_ensure = driver._ensure_window_foreground
+
+    def _counting_ensure(w: Any = None) -> tuple[Any, int | None]:
+        nonlocal ensure_calls
+        ensure_calls += 1
+        return orig_ensure(w)
+
+    # _type_text calls _ensure_window_foreground (sees hwnd, skips set_focus), then:
+    # 1st _require_foreground: sees competing_hwnd -> enters single recovery -> _ensure_window_foreground
+    #   sees hwnd (short-circuits, leaving _set_focus_error="not_called") -> final check sees hwnd.
+    # 2nd _require_foreground (after click_input, before control.set_focus): sees competing_hwnd ->
+    #   must NOT re-enter _ensure_window_foreground a second time for the same action.
+    observations = iter([hwnd, competing_hwnd, hwnd, hwnd, competing_hwnd])
+
+    class _Control:
+        def click_input(self) -> None:
+            events.append("control_click_input")
+
+        def set_focus(self) -> None:
+            events.append("control_set_focus")
+
+        def type_keys(self, text: str, **_kwargs: Any) -> None:
+            events.append(f"control_type_keys:{text}")
+
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_ensure_window_foreground", _counting_ensure)
+    monkeypatch.setattr(driver, "_control_with_retry_flag", lambda _params: (_Control(), False))
+    monkeypatch.setattr(driver, "_is_win32_window", lambda handle: handle == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _handle: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: next(observations))
+    monkeypatch.setattr(driver, "_window_process_id", {hwnd: 8800, competing_hwnd: 9900}.__getitem__)
+    monkeypatch.setattr(driver, "_process_executable_path", {9900: r"C:\Windows\System32\rgnupdt.exe"}.__getitem__)
+    monkeypatch.setattr(driver, "_window_class_name", {competing_hwnd: "ConsoleWindowClass"}.__getitem__)
+    monkeypatch.setattr(driver, "_window_owner_handle", {competing_hwnd: 0}.__getitem__)
+
+    try:
+        with pytest.raises(RuntimeError, match=r"phase=pre_dispatch.*fg_process=rgnupdt\.exe"):
+            driver.type_text(WindowsTypeTextParams(locator={"title": "Address"}, text="abc"))
+        # Initial entry + at most one recovery call; never a second recovery.
+        assert ensure_calls == 2
+        assert events == ["control_click_input"]
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize("case", ["already_focused", "minimized", "same_pid_unowned"])
+def test_pre_dispatch_skips_recovery_for_disallowed_cases(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    hwnd, competing_hwnd = 7001, 7003
+    target_pid = 8800
+    competing_pid = target_pid if case == "same_pid_unowned" else 9900
+    events: list[str] = []
+    window = _FakeInteractiveWindow(hwnd, target_pid, events, {"iconic": False, "focused": False})
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    driver._bound_handle = hwnd
+
+    if case == "already_focused":
+        # Initial activation sees competing_hwnd -> calls set_focus() -> sees hwnd; pre_dispatch sees competing_hwnd.
+        observations = iter([competing_hwnd, hwnd, competing_hwnd])
+        iconic_states = iter([False, False, False, False])
+    elif case == "minimized":
+        # Initial activation sees hwnd (not iconic); before pre_dispatch target becomes minimized.
+        observations = iter([hwnd, competing_hwnd])
+        iconic_states = iter([False, False, True, True, True])
+    else:
+        # Initial activation sees hwnd; pre_dispatch sees an unowned sibling window of the same PID.
+        observations = iter([hwnd, competing_hwnd])
+        iconic_states = iter([False, False, False, False])
+
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda handle: handle == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _handle: next(iconic_states, False))
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: next(observations))
+    monkeypatch.setattr(driver, "_window_process_id", {hwnd: target_pid, competing_hwnd: competing_pid}.__getitem__)
+    monkeypatch.setattr(driver, "_process_executable_path", {competing_pid: r"C:\Windows\System32\rgnupdt.exe"}.__getitem__)
+    monkeypatch.setattr(driver, "_window_class_name", {competing_hwnd: "ConsoleWindowClass"}.__getitem__)
+    monkeypatch.setattr(driver, "_window_owner_handle", {competing_hwnd: 0}.__getitem__)
+    sleeps: list[float] = []
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+
+    try:
+        with pytest.raises(RuntimeError, match=r"phase=pre_dispatch"):
+            driver.press_key(WindowsPressKeyParams(key="{ENTER}"))
+        expected_events = [f"set_focus:{hwnd}:iconic=False"] if case == "already_focused" else []
+        assert events == expected_events
     finally:
         driver.close()
 
@@ -2175,7 +2325,7 @@ def test_control_lookup_timeout_raises_last_lookup_error(monkeypatch: pytest.Mon
         with pytest.raises(LookupError, match="query_dict=") as exc_info:
             driver._control_from_kwargs({"title": "Missing"})
         assert '"title": "Missing"' in str(exc_info.value)
-        assert sum(sleeps) == pytest.approx(4.0)
+        assert sum(sleeps) == pytest.approx(8.0)
         assert attempts >= 2
     finally:
         driver.close()
@@ -2330,6 +2480,20 @@ def test_non_transient_com_error_fails_immediately_without_retry(monkeypatch: py
         assert attempts == 1
     finally:
         driver.close()
+
+
+def test_is_transient_uia_com_error_recognizes_ctypes_comerror_module() -> None:
+    class _CtypesCOMError(Exception):
+        __module__ = "_ctypes"
+
+        def __init__(self, hresult: int) -> None:
+            super().__init__("transient")
+            self.hresult = hresult
+
+    _CtypesCOMError.__name__ = "COMError"
+
+    assert _pywinauto._is_transient_uia_com_error(_CtypesCOMError(-2147220991)) is True
+    assert _pywinauto._is_transient_uia_com_error(_CtypesCOMError(-2147024891)) is False
 
 
 def test_is_target_foreground_accepts_owned_popup_handoff_back_to_target_hwnd(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2550,7 +2714,7 @@ def test_assert_visible_timeout_returns_target_missing_when_control_stays_invisi
         result = driver.assert_visible(WindowsAssertVisibleParams(locator={"title": "Hidden"}))
         assert result["status"] == "failed"
         assert result["failure_category"] == "target_resolution_error"
-        assert sum(sleeps) == pytest.approx(4.0)
+        assert sum(sleeps) == pytest.approx(8.0)
     finally:
         driver.close()
 

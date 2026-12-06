@@ -563,7 +563,7 @@ class DeterministicFact(BaseModel):
 class AssertionBudget(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
 
-    timeout_seconds: float = Field(default=30.0, gt=0, le=120)
+    timeout_seconds: float = Field(default=60.0, gt=0, le=120)
     max_prompt_bytes: int = Field(default=16384, gt=0, le=16384)
     max_image_bytes: int = Field(default=33554432, gt=0, le=33554432)
     max_image_pixels: int = Field(default=64000000, gt=0, le=64000000)

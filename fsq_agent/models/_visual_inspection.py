@@ -46,7 +46,7 @@ class AIVisualInspectionRequest(_VisualInspectWithAIParams):
     image_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     capture_started_monotonic_ns: int = Field(gt=0)
     capture_finished_monotonic_ns: int = Field(gt=0)
-    timeout_seconds: float = Field(default=30.0, gt=0, le=120)
+    timeout_seconds: float = Field(default=60.0, gt=0, le=120)
     budget: AssertionBudget = Field(default_factory=AssertionBudget)
     upload_authorized: bool = False
     frame_sensitivity: Literal["unknown", "sensitive", "non_sensitive"] = "unknown"

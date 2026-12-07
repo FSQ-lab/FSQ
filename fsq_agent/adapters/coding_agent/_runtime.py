@@ -915,17 +915,44 @@ class DefaultCodingAgentRuntime:
             self.policy.read_knowledge_index_schema.model_validate(call.arguments)
         except ValueError:
             return json.dumps({"ok": False, "error": "Invalid knowledge index arguments."}, ensure_ascii=False)
-        entries: list[dict[str, str]] = []
+        knowledge = self.settings.agent_context.knowledge
+        entry_roots = {
+            "project.md": knowledge.root_dir,
+            "index.md": self._pre_plan_knowledge_dir(),
+        }
+        entries: list[dict[str, Any]] = []
+        any_truncated = False
+        warnings: list[str] = []
         for entry_path, path in self._pre_plan_entry_paths():
             try:
-                if not path.exists():
+                if not path.exists() and not path.is_symlink():
                     continue
-                entries.append({"path": entry_path, "content": path.read_text(encoding="utf-8")})
+                base_dir = entry_roots[entry_path].resolve()
+                resolved = path.resolve()
+                try:
+                    resolved.relative_to(base_dir)
+                except ValueError:
+                    return json.dumps({"ok": False, "error": "Resolved knowledge entry escaped the knowledge directory.", "path": entry_path}, ensure_ascii=False)
+                if not resolved.exists() or not resolved.is_file():
+                    continue
+                entry_text, truncated = self.policy.read_bounded_knowledge_text(resolved)
+                entry: dict[str, Any] = {"path": entry_path, "content": entry_text}
+                if truncated:
+                    any_truncated = True
+                    warning = f"Knowledge entry '{entry_path}' exceeded {self.policy.max_knowledge_file_bytes} bytes and was truncated."
+                    entry["truncated"] = True
+                    entry["warning"] = warning
+                    warnings.append(warning)
+                entries.append(entry)
             except (OSError, ValueError):
                 return json.dumps({"ok": False, "error": "Knowledge entry could not be read.", "path": entry_path}, ensure_ascii=False)
         content = "\n\n".join(f"--- {entry['path']} ---\n{entry['content']}" for entry in entries)
         path = entries[0]["path"] if entries else None
-        return json.dumps({"ok": True, "path": path, "content": content, "entries": entries}, ensure_ascii=False)
+        payload: dict[str, Any] = {"ok": True, "path": path, "content": content, "entries": entries}
+        if any_truncated:
+            payload["truncated"] = True
+            payload["warning"] = "; ".join(warnings)
+        return json.dumps(payload, ensure_ascii=False)
 
     async def _read_knowledge_page_tool(self, call: ToolCall) -> str:
         try:
@@ -934,12 +961,21 @@ class DefaultCodingAgentRuntime:
             return json.dumps({"ok": False, "error": "Invalid knowledge page arguments."}, ensure_ascii=False)
         relative_path = None
         knowledge_dir = self._pre_plan_knowledge_dir()
+        resolved_knowledge_dir = knowledge_dir.resolve()
         try:
             if parsed.file:
                 relative_path = self.policy.safe_page_relative_path(parsed.file)
             elif parsed.page_id:
                 index_path = knowledge_dir / "index.md"
-                index_text = index_path.read_text(encoding="utf-8") if index_path.exists() else ""
+                index_text = ""
+                if index_path.exists() or index_path.is_symlink():
+                    resolved_index = index_path.resolve()
+                    try:
+                        resolved_index.relative_to(resolved_knowledge_dir)
+                    except ValueError:
+                        return json.dumps({"ok": False, "error": "Resolved knowledge index escaped the knowledge directory."}, ensure_ascii=False)
+                    if resolved_index.exists() and resolved_index.is_file():
+                        index_text, _ = self.policy.read_bounded_knowledge_text(resolved_index)
                 indexed_file = self.policy.page_file_from_index(index_text, parsed.page_id)
                 relative_path = self.policy.safe_page_relative_path(indexed_file or f"{parsed.page_id}.md")
             if relative_path is None:
@@ -949,7 +985,7 @@ class DefaultCodingAgentRuntime:
                 )
             path = (knowledge_dir / relative_path).resolve()
             try:
-                path.relative_to(knowledge_dir.resolve())
+                path.relative_to(resolved_knowledge_dir)
             except ValueError:
                 return json.dumps({"ok": False, "error": "Resolved page path escaped the knowledge directory."}, ensure_ascii=False)
             if not path.exists() or not path.is_file():
@@ -957,16 +993,17 @@ class DefaultCodingAgentRuntime:
                     {"ok": False, "error": "Knowledge page not found.", "page_id": parsed.page_id, "path": str(relative_path).replace("\\", "/")},
                     ensure_ascii=False,
                 )
-            content = path.read_text(encoding="utf-8")
+            content, truncated = self.policy.read_bounded_knowledge_text(path)
         except (OSError, ValueError):
             return json.dumps(
                 {"ok": False, "error": "Knowledge page could not be read.", "path": str(relative_path).replace("\\", "/") if relative_path is not None else "index.md"},
                 ensure_ascii=False,
             )
-        return json.dumps(
-            {"ok": True, "page_id": parsed.page_id, "path": str(relative_path).replace("\\", "/"), "content": content},
-            ensure_ascii=False,
-        )
+        payload: dict[str, Any] = {"ok": True, "page_id": parsed.page_id, "path": str(relative_path).replace("\\", "/"), "content": content}
+        if truncated:
+            payload["truncated"] = True
+            payload["warning"] = f"Knowledge page exceeded {self.policy.max_knowledge_file_bytes} bytes and was truncated."
+        return json.dumps(payload, ensure_ascii=False)
 
     async def run_verification(
         self,

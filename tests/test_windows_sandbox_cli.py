@@ -1926,3 +1926,107 @@ def test_wsb_client_window_sizing_uses_default_1600x1000_on_large_display(monkey
     monkeypatch.setattr(wsb_mod.os, "name", "nt")
     monkeypatch.setattr(wsb_mod.ctypes, "windll", SimpleNamespace(user32=_LargeUser32()), raising=False)
     assert wsb_mod._sandbox_client_target_rect() == (0, 0, 1600, 1000)
+
+
+def test_wsb_explore_stages_isolated_knowledge_and_strict_replay_skips_it(tmp_path: Path) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import (
+        SandboxCommandSpec,
+        _resolve_explore_knowledge_project_root,
+        _stage_sandbox_files,
+    )
+    from fsq_agent.application import ApplicationErrorCode
+
+    project_root = tmp_path / "repo"
+    knowledge = project_root / "fsq-tests" / "knowledge"
+    (knowledge / "windows" / "pages").mkdir(parents=True)
+    (knowledge / "web" / "pages").mkdir(parents=True)
+    (knowledge / "project.md").write_text("# Global", encoding="utf-8")
+    (knowledge / "windows" / "index.md").write_text("# Win Index", encoding="utf-8")
+    (knowledge / "windows" / "pages" / "settings.md").write_text("# Win Settings", encoding="utf-8")
+    (knowledge / "web" / "pages" / "home.md").write_text("# Web Home", encoding="utf-8")
+
+    create_spec = SandboxCommandSpec(kind="case_create", current_directory=project_root, project_root=project_root, output_format="json", non_interactive=True)
+    replay_spec = SandboxCommandSpec(kind="case_test", current_directory=project_root, project_root=project_root, output_format="json", non_interactive=True)
+    assert _resolve_explore_knowledge_project_root(create_spec) == project_root
+    assert _resolve_explore_knowledge_project_root(replay_spec) is None
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    _stage_sandbox_files(
+        staging_dir=staging,
+        guest_cwd=r"C:\fsq_sandbox",
+        guest_cli_args=["case", "create"],
+        include_package_root=False,
+        sandbox_reused=True,
+        knowledge_project_root=project_root,
+    )
+    assert (staging / "fsq-tests" / "knowledge" / "project.md").read_text(encoding="utf-8") == "# Global"
+    assert (staging / "fsq-tests" / "knowledge" / "windows" / "index.md").read_text(encoding="utf-8") == "# Win Index"
+    assert (staging / "fsq-tests" / "knowledge" / "windows" / "pages" / "settings.md").read_text(encoding="utf-8") == "# Win Settings"
+    assert not (staging / "fsq-tests" / "knowledge" / "web").exists()
+
+    # Strict replay staging does not copy knowledge.
+    staging_replay = tmp_path / "staging_replay"
+    staging_replay.mkdir()
+    _stage_sandbox_files(
+        staging_dir=staging_replay,
+        guest_cwd=r"C:\fsq_sandbox",
+        guest_cli_args=["case", "test"],
+        include_package_root=False,
+        sandbox_reused=True,
+        knowledge_project_root=_resolve_explore_knowledge_project_root(replay_spec),
+    )
+    assert not (staging_replay / "fsq-tests").exists()
+
+    # Escaping symlink inside windows/pages is rejected.
+    outside_secret = tmp_path / "outside.md"
+    outside_secret.write_text("secret", encoding="utf-8")
+    try:
+        (knowledge / "windows" / "pages" / "escape.md").symlink_to(outside_secret)
+    except OSError:
+        return
+    staging_bad = tmp_path / "staging_bad"
+    staging_bad.mkdir()
+    with pytest.raises(ApplicationError) as exc_info:
+        _stage_sandbox_files(
+            staging_dir=staging_bad,
+            guest_cwd=r"C:\fsq_sandbox",
+            guest_cli_args=["case", "create"],
+            include_package_root=False,
+            sandbox_reused=True,
+            knowledge_project_root=project_root,
+        )
+    assert exc_info.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+
+    # Non-directory fsq-tests and non-directory platform knowledge dir are rejected.
+    bad_root = tmp_path / "bad_repo"
+    bad_root.mkdir()
+    (bad_root / "fsq-tests").write_text("not a dir", encoding="utf-8")
+    staging_bad_root = tmp_path / "staging_bad_root"
+    staging_bad_root.mkdir()
+    with pytest.raises(ApplicationError) as bad_root_err:
+        _stage_sandbox_files(
+            staging_dir=staging_bad_root,
+            guest_cwd=r"C:\fsq_sandbox",
+            guest_cli_args=["case", "create"],
+            include_package_root=False,
+            sandbox_reused=True,
+            knowledge_project_root=bad_root,
+        )
+    assert bad_root_err.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+
+    bad_plat_root = tmp_path / "bad_plat_repo"
+    (bad_plat_root / "fsq-tests" / "knowledge").mkdir(parents=True)
+    (bad_plat_root / "fsq-tests" / "knowledge" / "windows").write_text("not a dir", encoding="utf-8")
+    staging_bad_plat = tmp_path / "staging_bad_plat"
+    staging_bad_plat.mkdir()
+    with pytest.raises(ApplicationError) as bad_plat_err:
+        _stage_sandbox_files(
+            staging_dir=staging_bad_plat,
+            guest_cwd=r"C:\fsq_sandbox",
+            guest_cli_args=["case", "create"],
+            include_package_root=False,
+            sandbox_reused=True,
+            knowledge_project_root=bad_plat_root,
+        )
+    assert bad_plat_err.value.code == ApplicationErrorCode.CONFIGURATION_INVALID

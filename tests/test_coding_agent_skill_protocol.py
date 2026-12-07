@@ -64,3 +64,17 @@ def test_explicit_provider_free_fallback_is_not_default():
     assert "assets/getting-started.web.fsq.yaml" in text
     assert "not a prerequisite for your Goal" in " ".join(text.split())
     assert (SKILL_PATH.parent / "assets/getting-started.web.fsq.yaml").is_file()
+
+
+def test_skill_documents_project_knowledge_and_three_way_drift_triage():
+    text = skill()
+    assert "fsq-tests/knowledge/" in text
+    assert "32 KiB" in text
+    assert "Entry Navigation" in text
+    assert "Stable Locators" in text
+    assert "Operations & Verification Surfaces" in text
+    assert "Known Gotchas" in text
+    assert "Knowledge drift" in text
+    assert "Harness gap" in text
+    assert "Product bug" in text
+    assert "Strict Replay" in text

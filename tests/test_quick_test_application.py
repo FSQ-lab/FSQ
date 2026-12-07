@@ -1043,3 +1043,77 @@ def test_web_auto_selects_sole_ready_browser_and_rejects_zero_or_multiple(ready,
         prepare_quick_test(request(ready, platform="web", target_id=None, url="https://example.test", goal="Verify the page title"))
     assert unavailable.value.code.value == "quick_test.prerequisites"
     assert unavailable.value.details["reason"] == "target_unavailable"
+
+
+def test_prepare_quick_test_auto_binds_project_knowledge_and_enforces_containment(ready, monkeypatch, tmp_path):
+    from fsq_agent.application import ApplicationErrorCode
+
+    chrome = ready / "Google Chrome" / "chrome"
+    chrome.parent.mkdir()
+    chrome.write_bytes(b"fixture")
+    chrome.chmod(0o755)
+    monkeypatch.setattr(PlatformRuntimeService, "discover_web_executables", lambda self, channel: [chrome] if channel == "chrome" else [])
+    monkeypatch.setattr(PlatformRuntimeService, "web_executable_matches_channel", lambda self, channel, path: True)
+
+    # 1. Absent fsq-tests/knowledge skips silently without creating directories.
+    project_absent = tmp_path / "proj_absent"
+    project_absent.mkdir()
+    prepared_absent = prepare_quick_test(request(ready, platform="web", target_id="chrome", url="https://example.test", goal="Verify title", project_directory=project_absent))
+    default_root = prepared_absent.settings.agent_context.knowledge.root_dir
+    default_skills_dir = prepared_absent.settings.agent_context.knowledge.skills.dir
+    assert not (project_absent / "fsq-tests").exists()
+    assert default_root != project_absent / "fsq-tests" / "knowledge"
+
+    # 2. Present fsq-tests/knowledge auto-binds root_dir and pre_plan.dir while preserving package skills.dir.
+    project_ok = tmp_path / "proj_ok"
+    knowledge_dir = project_ok / "fsq-tests" / "knowledge"
+    (knowledge_dir / "web" / "pages").mkdir(parents=True)
+    (knowledge_dir / "project.md").write_text("# Project", encoding="utf-8")
+    prepared_ok = prepare_quick_test(request(ready, platform="web", target_id="chrome", url="https://example.test", goal="Verify title", project_directory=project_ok))
+    assert prepared_ok.settings.agent_context.knowledge.root_dir == knowledge_dir.resolve()
+    assert prepared_ok.settings.agent_context.knowledge.pre_plan.dir == (knowledge_dir / "web").resolve()
+    assert prepared_ok.settings.agent_context.knowledge.skills.dir == default_skills_dir
+
+    # 3. Non-directory fsq-tests/knowledge is rejected with configuration_invalid.
+    project_file = tmp_path / "proj_file"
+    (project_file / "fsq-tests").mkdir(parents=True)
+    (project_file / "fsq-tests" / "knowledge").write_text("not a dir", encoding="utf-8")
+    with pytest.raises(ApplicationError) as file_err:
+        prepare_quick_test(request(ready, platform="web", target_id="chrome", url="https://example.test", goal="Verify title", project_directory=project_file))
+    assert file_err.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+
+    # 4. Escaping symlink at fsq-tests/knowledge is rejected with configuration_invalid.
+    outside_dir = tmp_path / "outside_knowledge"
+    outside_dir.mkdir()
+    project_sym = tmp_path / "proj_sym"
+    (project_sym / "fsq-tests").mkdir(parents=True)
+    try:
+        (project_sym / "fsq-tests" / "knowledge").symlink_to(outside_dir, target_is_directory=True)
+    except OSError:
+        return
+    with pytest.raises(ApplicationError) as sym_err:
+        prepare_quick_test(request(ready, platform="web", target_id="chrome", url="https://example.test", goal="Verify title", project_directory=project_sym))
+    assert sym_err.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+
+    # 5. Non-directory fsq-tests, non-directory platform dir, and circular symlink are rejected with configuration_invalid.
+    project_bad_root = tmp_path / "proj_bad_root"
+    project_bad_root.mkdir()
+    (project_bad_root / "fsq-tests").write_text("not a dir", encoding="utf-8")
+    with pytest.raises(ApplicationError) as root_file_err:
+        prepare_quick_test(request(ready, platform="web", target_id="chrome", url="https://example.test", goal="Verify title", project_directory=project_bad_root))
+    assert root_file_err.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+
+    project_bad_platform = tmp_path / "proj_bad_platform"
+    (project_bad_platform / "fsq-tests" / "knowledge").mkdir(parents=True)
+    (project_bad_platform / "fsq-tests" / "knowledge" / "web").write_text("not a dir", encoding="utf-8")
+    with pytest.raises(ApplicationError) as plat_file_err:
+        prepare_quick_test(request(ready, platform="web", target_id="chrome", url="https://example.test", goal="Verify title", project_directory=project_bad_platform))
+    assert plat_file_err.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+
+    project_loop = tmp_path / "proj_loop"
+    project_loop.mkdir()
+    loop_path = project_loop / "fsq-tests"
+    loop_path.symlink_to(loop_path)
+    with pytest.raises(ApplicationError) as loop_err:
+        prepare_quick_test(request(ready, platform="web", target_id="chrome", url="https://example.test", goal="Verify title", project_directory=project_loop))
+    assert loop_err.value.code == ApplicationErrorCode.CONFIGURATION_INVALID

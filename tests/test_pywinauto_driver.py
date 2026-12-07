@@ -3397,18 +3397,42 @@ def test_ui_snapshot_and_locator_lookup_include_active_system_menu_32768(monkeyp
         driver.close()
 
 
-def test_validated_pointer_point_allows_active_system_menu_extending_outside_bound_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    target_hwnd, menu_hwnd = 7001, 7090
+def test_validated_pointer_point_allows_authorized_popup_extending_outside_bound_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    target_hwnd, popup_hwnd = 7001, 7090
     target_pid = 8800
     driver = PywinautoWindowsDriver(window_title_re=".*Edge")
     monkeypatch.setattr(driver, "_require_window", lambda: SimpleNamespace(handle=target_hwnd))
-    monkeypatch.setattr(driver, "_window_process_id", lambda handle: target_pid if handle in {target_hwnd, menu_hwnd} else None)
-    monkeypatch.setattr(driver, "_enumerate_visible_system_menu_handles", lambda hwnd, pid: [menu_hwnd] if hwnd == target_hwnd and pid == target_pid else [])
-    rect_map = {target_hwnd: (100, 100, 500, 400), menu_hwnd: (480, 120, 650, 320)}
-    monkeypatch.setattr(driver, "_win32_window_rect", rect_map.get)
+    monkeypatch.setattr(driver, "_window_process_id", lambda handle: target_pid if handle in {target_hwnd, popup_hwnd} else None)
+    monkeypatch.setattr(
+        driver,
+        "_enumerate_visible_owned_popups",
+        lambda hwnd, pid, base_rect: [(popup_hwnd, (480, 120, 650, 500))] if hwnd == target_hwnd and pid == target_pid and base_rect is None else [],
+    )
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda hwnd: (100, 100, 500, 400) if hwnd == target_hwnd else None)
     try:
-        assert driver._validated_pointer_point(560, 200, target_hwnd) == (560, 200)
+        assert driver._validated_pointer_point(560, 460, target_hwnd) == (560, 460)
         with pytest.raises(LookupError, match="outside the bound window bounds"):
             driver._validated_pointer_point(700, 200, target_hwnd)
+    finally:
+        driver.close()
+
+
+def test_resolve_locator_point_allows_menu_item_inside_authorized_popup_below_bound_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    target_hwnd, popup_hwnd = 7001, 7095
+    target_pid = 8800
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    menu_item = SimpleNamespace(rectangle=lambda: SimpleNamespace(left=700, top=670, right=780, bottom=702, mid_point=lambda: SimpleNamespace(x=740, y=686)))
+    monkeypatch.setattr(driver, "_poll_control_from_kwargs", lambda locator, deadline=None: (menu_item, False))
+    monkeypatch.setattr(driver, "_window_process_id", lambda handle: target_pid if handle == target_hwnd else None)
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda hwnd: (10, 10, 1060, 641) if hwnd == target_hwnd else None)
+    monkeypatch.setattr(
+        driver,
+        "_enumerate_visible_owned_popups",
+        lambda hwnd, pid, base_rect: [(popup_hwnd, (650, 90, 900, 720))] if hwnd == target_hwnd and pid == target_pid and base_rect is None else [],
+    )
+    try:
+        point, retried = driver._resolve_locator_point({"title": "Settings", "control_type": "MenuItem"}, anchor=None, hwnd=target_hwnd, validate_center=True)
+        assert point == (740, 686)
+        assert retried is False
     finally:
         driver.close()

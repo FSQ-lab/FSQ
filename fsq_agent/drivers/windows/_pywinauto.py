@@ -1799,18 +1799,15 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         y = min(max(raw_y, top), bottom - 1)
         return self._validated_pointer_point(x, y, hwnd)
 
-    def _point_in_active_system_menu(self, x: int, y: int, hwnd: int | None) -> bool:
+    def _point_in_authorized_popup(self, x: int, y: int, hwnd: int | None) -> bool:
         if hwnd is None:
             return False
         target_pid = self._window_process_id(hwnd)
         if target_pid is None:
             return False
-        for menu_hwnd in self._enumerate_visible_system_menu_handles(hwnd, target_pid):
-            menu_rect = self._win32_window_rect(menu_hwnd)
-            if menu_rect is None:
-                continue
-            m_left, m_top, m_right, m_bottom = menu_rect
-            if m_right > m_left and m_bottom > m_top and m_left <= x < m_right and m_top <= y < m_bottom:
+        for _popup_hwnd, popup_rect in self._enumerate_visible_owned_popups(hwnd, target_pid, None):
+            p_left, p_top, p_right, p_bottom = popup_rect
+            if p_right > p_left and p_bottom > p_top and p_left <= x < p_right and p_top <= y < p_bottom:
                 return True
         return False
 
@@ -1824,7 +1821,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         left, top, right, bottom = rect
         if right <= left or bottom <= top:
             raise LookupError(f"Windows bound window has non-positive bounds ({left}, {top}, {right}, {bottom}).")
-        if not (left <= x < right and top <= y < bottom) and not self._point_in_active_system_menu(x, y, hwnd):
+        if not (left <= x < right and top <= y < bottom) and not self._point_in_authorized_popup(x, y, hwnd):
             raise LookupError(f"Windows pointer coordinate ({x}, {y}) is outside the bound window bounds ({left}, {top}, {right}, {bottom}).")
         return int(x), int(y)
 
@@ -2345,7 +2342,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                     result.append(connected.window(handle=menu_hwnd).wrapper_object())
         return result
 
-    def _enumerate_visible_owned_popups(self, hwnd: int, target_pid: int, base_rect: _WindowRect) -> list[tuple[int, _WindowRect]]:
+    def _enumerate_visible_owned_popups(self, hwnd: int, target_pid: int, base_rect: _WindowRect | None) -> list[tuple[int, _WindowRect]]:
         if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:
             return []
         import ctypes
@@ -2376,7 +2373,10 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             popup_rect = self._win32_window_rect(cand)
             if popup_rect is None:
                 return True
-            if not self._rects_intersect(popup_rect, base_rect):
+            p_left, p_top, p_right, p_bottom = popup_rect
+            if p_right <= p_left or p_bottom <= p_top:
+                return True
+            if base_rect is not None and not self._rects_intersect(popup_rect, base_rect):
                 return True
             popups_top_to_bottom.append((cand, popup_rect))
             return True
@@ -2658,11 +2658,11 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 time.sleep(min(remaining, _UIA_TRANSIENT_RETRY_POLL_SECONDS))
             else:
                 if anchor is None and validate_center and hwnd is not None:
-                    # Validate center against bound window (or active system menu) when bounds are readable.
+                    # Validate center against bound window (or authorized popup) when bounds are readable.
                     rect = self._win32_window_rect(hwnd)
                     if rect is not None:
                         left, top, right, bottom = rect
-                        if right > left and bottom > top and not (left <= point[0] < right and top <= point[1] < bottom) and not self._point_in_active_system_menu(point[0], point[1], hwnd):
+                        if right > left and bottom > top and not (left <= point[0] < right and top <= point[1] < bottom) and not self._point_in_authorized_popup(point[0], point[1], hwnd):
                             raise LookupError(f"Windows pointer coordinate ({point[0]}, {point[1]}) is outside the bound window bounds ({left}, {top}, {right}, {bottom}).")
                 return point, retried
 

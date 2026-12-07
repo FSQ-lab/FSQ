@@ -889,6 +889,81 @@ def test_record_dynamic_windows_locator_with_anchor_publishes_cleanly(tmp_path: 
     ]
 
 
+def test_record_and_replay_web_locator_with_anchor_passes_through_cleanly(tmp_path: Path) -> None:
+    from fsq_agent._capability_bootstrap import build_capability_registry
+    from fsq_agent.case_dsl import FsqCaseLoader, FsqExecutableStepAdapter
+
+    run_dir = tmp_path / "runs" / "web-anchor-ok"
+    run_dir.mkdir(parents=True)
+    events_path = run_dir / "events.jsonl"
+    task = Task(id="task-1", name="Web anchored actions", description="Click and hover anchored canvas areas", planning_reference_kind="goal", planning_reference_text="Web anchored actions")
+    result = TaskResult(
+        task_id="task-1",
+        status="success",
+        steps=[],
+        verification=VerificationResult(status="success", summary="ok"),
+        report=ReportArtifact(run_id=run_dir.name, path=run_dir / "report.md"),
+    )
+    output_settings = OutputSettings()
+    output_settings.runs_dir = tmp_path / "runs"
+    settings = Settings(output=output_settings, harness=HarnessSettings(platform="web"))
+    events = [
+        ("call-1", "click_on", "clickOn", {"locator": {"role": "region", "name": "Canvas"}, "anchor": {"x": 0.25, "y": 0.75}}),
+        ("call-2", "hover_on", "hoverOn", {"locator": {"role": "region", "name": "Canvas"}, "anchor": {"x": 0.8, "y": 0.2}}),
+    ]
+    for call_id, tool_name, alias, params in events:
+        _write_event(
+            events_path,
+            RunEvent(
+                run_id=run_dir.name,
+                task_id="task-1",
+                type="tool_call_started",
+                title="Tool call started",
+                tool_name=tool_name,
+                tool_call_id=call_id,
+                tool_arguments=params,
+                payload={"tool_origin": "platform", "capability_name": tool_name, "replay": {"kind": "fsq_command", "alias": alias}},
+            ),
+        )
+        _write_event(
+            events_path,
+            RunEvent(
+                run_id=run_dir.name,
+                task_id="task-1",
+                type="tool_call_completed",
+                title="Tool call completed",
+                tool_name=tool_name,
+                tool_call_id=call_id,
+                payload={
+                    "tool_origin": "platform",
+                    "capability_name": tool_name,
+                    "replay": {"kind": "fsq_command", "alias": alias},
+                    "status": "passed",
+                    "safe_replay_params": params,
+                },
+            ),
+        )
+    pub_dir = tmp_path / "published"
+    recording = _record_with_service(run_dir=run_dir, task=task, result=result, settings=settings, publication_directory=pub_dir)
+    assert recording.status == "recorded"
+    assert recording.warnings == ()
+    assert recording.published_case_path is not None
+    assert recording.published_case_path.is_file()
+    metadata, commands = yaml.safe_load_all(recording.published_case_path.read_text(encoding="utf-8"))
+    assert metadata["schemaVersion"] == "fsq.ai-test/v1"
+    assert metadata["platform"] == "web"
+    assert commands == [
+        {"clickOn": {"locator": {"role": "region", "name": "Canvas"}, "anchor": {"x": 0.25, "y": 0.75}}},
+        {"hoverOn": {"locator": {"role": "region", "name": "Canvas"}, "anchor": {"x": 0.8, "y": 0.2}}},
+    ]
+
+    case = FsqCaseLoader().load_case(recording.published_case_path)
+    steps = FsqExecutableStepAdapter(registry_snapshot=build_capability_registry(platform="web").snapshot()).to_executable_steps(case)
+    assert [step.action_name for step in steps] == ["click_on", "hover_on"]
+    assert steps[0].params == {"locator": {"role": "region", "name": "Canvas"}, "anchor": {"x": 0.25, "y": 0.75}}
+    assert steps[1].params == {"locator": {"role": "region", "name": "Canvas"}, "anchor": {"x": 0.8, "y": 0.2}}
+
+
 def test_publish_recorded_case_rejects_candidate_containing_absolute_point(tmp_path: Path) -> None:
     from fsq_agent.execution import publish_recorded_case
     from fsq_agent.models import ConfigurationError

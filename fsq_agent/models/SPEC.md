@@ -76,6 +76,7 @@ Platform-neutral task, run, report, knowledge, capability, and execution exports
 - Execution-core contract models: Pydantic models for StepRunner, runner events, harness inputs/outputs, capability invocation/result metadata, and EvidenceBundle manifests. These include `ExecutableStep`, `SourceRef`, `RetryPolicy`, legacy `EvidencePolicy` compatibility fields when still present, `StepCallInfo`, `StepPhaseReport`, `RunnerStepResult`, `RunnerEvent`, `HarnessContext`, `HarnessActionResult`, `HarnessArtifactRef`, `EvidenceBundle`, and `EvidenceManifest`.
 - `WaitMsParams`: Pydantic model for the inherited `wait_ms` CommonTool capability and strict replay `waitMs` alias. It contains a bounded `duration_ms` value and optional reason text, and represents a pure elapsed-time wait that must not touch platform state.
 - `TextSourceType`: Shared text-source discriminator for recordable platform text-entry parameters. Supported serialized values are `literal` and `runtimeSecret`; omission defaults to `literal` for historical YAML compatibility.
+- `RelativeAnchor`: Shared strict Pydantic model (`extra="forbid"`) for normalized relative coordinates inside a resolved element's bounding box (`x`, `y` finite floats in `0.0..1.0`; `0.0` is left/top, `0.5` is center, `1.0` is right/bottom). Rejects booleans, non-numeric values, `NaN`, `Inf`, and out-of-range values.
 
 Android platform exports:
 
@@ -111,10 +112,10 @@ Web platform exports:
 - `WebCloseBrowserParams`: Pydantic model for the explicit `close_browser` Web lifecycle capability. It accepts no fields in the first lifecycle batch.
 - `WebNavigateToParams`: required `url` and optional `waitUntil` lifecycle state.
 - `WebNavigateBackParams`: optional `waitUntil` lifecycle state.
-- `WebClickOnParams`: required semantic `locator` plus optional button and double fields.
+- `WebClickOnParams`: required semantic `locator` plus optional `anchor: RelativeAnchor | None = None`, `button`, and `double` fields.
 - `WebTypeTextParams`: required semantic `locator` and text, optional `textType` defaulting to literal, and optional clear; runtime-secret names resolve through Core before invocation.
 - `WebSelectOptionParams`: required semantic `locator` and a required non-empty ordered list of unique non-empty visible option `labels`.
-- `WebHoverOnParams`: required semantic `locator`.
+- `WebHoverOnParams`: required semantic `locator` plus optional `anchor: RelativeAnchor | None = None`.
 - `WebPressKeyParams`: Pydantic model for `press_key` parameters with one normalized required key string.
 - `WebWaitForParams`: Pydantic model for `wait_for` parameters. It requires exactly one semantic `locator` or non-empty `url`; optional element `state` is valid only with a locator and defaults to visible, optional `timeout_ms` bounds the supplied condition, and an index is invalid for hidden or detached states.
 - `WebTakeScreenshotParams`: optional `fullPage` and `omitBackground`; artifact paths remain storage-owned.
@@ -130,7 +131,7 @@ Windows platform exports:
 
 - `WindowsLocator`: Pydantic model for Windows control locators, including optional parent scope fields `parent_title`, `parent_control_type`, and `parent_automation_id`. Windows element-only actions (`typeText`, `assertVisible`, `assertNotVisible`) require a non-empty `locator`; optional `target` values are descriptive only and are not used for lookup.
   `title` is a literal control title; `title_re: str | None` is a Python regular expression for the control title, independent of the top-level `window_title_re`. At most one may be non-null; empty or whitespace-only values are invalid, and nonblank strings retain their original characters. Model validation rejects `title_re` patterns that fail `re.compile`. A valid `title_re` counts as a populated lookup field in `has_value()`. For controls without a stable unique ID whose titles contain volatile text, the generated field description recommends matching only the minimal invariant features that identify the control, omitting transient suffixes and decorative labels entirely, and avoiding the end anchor (`$`) when trailing text may vary. Parent scope has no `parent_title_re` field.
-- `WindowsPoint`, `WindowsOffset`, and `WindowsAnchor`: Pydantic coordinate models for non-negative absolute screen points, non-zero signed offsets, and normalized relative anchors (`x, y` in `0.0..1.0`).
+- `WindowsPoint`, `WindowsOffset`, and `WindowsAnchor`: Pydantic coordinate models for non-negative absolute screen points, non-zero signed offsets, and normalized relative anchors (`WindowsAnchor` is a compatibility alias for shared `RelativeAnchor`).
 - `WindowsMouseSource` and `WindowsMouseDestination`: Pydantic models selecting one supported locator (optionally paired with `anchor`), point, or destination-offset mode.
 - `WindowsClickOnParams`, `WindowsDoubleClickOnParams`, `WindowsRightClickOnParams`, `WindowsHoverOnParams`, `WindowsScrollOnParams`, and `WindowsDragToParams`: Pydantic models for Windows mouse actions. Click, hover, and scroll parameter models require exactly one of non-empty `locator` (optionally paired with normalized relative `anchor: WindowsAnchor`) or explicit `point: WindowsPoint` (mutually exclusive with `locator` and `anchor`, with optional descriptive `target`), plus non-zero `wheel_dist` on `scrollOn` and default-left mouse button behavior where applicable.
 - `WindowsTypeTextParams`: Pydantic model for `type_text` parameters. It requires string `text`, optional serialized `textType` defaulting to `literal`, and a non-empty Windows `locator`. When `textType="runtimeSecret"`, `text` is resolved by `core` before the Windows driver receives the command.

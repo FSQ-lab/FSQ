@@ -233,6 +233,26 @@ class WaitMsParams(BaseModel):
     reason: str | None = Field(default=None, description="Optional short reason for the wait.")
 
 
+class RelativeAnchor(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"description": "Normalized relative position inside a resolved element bounding box (0.0..1.0 on each axis; 0.0 is left/top, 0.5 is center, 1.0 is right/bottom)."},
+    )
+
+    x: float = Field(ge=0.0, le=1.0, description="Normalized horizontal position inside the element bounding box (0.0 = left edge, 0.5 = center, 1.0 = right edge).")
+    y: float = Field(ge=0.0, le=1.0, description="Normalized vertical position inside the element bounding box (0.0 = top edge, 0.5 = center, 1.0 = bottom edge).")
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _validate_finite_float(cls, value: Any) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("must be a finite number between 0.0 and 1.0")  # noqa: TRY004
+        numeric = float(value)
+        if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
+            raise ValueError("must be a finite number between 0.0 and 1.0")
+        return numeric
+
+
 class AndroidPoint(BaseModel):
     model_config = ConfigDict(extra="forbid", json_schema_extra={"description": "Android screen point in absolute pixels."})
 
@@ -690,6 +710,10 @@ class WebNavigateBackParams(BaseModel):
 
 
 class WebClickOnParams(_WebLocatorParams):
+    anchor: RelativeAnchor | None = Field(
+        default=None,
+        description="Optional normalized relative anchor (x, y in 0.0..1.0) inside the element resolved by locator. Useful for blank areas, canvases, or relative positions inside containers.",
+    )
     button: WebMouseButton | None = Field(default=None, description="Mouse button to click. Defaults to the backend left-button behavior.")
     double: bool | None = Field(default=None, description="When true, perform a double click.")
 
@@ -720,7 +744,10 @@ class WebSelectOptionParams(_WebLocatorParams):
 
 
 class WebHoverOnParams(_WebLocatorParams):
-    pass
+    anchor: RelativeAnchor | None = Field(
+        default=None,
+        description="Optional normalized relative anchor (x, y in 0.0..1.0) inside the element resolved by locator. Useful for blank areas, canvases, or relative positions inside containers.",
+    )
 
 
 class WebPressKeyParams(BaseModel):
@@ -973,24 +1000,7 @@ class WindowsPoint(BaseModel):
     y: int = Field(ge=0, description="Vertical Windows screen coordinate in pixels.")
 
 
-class WindowsAnchor(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid",
-        json_schema_extra={"description": "Normalized relative position inside a resolved Windows control rectangle (0.0..1.0 on each axis; 0.0 is left/top, 0.5 is center, 1.0 is right/bottom)."},
-    )
-
-    x: float = Field(ge=0.0, le=1.0, description="Normalized horizontal position inside the control rectangle (0.0 = left edge, 0.5 = center, 1.0 = right edge).")
-    y: float = Field(ge=0.0, le=1.0, description="Normalized vertical position inside the control rectangle (0.0 = top edge, 0.5 = center, 1.0 = bottom edge).")
-
-    @field_validator("x", "y", mode="before")
-    @classmethod
-    def _validate_finite_float(cls, value: Any) -> float:
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError("must be a finite number between 0.0 and 1.0")  # noqa: TRY004
-        numeric = float(value)
-        if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
-            raise ValueError("must be a finite number between 0.0 and 1.0")
-        return numeric
+WindowsAnchor = RelativeAnchor
 
 
 class _WindowsPointerTargetParams(BaseModel):

@@ -549,7 +549,12 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
             element = self._resolve_element_or_none(params, diagnostic_target=diagnostic_target)
             if element is None:
                 return self._target_missing()
-            element.click(wait_timeout_seconds=self._wait_timeout(), control=self._ActionControl(self))
+            anchor = params.anchor
+            element.click(
+                wait_timeout_seconds=self._wait_timeout(),
+                control=self._ActionControl(self),
+                **({"x_ratio": anchor.x, "y_ratio": anchor.y} if anchor is not None else {}),
+            )
             return self._passed()
 
         return self._run_tool(_op, diagnostic_target=diagnostic_target)
@@ -576,7 +581,12 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
             element = self._resolve_element_or_none(params, diagnostic_target=diagnostic_target)
             if element is None:
                 return self._target_missing()
-            element.double_click(wait_timeout_seconds=self._wait_timeout(), control=self._ActionControl(self))
+            anchor = params.anchor
+            element.double_click(
+                wait_timeout_seconds=self._wait_timeout(),
+                control=self._ActionControl(self),
+                **({"x_ratio": anchor.x, "y_ratio": anchor.y} if anchor is not None else {}),
+            )
             return self._passed()
 
         return self._run_tool(_op, diagnostic_target=diagnostic_target)
@@ -590,10 +600,12 @@ class AppiumConnectIOSDriver(AIAssertionBackendToolMixin):
             element = self._resolve_element_or_none(params, diagnostic_target=diagnostic_target)
             if element is None:
                 return self._target_missing()
+            anchor = params.anchor
             element.long_click(
                 duration_ms=duration_ms,
                 wait_timeout_seconds=self._wait_timeout(),
                 control=self._operation_control(self._gesture_control_timeout_seconds(duration_ms)),
+                **({"x_ratio": anchor.x, "y_ratio": anchor.y} if anchor is not None else {}),
             )
             return self._passed({"duration_ms": duration_ms})
 

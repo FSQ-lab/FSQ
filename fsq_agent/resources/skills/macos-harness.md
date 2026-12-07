@@ -33,13 +33,14 @@ Use when `harness.platform` is macOS. This skill contains macOS-specific stabili
 
 - Call `ui_snapshot` after launch, navigation, modal/sheet changes, dynamic search results, or locator ambiguity/failure; it returns a compact single-string XML envelope (`format: "xml"`, `xml`, `coverage`, `compaction`) with `XCUIElementType*` tags and locator-aligned attributes (`identifier`, `label`, `title`, `value`, `role`, `x`, `y`, `width`, `height`) rather than nested JSON `root` dictionaries. Reuse unambiguous locators for consecutive deterministic controls on an unchanged view; keep required checkpoint and final assertions.
 - Use `inspect_element` (`inspectElement`) on a uniquely resolved `target` or `locator` to read unclipped `label`, `value`, `title`, `text`, `placeholder_value`, `bounds`, or exact boolean states (`enabled`, `focused`, `selected`, `hittable`, `displayed`) when `ui_snapshot` clips strings at 160 characters or omits default booleans. Note that `SecureTextField` `text` and `value` are intentionally withheld as `unavailable` (`protected_text`).
-- Use `scroll_on` (`scrollOn`) on a resolved scroll container/view (`locator` or `target` preferred; avoid explicit `point` when a container locator exists, since absolute `point` coordinates prevent automatic Case recording) with finite `delta_y` and/or `delta_x` (under macOS CGEvent wheel semantics, negative `delta_y` scrolls content down toward lower items; positive `delta_y` scrolls content up) for long lists, tables, settings panes, and documents instead of misusing `drag_to`.
-- For `drag_to`, prefer structural `locator` or semantic `target` endpoints for both `source` and `destination`; use explicit `point` only when no accessible endpoint exists, because absolute `point` coordinates prevent automatic Case recording.
+- Use `scroll_on` (`scrollOn`) on a resolved scroll container/view with finite `delta_y` and/or `delta_x` (under macOS CGEvent wheel semantics, negative `delta_y` scrolls content down toward lower items; positive `delta_y` scrolls content up) for long lists, tables, settings panes, and documents instead of misusing `drag_to`.
+- For `click_on` (`clickOn`), `double_click_on` (`doubleClickOn`), `right_click_on` (`rightClickOn`), `hover_on` (`hoverOn`), and `scroll_on` (`scrollOn`), prefer a unique structural `locator` alone, then add a normalized `anchor` (`x` and `y` in `0.0..1.0`) when a specific position inside the element is needed. Anchors require an element and cannot be combined with an absolute `point` or a coordinate-only `locator.point`.
+- For `drag_to` (`dragTo`), prefer structural `locator` or semantic `target` endpoints for both `source` and `destination`. Each element endpoint may have its own `anchor` to select an interior position. If no suitable destination element exists and the goal calls for a relative displacement, prefer `destination.offset`: signed integer `x` and `y` in logical screen points from the resolved source position (including its anchor, if supplied), with at least one nonzero axis. Offset is a destination-only mode and cannot be combined with a destination `target`, `locator`, `anchor`, or `point`. Use explicit current `point` coordinates only when no suitable element or relative alternative exists; absolute coordinates prevent automatic Case recording.
 - Use `inspect_with_ai` (`inspectWithAI`) only for pixel-only content or targets unresolved after structural refinement. `extract` reads content; `locate` returns current SDK-validated coordinates on supported single-main-display topology. `pointer_mapping_unavailable` supplies no usable coordinates. Neither mode asserts or acts.
 - Do not probe AI visual tools without explicit Run eligibility. When eligible in current Run policy, invoke the visual tool directly; per-frame upload authorization is enforced by the host runtime. On `privacy_blocked` or `provider_unavailable`, stop AI visual calls and report unverified checks.
 - Measure exact RGB with authoritative application readback or local `sample_color`; prefer a small uniform interior region away from text and edges. Never use a model estimate as a color value.
 - Prefer stable macOS accessibility identifiers and names over coordinates. Use explicit `point` values only when the task permits coordinate actions and the intended target is not exposed through accessibility metadata. In native input, a live hit must belong to the logical target. A failed or ambiguous semantic lookup is not permission to bypass it with an arbitrary point, host application input, or another backend.
-- In Keynote, Pages, Numbers, and LibreOffice document or slide canvases, use accessibility locators for exposed controls. If interior text boxes, shapes, or cells are not exposed and the task is not element-only, use a fresh screenshot to place `click_on` or `double_click_on` on the intended canvas region, then edit with `type_text` or `press_key`. Verify the resulting content or state before continuing.
+- In Keynote, Pages, Numbers, and LibreOffice document or slide canvases, use accessibility locators for exposed controls. For interior text boxes, shapes, or cells without their own node, use a uniquely resolved canvas `locator` plus `anchor` if the intended position inside it is grounded in current evidence. If no usable element or relative position is available and the task permits coordinate actions, use a fresh screenshot with verified pointer mapping to place an explicit `point` for `click_on` or `double_click_on`, then edit with `type_text` or `press_key`. Verify the resulting content or state before continuing.
 - Do not infer a view change from a screenshot path alone. Refresh with `ui_snapshot` after a view change; otherwise inspect or assert the resulting state when the goal requires it.
 
 ## Locator Rules
@@ -96,6 +97,24 @@ Use when `harness.platform` is macOS. This skill contains macOS-specific stabili
     "accessibilityId": "ResultsScrollView"
   },
   "delta_y": -300
+}
+```
+
+### `dragTo` between anchored elements
+
+```json
+{
+  "source": {"locator": {"accessibilityId": "ResizeHandle"}, "anchor": {"x": 0.75, "y": 0.5}},
+  "destination": {"locator": {"accessibilityId": "LayoutCanvas"}, "anchor": {"x": 0.8, "y": 0.6}}
+}
+```
+
+### `dragTo` by a source-relative offset
+
+```json
+{
+  "source": {"locator": {"accessibilityId": "ResizeHandle"}, "anchor": {"x": 0.75, "y": 0.5}},
+  "destination": {"offset": {"x": 80, "y": -20}}
 }
 ```
 

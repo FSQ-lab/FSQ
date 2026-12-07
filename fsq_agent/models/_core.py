@@ -287,6 +287,12 @@ class _AndroidTargetParams(BaseModel):
         return self.locator is not None and self.locator.has_value()
 
 
+class _AndroidTouchTargetParams(_AndroidTargetParams):
+    anchor: RelativeAnchor | None = Field(
+        default=None, description="Normalized point (x, y in 0.0..1.0) inside the resolved Android element. Prefer a locator alone unless a specific position inside it is needed."
+    )
+
+
 class AndroidLaunchAppParams(BaseModel):
     model_config = ConfigDict(extra="forbid", json_schema_extra={"description": "Launch the configured Android app or a supplied package id."})
 
@@ -299,7 +305,11 @@ class AndroidKillAppParams(BaseModel):
     app_id: str | None = Field(default=None, description="Optional Android package id. Omit to use the configured app id.")
 
 
-class AndroidTapOnParams(_AndroidTargetParams):
+class AndroidTapOnParams(_AndroidTouchTargetParams):
+    pass
+
+
+class AndroidDoubleTapOnParams(_AndroidTouchTargetParams):
     pass
 
 
@@ -318,7 +328,7 @@ class AndroidTapAtParams(BaseModel):
         return _android_coordinate_replay(self.model_dump(mode="json", exclude_none=True), context)
 
 
-class AndroidLongPressOnParams(_AndroidTargetParams):
+class AndroidLongPressOnParams(_AndroidTouchTargetParams):
     pass
 
 
@@ -889,6 +899,7 @@ ANDROID_ACTION_DEFINITIONS: tuple[AndroidActionDefinition, ...] = (
     AndroidActionDefinition("killApp", "kill_app", AndroidKillAppParams, "teardown"),
     AndroidActionDefinition("tapOn", "tap_on", AndroidTapOnParams, "action"),
     AndroidActionDefinition("tapAt", "tap_at", AndroidTapAtParams, "action"),
+    AndroidActionDefinition("doubleTapOn", "double_tap_on", AndroidDoubleTapOnParams, "action"),
     AndroidActionDefinition("assertVisible", "assert_visible", AndroidAssertVisibleParams, "assertion"),
     AndroidActionDefinition("performActions", "perform_actions", AndroidPerformActionsParams, "action"),
     AndroidActionDefinition("assert", "assert_state", AndroidAssertStateParams, "assertion"),
@@ -1374,8 +1385,9 @@ class MacOSLocator(BaseModel):
     point: MacOSPoint | None = Field(default=None, description="macOS screen point used as a locator signal.")
 
     def has_value(self) -> bool:
-        if self.point is not None:
-            return True
+        return self.point is not None or self.has_element_value()
+
+    def has_element_value(self) -> bool:
         return any(
             isinstance(value, str) and value.strip()
             for value in (
@@ -1412,6 +1424,22 @@ class _MacOSTargetParams(BaseModel):
         if self.locator is not None and self.locator.has_value():
             return True
         return self.point is not None
+
+
+class _MacOSPointerTargetParams(_MacOSTargetParams):
+    anchor: RelativeAnchor | None = Field(
+        default=None,
+        description="Normalized point (x, y in 0.0..1.0) inside the resolved macOS element. Requires a target or structural locator and cannot be used with coordinate-only targeting.",
+    )
+
+    def _element_mode(self) -> bool:
+        return bool(self.target and self.target.strip()) or (self.locator is not None and self.locator.has_element_value())
+
+    @model_validator(mode="after")
+    def _require_element_for_anchor(self) -> "_MacOSPointerTargetParams":
+        if self.anchor is not None and (not self._element_mode() or self.point is not None or (self.locator is not None and self.locator.point is not None and not self.locator.has_element_value())):
+            raise ValueError("anchor requires an element target or structural locator, not a point")
+        return self
 
 
 class _MacOSElementRef(BaseModel):
@@ -1557,28 +1585,28 @@ class MacOSKillAppParams(BaseModel):
     )
 
 
-class MacOSClickOnParams(_MacOSTargetParams):
+class MacOSClickOnParams(_MacOSPointerTargetParams):
     modifiers: list[str] | None = Field(default=None, description="Optional keyboard modifiers to hold while clicking.")
 
 
-class MacOSDoubleClickOnParams(_MacOSTargetParams):
+class MacOSDoubleClickOnParams(_MacOSPointerTargetParams):
     modifiers: list[str] | None = Field(default=None, description="Optional keyboard modifiers to hold while double-clicking.")
 
 
-class MacOSRightClickOnParams(_MacOSTargetParams):
+class MacOSRightClickOnParams(_MacOSPointerTargetParams):
     modifiers: list[str] | None = Field(default=None, description="Optional keyboard modifiers to hold while right-clicking.")
 
 
-class MacOSHoverOnParams(_MacOSTargetParams):
+class MacOSHoverOnParams(_MacOSPointerTargetParams):
     duration_ms: int | None = Field(default=None, ge=1, description="Optional hover duration in milliseconds.")
 
 
-class MacOSScrollOnParams(_MacOSTargetParams):
+class MacOSScrollOnParams(_MacOSPointerTargetParams):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
             "description": (
-                "Scroll on a uniquely resolved macOS element center or explicit coordinate-only point. "
+                "Scroll on a uniquely resolved macOS element (center or relative anchor) or explicit coordinate-only point. "
                 "Provide finite delta_x and/or delta_y (at least one non-zero); native wheel input requires integer-valued deltas. "
                 "Negative delta_y scrolls down toward lower items, positive scrolls up; positive delta_x scrolls left."
             )
@@ -1656,20 +1684,55 @@ class MacOSPressKeyParams(BaseModel):
         raise ValueError("requires non-empty key")
 
 
-class MacOSDragEndpoint(_MacOSTargetParams):
-    pass
+class MacOSDragEndpoint(_MacOSPointerTargetParams):
+    @model_validator(mode="after")
+    def _require_exclusive_drag_endpoint(self) -> "MacOSDragEndpoint":
+        locator_point = self.locator is not None and self.locator.point is not None
+        if self._element_mode() and (self.point is not None or locator_point):
+            raise ValueError("use an element target or a coordinate point, not both")
+        if self.point is not None and locator_point:
+            raise ValueError("provide only one coordinate point")
+        return self
+
+
+class MacOSOffset(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    x: int = Field(default=0, strict=True, description="Horizontal displacement in logical screen points.")
+    y: int = Field(default=0, strict=True, description="Vertical displacement in logical screen points.")
+
+    @model_validator(mode="after")
+    def _require_nonzero_offset(self) -> "MacOSOffset":
+        if self.x == 0 and self.y == 0:
+            raise ValueError("requires a non-zero offset")
+        return self
+
+
+class MacOSDragDestination(MacOSDragEndpoint):
+    offset: MacOSOffset | None = Field(
+        default=None, description="Relative displacement from the resolved source. Use when no destination element is suitable; do not combine with target, locator, point, or anchor."
+    )
+
+    def _has_target_value(self) -> bool:
+        return self.offset is not None or super()._has_target_value()
+
+    @model_validator(mode="after")
+    def _require_exclusive_offset(self) -> "MacOSDragDestination":
+        if self.offset is not None and any(value is not None for value in (self.target, self.locator, self.point, self.anchor)):
+            raise ValueError("offset cannot be combined with target, locator, point, or anchor")
+        return self
 
 
 class MacOSDragToParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
-            "description": "Drag from one macOS source endpoint to one destination endpoint. Prefer target or structured locator over explicit point; absolute point coordinates prevent automatic Case recording."
+            "description": "Drag between macOS endpoints. Prefer structured locators, adding anchors for positions inside elements, or a source-relative destination offset. Absolute points prevent automatic Case recording."
         },
     )
 
-    source: MacOSDragEndpoint = Field(description="Drag source expressed as target or locator (preferred), or point.")
-    destination: MacOSDragEndpoint = Field(description="Drag destination expressed as target or locator (preferred), or point.")
+    source: MacOSDragEndpoint = Field(description="Drag source element (with optional anchor) or explicit point.")
+    destination: MacOSDragDestination = Field(description="Drag destination element (with optional anchor), source-relative offset, or explicit point.")
     duration_ms: int | None = Field(default=None, ge=1, description="Optional drag duration in milliseconds.")
 
 
@@ -1940,6 +2003,12 @@ class _IOSTargetParams(BaseModel):
         return self.locator is not None and self.locator.has_value()
 
 
+class _IOSTouchTargetParams(_IOSTargetParams):
+    anchor: RelativeAnchor | None = Field(
+        default=None, description="Normalized point (x, y in 0.0..1.0) inside the resolved iOS element. Prefer a locator alone unless a specific position inside it is needed."
+    )
+
+
 class IOSLaunchAppParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -1961,7 +2030,7 @@ class IOSStopAppParams(BaseModel):
     bundle_id: str | None = Field(default=None, description="Optional iOS CFBundleIdentifier to terminate. Omit to use the configured bundle id.")
 
 
-class IOSTapOnParams(_IOSTargetParams):
+class IOSTapOnParams(_IOSTouchTargetParams):
     pass
 
 
@@ -1980,11 +2049,11 @@ class IOSTapAtParams(BaseModel):
         return _android_coordinate_replay(self.model_dump(mode="json", exclude_none=True), context)
 
 
-class IOSLongPressOnParams(_IOSTargetParams):
+class IOSLongPressOnParams(_IOSTouchTargetParams):
     duration_ms: int = Field(default=800, strict=True, ge=100, le=60000, description="Long-press hold duration in milliseconds.")
 
 
-class IOSDoubleTapOnParams(_IOSTargetParams):
+class IOSDoubleTapOnParams(_IOSTouchTargetParams):
     pass
 
 

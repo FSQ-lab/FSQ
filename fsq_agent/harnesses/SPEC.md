@@ -43,6 +43,7 @@ Harnesses classify backend failures through normalized contracts (including conv
 ## Current Invariants
 
 - CommonTools route to the inherited platform provider; PlatformTools delegate to the injected driver.
+- Android exposes `double_tap_on` through the same driver-backed action schema and invocation path as `tap_on` and `long_press_on`. The harness passes the validated element reference and optional anchor unchanged; it does not convert ratios to screen coordinates.
 - Harnesses do not duplicate driver action bodies.
 - Capture services preserve execution identity, phase/reason, independent screenshot/UI snapshot outcomes, and supplied snapshot coverage/compaction metadata. Unknown coverage remains unknown. Allocation and durable acknowledgement use injected Core evidence boundaries, not manually constructed paths or a second journal.
 - Concrete harness selection is lazy and hidden behind `core.interfaces.HarnessFactory`.

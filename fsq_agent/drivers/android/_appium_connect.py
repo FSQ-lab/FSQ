@@ -29,6 +29,7 @@ from fsq_agent.models import (
     AndroidAssertStateParams,
     AndroidAssertVisibleParams,
     AndroidAssertWithAIParams,
+    AndroidDoubleTapOnParams,
     AndroidHarnessSettings,
     AndroidInputTextParams,
     AndroidInspectElementParams,
@@ -490,12 +491,32 @@ class AppiumConnectAndroidDriver(AIAssertionBackendToolMixin):
         return self._run_tool(lambda: self._tap_on_impl(params))
 
     def _tap_on_impl(self, params: AndroidTapOnParams) -> dict[str, object]:
-        data = AndroidTapOnParams.model_validate(params).model_dump(mode="json", exclude_none=True)
+        params = AndroidTapOnParams.model_validate(params)
+        data = params.model_dump(mode="json", exclude_none=True)
         session = self._ensure_session()
         element = self._resolve_element(session, data)
+        anchor = params.anchor
         element.click(
             wait_timeout_seconds=DEFAULT_ELEMENT_WAIT_TIMEOUT_SECONDS,
             control=self._operation_control(DEFAULT_OPERATION_TIMEOUT_SECONDS),
+            **({"x_ratio": anchor.x, "y_ratio": anchor.y} if anchor is not None else {}),
+        )
+        return self._passed()
+
+    @_android_driver_tool("doubleTapOn", description="Double-tap an Android UI target.")
+    def double_tap_on(self, params: AndroidDoubleTapOnParams) -> dict[str, object]:
+        return self._run_tool(lambda: self._double_tap_on_impl(params))
+
+    def _double_tap_on_impl(self, params: AndroidDoubleTapOnParams) -> dict[str, object]:
+        params = AndroidDoubleTapOnParams.model_validate(params)
+        data = params.model_dump(mode="json", exclude_none=True)
+        session = self._ensure_session()
+        element = self._resolve_element(session, data)
+        anchor = params.anchor
+        element.double_click(
+            wait_timeout_seconds=DEFAULT_ELEMENT_WAIT_TIMEOUT_SECONDS,
+            control=self._operation_control(DEFAULT_OPERATION_TIMEOUT_SECONDS),
+            **({"x_ratio": anchor.x, "y_ratio": anchor.y} if anchor is not None else {}),
         )
         return self._passed()
 
@@ -521,13 +542,16 @@ class AppiumConnectAndroidDriver(AIAssertionBackendToolMixin):
         return self._run_tool(lambda: self._long_press_on_impl(params))
 
     def _long_press_on_impl(self, params: AndroidLongPressOnParams) -> dict[str, object]:
-        data = AndroidLongPressOnParams.model_validate(params).model_dump(mode="json", exclude_none=True)
+        params = AndroidLongPressOnParams.model_validate(params)
+        data = params.model_dump(mode="json", exclude_none=True)
         session = self._ensure_session()
         element = self._resolve_element(session, data)
+        anchor = params.anchor
         element.long_click(
             duration_ms=DEFAULT_LONG_PRESS_DURATION_MS,
             wait_timeout_seconds=DEFAULT_ELEMENT_WAIT_TIMEOUT_SECONDS,
             control=self._operation_control(DEFAULT_OPERATION_TIMEOUT_SECONDS),
+            **({"x_ratio": anchor.x, "y_ratio": anchor.y} if anchor is not None else {}),
         )
         return self._passed()
 

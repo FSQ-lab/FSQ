@@ -9,6 +9,7 @@ from fsq_agent.models import (
     AndroidAssertStateParams,
     AndroidAssertVisibleParams,
     AndroidAssertWithAIParams,
+    AndroidDoubleTapOnParams,
     AndroidInputTextParams,
     AndroidInspectElementParams,
     AndroidInspectWithAIParams,
@@ -34,6 +35,8 @@ class AndroidDriverInterface(DriverObservationInterface, Protocol):
     def kill_app(self, params: AndroidKillAppParams) -> dict[str, object]: ...
 
     def tap_on(self, params: AndroidTapOnParams) -> dict[str, object]: ...
+
+    def double_tap_on(self, params: AndroidDoubleTapOnParams) -> dict[str, object]: ...
 
     def tap_at(self, params: AndroidTapAtParams) -> dict[str, object]: ...
 

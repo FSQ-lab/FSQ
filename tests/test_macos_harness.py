@@ -9,6 +9,7 @@ import io
 import json
 import os
 import threading
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import TCPServer
@@ -638,6 +639,106 @@ class FakeMacElement:
         self.macos_keys_sent.append(list(keys))
         if self.owner_session is not None and self.owner_session.system_input_element is self and self.value is not None:
             self.value += "".join(key for key in keys if isinstance(key, str) and len(key) == 1)
+
+
+@pytest.mark.parametrize(
+    ("method", "model", "sdk_method", "params", "options"),
+    [
+        ("click_on", MacOSClickOnParams, "click", {}, {"key_modifier_flags": None}),
+        ("double_click_on", MacOSDoubleClickOnParams, "double_click", {}, {"key_modifier_flags": None}),
+        ("right_click_on", MacOSRightClickOnParams, "right_click", {}, {"key_modifier_flags": None}),
+        ("hover_on", MacOSHoverOnParams, "hover", {}, {}),
+        ("scroll_on", MacOSScrollOnParams, "scroll_by", {"delta_y": -15}, {"delta_x": 0, "delta_y": -15, "key_modifier_flags": None}),
+    ],
+)
+@pytest.mark.parametrize("anchor", [None, {"x": 0.0, "y": 1.0}])
+def test_mac2_pointer_actions_pass_anchor_without_guessing_point(monkeypatch, method, model, sdk_method, params, options, anchor):
+    element = FakeMacElement()
+    session = FakeMacSession({"Canvas": element})
+    calls = []
+
+    def record(*, wait_timeout_seconds, control, **kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(element, sdk_method, record, raising=False)
+    with closing(AppiumConnectMacOSDriver(session=session)) as driver:
+        result = getattr(driver, method)(model(target="Canvas", anchor=anchor, **params))
+
+    assert result["status"] == "passed", result
+    if anchor is None and method == "scroll_on":
+        assert not calls
+        assert session.pointer_calls == [("scroll_at", {"x": 5, "y": 5, "delta_x": 0.0, "delta_y": -15.0, "modifiers": None})]
+    else:
+        assert not session.pointer_calls
+        expected_ratios = {} if anchor is None else {"x_ratio": 0.0, "y_ratio": 1.0}
+        assert calls == [options | expected_ratios]
+        if anchor is not None:
+            assert ("bounds",) not in element.inspected_attributes
+            assert "point" not in (result.get("output") or {})
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_mac2_drag_element_path_delegates_both_ratios_without_fallback(monkeypatch, reject):
+    from appium_connect_agent.automation import InvalidRequestError
+
+    source, destination = FakeMacElement(), FakeMacElement()
+    session = FakeMacSession({"Source": source, "Destination": destination})
+    calls = []
+
+    def drag(element, *, wait_timeout_seconds, control, **kwargs):
+        calls.append((element, kwargs))
+        if reject:
+            raise InvalidRequestError("invalid_argument", "0" * 32, "not_sent")
+
+    monkeypatch.setattr(source, "drag_and_drop", drag, raising=False)
+    with closing(AppiumConnectMacOSDriver(session=session)) as driver:
+        result = driver.drag_to(MacOSDragToParams(source={"target": "Source", "anchor": {"x": 1, "y": 0}}, destination={"target": "Destination", "anchor": None}))
+    assert result["status"] == ("failed" if reject else "passed"), result
+    assert calls == [(destination, {"source_x_ratio": 1.0, "source_y_ratio": 0.0, "destination_x_ratio": 0.5, "destination_y_ratio": 0.5, "duration_ms": 250})]
+    assert not session.pointer_calls
+    assert ("bounds",) not in source.inspected_attributes + destination.inspected_attributes
+
+
+@pytest.mark.parametrize("explicit_null", [False, True])
+def test_mac2_unanchored_drag_uses_pinned_sdk_signature(monkeypatch, explicit_null):
+    source, destination = FakeMacElement(), FakeMacElement()
+    session = FakeMacSession({"Source": source, "Destination": destination})
+    calls = []
+
+    def drag(element, *, destination_x_ratio, destination_y_ratio, duration_ms, wait_timeout_seconds, control):
+        calls.append((element, destination_x_ratio, destination_y_ratio, duration_ms))
+
+    monkeypatch.setattr(source, "drag_and_drop", drag, raising=False)
+    anchor = {"anchor": None} if explicit_null else {}
+    with closing(AppiumConnectMacOSDriver(session=session)) as driver:
+        result = driver.drag_to(MacOSDragToParams(source={"target": "Source", **anchor}, destination={"target": "Destination", **anchor}))
+    assert result["status"] == "passed", result
+    assert calls == [(destination, 0.5, 0.5, 250)]
+    assert not session.pointer_calls
+
+
+@pytest.mark.parametrize(
+    ("width", "destination", "expected_end"),
+    [
+        (1, {"offset": {"x": 3, "y": -2}}, (13, 27)),
+        (10, {"locator": {"point": {"x": 40, "y": 36}}}, (40, 36)),
+        (1, {"offset": {"x": 90}}, None),
+        (0, {"offset": {"x": 3}}, None),
+        (-1, {"offset": {"x": 3}}, None),
+    ],
+)
+def test_mac2_drag_validates_resolved_points_without_clamping_to_display(monkeypatch, width, destination, expected_end):
+    element = FakeMacElement(x=10, y=20, width=width, height=10)
+    session = FakeMacSession({"Canvas": element})
+    monkeypatch.setattr(session.device, "display_size", lambda *, control: SimpleNamespace(width=100, height=100), raising=False)
+    with closing(AppiumConnectMacOSDriver(session=session)) as driver:
+        result = driver.drag_to(MacOSDragToParams(source={"target": "Canvas", "anchor": {"x": 1.0, "y": 1.0}}, destination=destination))
+    if expected_end is None:
+        assert result["status"] == "failed", result
+        assert not session.pointer_calls
+    else:
+        assert result["status"] == "passed", result
+        assert session.pointer_calls == [("swipe_between", {"startX": 10 + width - 1, "startY": 29, "endX": expected_end[0], "endY": expected_end[1], "duration_ms": 250, "modifiers": None})]
 
 
 class FakeMacDevice:

@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from fsq_agent.drivers.macos._native_fallback import _AXHandle
+    from fsq_agent.models import RelativeAnchor
 
 _T = TypeVar("_T")
 
@@ -412,6 +413,30 @@ def _eval_macos_predicate_on_xml_node(expr: str, xml_node: ElementTree.Element, 
     return None
 
 
+def _ratio_kwargs(anchor: RelativeAnchor | None) -> dict[str, float]:
+    return {} if anchor is None else {"x_ratio": anchor.x, "y_ratio": anchor.y}
+
+
+def _pointer_bounds(observation: Any) -> tuple[int, int, int, int] | None:
+    if getattr(observation, "state", None) != "value":
+        return None
+    value = getattr(observation, "value", None)
+    x, y, width, height = (getattr(value, field, None) for field in ("x", "y", "width", "height"))
+    if type(x) is not int or type(y) is not int or type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        return None
+    return x, y, width, height
+
+
+def _point_for_bounds(bounds: tuple[int, int, int, int], anchor: RelativeAnchor | None) -> MacOSPoint:
+    x, y, width, height = bounds
+    if anchor is None:
+        return MacOSPoint(x=x + width // 2, y=y + height // 2)
+    return MacOSPoint(
+        x=max(x, min(x + width - 1, round(x + width * anchor.x))),
+        y=max(y, min(y + height - 1, round(y + height * anchor.y))),
+    )
+
+
 class _NativeAXElement:
     """Live accessibility identity and inspection, independent of input dispatch."""
 
@@ -441,16 +466,16 @@ class _NativeAXElement:
             raise ToolExecutionError("Native AX element identity changed before dispatch.")
         return refreshed
 
-    def _pointer_target(self) -> tuple[MacOSPoint, _AXHandle]:
+    def _pointer_target(self, anchor: RelativeAnchor | None = None) -> tuple[MacOSPoint, _AXHandle]:
         node = self._refresh_node()
         if getattr(node, "visibility", None) not in {"visible", "partially_visible"}:
             raise ToolExecutionError("Native AX pointer target is not visibly actionable.", context={"stage": "native_ax_element"})
-        bounds = self._driver._bounds_int_tuple(getattr(node, "bounds", None))
+        observation = getattr(node, "bounds", None)
+        bounds = self._driver._bounds_int_tuple(observation) if anchor is None else _pointer_bounds(observation)
         handle = getattr(node, "handle", None)
         if bounds is None or handle is None:
             raise ToolExecutionError("Native AX element has no provable pointer identity or actionable bounds.", context={"stage": "native_ax_element"})
-        x, y, width, height = bounds
-        return MacOSPoint(x=x + width // 2, y=y + height // 2), handle
+        return _point_for_bounds(bounds, anchor), handle
 
     def _focus_handle(self) -> _AXHandle:
         handle = getattr(self._refresh_node(), "handle", None)
@@ -1172,7 +1197,7 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
         element = self._resolve_element_or_none(params)
         if element is not None:
             if finder_deadline is not None:
-                session, finder_point = self._finder_menu_click_point(element, deadline=finder_deadline)
+                session, finder_point = self._finder_menu_click_point(element, deadline=finder_deadline, anchor=params.anchor)
                 if finder_point is not None:
                     session.device.click_at(
                         *finder_point,
@@ -1185,6 +1210,7 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
             try:
                 element.click(
                     key_modifier_flags=modifier_flags,
+                    **_ratio_kwargs(params.anchor),
                     wait_timeout_seconds=self._wait_timeout(),
                     control=self._ActionControl(self),
                 )
@@ -1213,7 +1239,7 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
             raise ToolExecutionError("Finder menu validation exceeded its operation deadline.", context={"stage": "finder_menu_proof"})
         return self._operation_control(remaining, cancellation=self._operation_cancellation)
 
-    def _finder_menu_click_point(self, element: Any, *, deadline: float) -> tuple[Any, tuple[int, int] | None]:
+    def _finder_menu_click_point(self, element: Any, *, deadline: float, anchor: RelativeAnchor | None = None) -> tuple[Any, tuple[int, int] | None]:
         # No session or WDA reads are permitted after final foreground and AX hit validation.
         session = self._require_session()
         if self._active_bundle_id != MACOS_FALLBACK_FRONTMOST_BUNDLE or self._uses_native_target():
@@ -1233,7 +1259,8 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
         if type(left) is not int or type(top) is not int or type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
             raise ToolExecutionError("The Finder menu target has no usable bounds.", context={"stage": "finder_menu_proof"})
         bounds = (left, top, width, height)
-        x, y = left + width // 2, top + height // 2
+        point = _point_for_bounds(bounds, anchor)
+        x, y = point.x, point.y
         display = session.device.display_size(control=self._remaining_finder_click_control(deadline))
         if not (0 <= x < display.width and 0 <= y < display.height):
             raise ToolExecutionError("The Finder menu target is outside the supported display.", context={"stage": "finder_menu_proof"})
@@ -1262,10 +1289,11 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
         element = self._resolve_element_or_none(params)
         if element is not None:
             self._require_ordinary_finder_click(element, deadline=finder_deadline)
-            center = self._element_center(element)
+            center = self._element_center(element) if params.anchor is None else None
             try:
                 element.double_click(
                     key_modifier_flags=modifier_flags,
+                    **_ratio_kwargs(params.anchor),
                     wait_timeout_seconds=self._wait_timeout(),
                     control=self._ActionControl(self),
                 )
@@ -1297,10 +1325,11 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
         element = self._resolve_element_or_none(params)
         if element is not None:
             self._require_ordinary_finder_click(element, deadline=finder_deadline)
-            center = self._element_center(element)
+            center = self._element_center(element) if params.anchor is None else None
             try:
                 element.right_click(
                     key_modifier_flags=modifier_flags,
+                    **_ratio_kwargs(params.anchor),
                     wait_timeout_seconds=self._wait_timeout(),
                     control=self._ActionControl(self),
                 )
@@ -1537,14 +1566,15 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
             if target is None:
                 return self._target_missing()
             point, _ = target
-            desktop, control = self._native_desktop(deadline=deadline, points=(target,))
+            desktop, control = self._native_desktop(deadline=deadline, points=(target,), require_display=params.anchor is not None)
             desktop.hover_at(point.x, point.y, control=control)
             return self._native_dispatched({"point": point.model_dump(mode="json")})
         element = self._resolve_element_or_none(params)
         if element is not None:
-            center = self._element_center(element)
+            center = self._element_center(element) if params.anchor is None else None
             try:
                 element.hover(
+                    **_ratio_kwargs(params.anchor),
                     wait_timeout_seconds=self._wait_timeout(),
                     control=self._ActionControl(self),
                 )
@@ -1562,7 +1592,7 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
 
     @_macos_driver_tool(
         "scrollOn",
-        description="Scroll on a resolved macOS element center or explicit point; positive wheel deltas move up or left.",
+        description="Scroll on a resolved macOS element (center or relative anchor) or explicit point; positive wheel deltas move up or left.",
     )
     def scroll_on(self, params: MacOSScrollOnParams) -> dict[str, object]:
         return self._run_tool(lambda: self._scroll_on_impl(params), stage="scroll_on")
@@ -1576,7 +1606,7 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
             if target is None:
                 return self._target_missing()
             center, _ = target
-            desktop, control = self._native_desktop(deadline=deadline, points=(target,))
+            desktop, control = self._native_desktop(deadline=deadline, points=(target,), require_display=params.anchor is not None)
             # The tool and the native SDK use the same Quartz signs: up/left is positive.
             desktop.scroll_at(center.x, center.y, params.delta_x, params.delta_y, unit="pixel", modifier_flags=modifier_flags or 0, control=control)
             return self._native_dispatched(self._scroll_output(center, params))
@@ -1584,6 +1614,18 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
             element = self._resolve_element_or_none(params)
             if element is None:
                 return self._target_missing()
+            if params.anchor is not None:
+                if self._require_session() is not original_session:
+                    return self._failed("action_error", "The macOS session changed during scroll target resolution.", metadata={"reason": "session_unavailable"})
+                element.scroll_by(
+                    delta_x=params.delta_x,
+                    delta_y=params.delta_y,
+                    key_modifier_flags=modifier_flags,
+                    **_ratio_kwargs(params.anchor),
+                    wait_timeout_seconds=self._wait_timeout(),
+                    control=self._ActionControl(self),
+                )
+                return self._passed(self._scroll_output(None, params))
             center = self._element_center(element)
             if center is None:
                 return self._failed("action_error", "Resolved macOS scroll target has no usable bounds.", metadata={"stage": "scroll_on"})
@@ -1609,43 +1651,70 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
         return self._passed(self._scroll_output(center, params))
 
     @staticmethod
-    def _scroll_output(center: MacOSPoint, params: MacOSScrollOnParams) -> dict[str, object]:
+    def _scroll_output(point: MacOSPoint | None, params: MacOSScrollOnParams) -> dict[str, object]:
         return {
-            "point": center.model_dump(mode="json"),
+            **({"point": point.model_dump(mode="json")} if point is not None else {}),
             "delta_x": params.delta_x,
             "delta_y": params.delta_y,
             "modifiers": params.modifiers or [],
         }
 
-    @_macos_driver_tool("dragTo", description="Drag from one macOS element or point to another. Native drag duration is bounded to 50-5000 ms.")
+    @_macos_driver_tool("dragTo", description="Drag between macOS elements (optionally anchored), to a source-relative destination offset, or between explicit endpoints.")
     def drag_to(self, params: MacOSDragToParams) -> dict[str, object]:
         return self._run_tool(lambda: self._drag_to_impl(params), stage="drag_to")
 
     def _drag_to_impl(self, params: MacOSDragToParams) -> dict[str, object]:
-        self._require_session()
-        if self._uses_native_target():
-            deadline = self._native_input_deadline()
-            start = self._native_pointer_target(params.source)
-            end = self._native_pointer_target(params.destination)
-            if start is None or end is None:
+        session = self._require_session()
+        native = self._uses_native_target()
+        duration = min(params.duration_ms if params.duration_ms is not None else 250, 60_000)
+        offset = params.destination.offset
+        if not native and offset is None and self._has_semantic_target(params.source) and self._has_semantic_target(params.destination):
+            source_element = self._resolve_element_or_none(params.source)
+            destination_element = self._resolve_element_or_none(params.destination) if source_element is not None else None
+            if source_element is None or destination_element is None:
                 return self._target_missing()
-            source, destination = start[0], end[0]
-            desktop, control = self._native_desktop(deadline=deadline, points=(start, end))
-            duration_ms = 250 if params.duration_ms is None else max(50, min(params.duration_ms, 5000))
-            desktop.drag_between(source.x, source.y, destination.x, destination.y, duration_ms=duration_ms, control=control)
-            return self._native_dispatched({"source": source.model_dump(mode="json"), "destination": destination.model_dump(mode="json")})
-        source_element = self._resolve_element_or_none(params.source)
-        destination_element = self._resolve_element_or_none(params.destination)
-        source = self._point_from_endpoint(params.source, source_element)
-        destination = self._point_from_endpoint(params.destination, destination_element)
-        if source is None or destination is None:
-            return self._failed(
-                "target_resolution_error",
-                "Drag source or destination was not found.",
-                metadata={"resolution_reason": "not_found", **self._safe_diagnostics(stage="drag_to")},
+            source_anchor, destination_anchor = params.source.anchor, params.destination.anchor
+            # SDK 0.1.7 centers the source implicitly and does not accept source ratio keywords.
+            source_ratios = {} if source_anchor is None else {"source_x_ratio": source_anchor.x, "source_y_ratio": source_anchor.y}
+            source_element.drag_and_drop(
+                destination_element,
+                **source_ratios,
+                destination_x_ratio=destination_anchor.x if destination_anchor is not None else 0.5,
+                destination_y_ratio=destination_anchor.y if destination_anchor is not None else 0.5,
+                duration_ms=duration,
+                wait_timeout_seconds=self._wait_timeout(),
+                control=self._drag_control(duration),
             )
-        self._perform_pointer_drag(source, destination, duration_ms=params.duration_ms)
-        return self._passed({"source": source.model_dump(mode="json"), "destination": destination.model_dump(mode="json")})
+            return self._passed()
+
+        deadline = self._native_input_deadline() if native else None
+        resolve = self._native_pointer_target if native else self._direct_drag_target
+        start = resolve(params.source)
+        if start is None:
+            return self._target_missing()
+        source = start[0]
+        end = (MacOSPoint(x=source.x + offset.x, y=source.y + offset.y), None) if offset is not None else resolve(params.destination)
+        if end is None:
+            return self._target_missing()
+        destination = end[0]
+        output = {"source": source.model_dump(mode="json"), "destination": destination.model_dump(mode="json")}
+        if deadline is not None:
+            desktop, control = self._native_desktop(
+                deadline=deadline,
+                points=(start, end),
+                require_display=offset is not None or params.source.anchor is not None or params.destination.anchor is not None,
+            )
+            desktop.drag_between(source.x, source.y, destination.x, destination.y, duration_ms=max(50, min(duration, 5000)), control=control)
+            return self._native_dispatched(output)
+
+        if self._require_session() is not session:
+            return self._failed("action_error", "The macOS session changed during drag target resolution.", metadata={"reason": "session_unavailable"})
+        control = self._drag_control(duration)
+        display = session.device.display_size(control=control)
+        if not all(0 <= point.x < display.width and 0 <= point.y < display.height for point in (source, destination)):
+            return self._failed("action_error", "A macOS drag endpoint is outside the supported display.", metadata={"stage": "drag_to", "request_state": "not_sent"})
+        session.device.swipe_between(source.x, source.y, destination.x, destination.y, duration_ms=duration, control=control)
+        return self._passed(output)
 
     @_macos_driver_tool("takeScreenshot", description="Capture a macOS screenshot through Appium Mac2.")
     def take_screenshot(self, params: MacOSTakeScreenshotParams) -> bytes | dict[str, object]:
@@ -2714,7 +2783,9 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
         data = params.model_dump(mode="python", exclude_none=True)
         locator = data.get("locator")
         if isinstance(locator, dict):
-            return self._element_from_locator(MacOSLocator.model_validate(locator))
+            parsed_locator = MacOSLocator.model_validate(locator)
+            if parsed_locator.has_value() or (getattr(params, "anchor", None) is None and not isinstance(params, MacOSDragEndpoint)):
+                return self._element_from_locator(parsed_locator)
         target = data.get("target")
         if isinstance(target, str) and target.strip():
             return self._element_from_locator(MacOSLocator(name=target.strip()))
@@ -3249,6 +3320,7 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
         points: tuple[tuple[MacOSPoint, _AXHandle | None], ...] = (),
         focus: _AXHandle | None = None,
         expected_pid: int | None = None,
+        require_display: bool = False,
     ) -> tuple[NativeMacOSDesktop, Any]:
         try:
             from appium_connect_agent.automation import NativeMacOSDesktop
@@ -3269,6 +3341,11 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
         if not matching_hits(deadline):
             self._native_input_control(deadline)
             raise self._native_proof_error("native_hit_unverified", "The live pointer hit did not prove the logical macOS target.")
+        if require_display:
+            # The read-only Mac2 display query validates a single main display at (0, 0).
+            display = self._require_session().device.display_size(control=self._native_input_control(deadline))
+            if not all(0 <= point.x < display.width and 0 <= point.y < display.height for point, _ in points):
+                raise self._native_proof_error("native_display_unavailable", "A macOS pointer target is outside the supported display.")
         if focus is not None and (focus.pid != pid or not _verify_ax_focus(focus, deadline=deadline, cancellation=cancellation)):
             self._native_input_control(deadline)
             raise self._native_proof_error("native_focus_unverified", "The logical macOS keyboard target does not have verifiable focus.")
@@ -3307,7 +3384,7 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
                 return None
             if not isinstance(element, _NativeAXElement):
                 raise self._native_proof_error("native_hit_unverified", "The logical macOS target changed during AX resolution.")
-            return element._pointer_target()
+            return element._pointer_target(getattr(params, "anchor", None))
         point = self._coordinate_only_point(params)
         return (point, None) if point is not None else None
 
@@ -3317,7 +3394,7 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
         if target is None:
             return self._target_missing()
         point, _ = target
-        desktop, control = self._native_desktop(deadline=deadline, points=(target,))
+        desktop, control = self._native_desktop(deadline=deadline, points=(target,), require_display=getattr(params, "anchor", None) is not None)
         desktop.click_at(point.x, point.y, button=button, click_count=click_count, modifier_flags=modifier_flags or 0, control=control)
         output: dict[str, object] = {"point": point.model_dump(mode="json")}
         if click_count > 1:
@@ -3362,12 +3439,19 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
             output["verification_hint"] = "Observe the target value or document state; dispatch does not establish entry, commit, or persistence."
         return self._passed(output)
 
-    def _point_from_endpoint(self, endpoint: MacOSDragEndpoint, element: Any | None) -> MacOSPoint | None:
-        if element is not None:
-            return self._element_center(element)
-        if self._has_semantic_target(endpoint):
+    def _direct_drag_target(self, endpoint: MacOSDragEndpoint) -> tuple[MacOSPoint, None] | None:
+        if not self._has_semantic_target(endpoint):
+            point = self._coordinate_only_point(endpoint)
+            return (point, None) if point is not None else None
+        element = self._resolve_element_or_none(endpoint)
+        if element is None:
             return None
-        return self._coordinate_only_point(endpoint)
+        inspection = element.inspect(attributes=("bounds",), control=self._ActionControl(self))
+        attributes = inspection.attributes
+        bounds = _pointer_bounds(attributes[0]) if attributes else None
+        if bounds is None:
+            raise ToolExecutionError("Resolved macOS drag endpoint has no usable bounds.", context={"stage": "drag_to", "request_state": "not_sent"})
+        return _point_for_bounds(bounds, endpoint.anchor), None
 
     def _perform_pointer_click(
         self,
@@ -3399,22 +3483,9 @@ class AppiumConnectMacOSDriver(AIAssertionBackendToolMixin):
             self._propagate_if_cancelled(exc)
             self._raise_resolution_error(exc)
 
-    def _perform_pointer_drag(self, source: MacOSPoint, destination: MacOSPoint, *, duration_ms: int | None) -> None:
-        session = self._require_session()
-        effective_duration = max(1, min(duration_ms if duration_ms is not None else 250, 60_000))
-        timeout_seconds = max(float(self.action_timeout_seconds), (effective_duration / 1000.0) + 5.0)
-        try:
-            session.device.swipe_between(
-                source.x,
-                source.y,
-                destination.x,
-                destination.y,
-                duration_ms=effective_duration,
-                control=self._operation_control(timeout_seconds, cancellation=self._operation_cancellation),
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._propagate_if_cancelled(exc)
-            self._raise_resolution_error(exc)
+    def _drag_control(self, duration_ms: int) -> Any:
+        timeout_seconds = max(float(self.action_timeout_seconds), (duration_ms / 1000.0) + 5.0)
+        return self._operation_control(timeout_seconds, cancellation=self._operation_cancellation)
 
     def _send_macos_text(self, text: str, *, element: Any | None = None) -> None:
         session = self._require_session()

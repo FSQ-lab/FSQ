@@ -964,6 +964,104 @@ def test_record_and_replay_web_locator_with_anchor_passes_through_cleanly(tmp_pa
     assert steps[1].params == {"locator": {"role": "region", "name": "Canvas"}, "anchor": {"x": 0.8, "y": 0.2}}
 
 
+@pytest.mark.parametrize(
+    ("platform", "canonical", "alias", "relative", "absolute"),
+    [
+        ("android", "double_tap_on", "doubleTapOn", {"locator": {"accessibilityId": "Photo"}, "anchor": {"x": 0.25, "y": 0.75}}, {"point": {"x": 8, "y": 9}}),
+        ("ios", "double_tap_on", "doubleTapOn", {"locator": {"accessibility_id": "Photo"}, "anchor": {"x": 0.25, "y": 0.75}}, {"point": {"x": 8, "y": 9}}),
+        (
+            "macos",
+            "drag_to",
+            "dragTo",
+            {"source": {"target": "Photo", "anchor": {"x": 0.25, "y": 0.75}}, "destination": {"offset": {"x": 12, "y": -3}}},
+            {"source": {"locator": {"point": {"x": 8, "y": 9}}}, "destination": {"offset": {"x": 12, "y": -3}}},
+        ),
+    ],
+)
+@pytest.mark.parametrize("use_point", [False, True])
+def test_record_and_strict_replay_appium_relative_pointer_actions(tmp_path, monkeypatch, platform, canonical, alias, relative, absolute, use_point):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from fsq_agent._capability_bootstrap import build_capability_registry
+    from fsq_agent.case_dsl import FsqCaseLoader, FsqExecutableStepAdapter
+    from fsq_agent.core import ArtifactStore, EvidenceRecorder, StepRunner
+    from fsq_agent.core.harness._android import AndroidHarness
+    from fsq_agent.core.harness._appium_connect_android_driver import AppiumConnectAndroidDriver
+    from fsq_agent.core.harness._appium_connect_ios_driver import AppiumConnectIOSDriver
+    from fsq_agent.core.harness._appium_connect_macos_driver import AppiumConnectMacOSDriver
+    from fsq_agent.core.harness._ios import IOSHarness
+    from fsq_agent.core.harness._macos import MacOSHarness
+    from fsq_agent.models import ExecutableStep, HarnessContext
+
+    run_dir = tmp_path / "recorded"
+    run_dir.mkdir()
+    task = Task(id="pointer", description="Use the photo", planning_reference_kind="goal", planning_reference_text="Use the photo")
+    result = TaskResult(
+        task_id=task.id, status="success", steps=[], verification=VerificationResult(status="success", summary="ok"), report=ReportArtifact(run_id=run_dir.name, path=run_dir / "report.md")
+    )
+    if use_point and platform != "macos":
+        canonical, alias = "tap_at", "tapAt"
+    params = absolute if use_point else relative
+    settings = Settings(harness=HarnessSettings(platform=platform))
+
+    calls = []
+    bounds = SimpleNamespace(x=10, y=20, width=20, height=20)
+    element = SimpleNamespace(
+        inspect=lambda **_: SimpleNamespace(attributes=[SimpleNamespace(state="value", value=bounds)]), double_click=lambda *, x_ratio, y_ratio, **_: calls.append((x_ratio, y_ratio))
+    )
+    with BytesIO() as png, Image.new("RGB", (2, 2)) as image:
+        image.save(png, format="PNG")
+        screenshot = png.getvalue()
+    device = SimpleNamespace(
+        display_size=lambda **_: SimpleNamespace(width=100, height=100),
+        swipe_between=lambda *points, **_: calls.append(points),
+        tap_at=lambda *points, **_: calls.append(points),
+        take_screenshot=lambda **_: screenshot,
+    )
+    session = SimpleNamespace(element=lambda *args, **_: element, device=device, session_info=lambda: SimpleNamespace(state="active", appium_session_id="fixture"))
+    harness_type, driver_type = {
+        "android": (AndroidHarness, AppiumConnectAndroidDriver),
+        "ios": (IOSHarness, AppiumConnectIOSDriver),
+        "macos": (MacOSHarness, AppiumConnectMacOSDriver),
+    }[platform]
+    driver_kwargs = {"app_id": "com.example.photo"} if platform == "android" else {}
+    harness = harness_type(driver_type(session=session, **driver_kwargs), artifact_store=ArtifactStore(run_dir))
+    context = HarnessContext(platform=platform, session_id="fixture", screen_size=(100, 100))
+    monkeypatch.setattr(harness, "get_context", lambda: context)
+    registry = build_capability_registry(platform=platform)
+    recorder = EvidenceRecorder(run_id=run_dir.name, output_dir=run_dir)
+    try:
+        runner = StepRunner(harness, capability_registry=registry, evidence_sink=recorder)
+        explored = runner.run_step(run_dir.name, ExecutableStep(step_id="explore-pointer", action_name=canonical, kind="action", params=params))
+        assert explored.status == "passed", explored.error_message
+        recorder.write_manifest()
+        recording = _record_with_service(run_dir=run_dir, task=task, result=result, settings=settings, publication_directory=tmp_path / "published")
+        if use_point:
+            assert "recording.absolute_coordinates_unsupported" in recording.warnings
+            assert recording.recorded_case_path is None
+            assert recording.published_case_path is None
+            return
+
+        path = recording.published_case_path
+        assert recording.status == "recorded", recording
+        assert path is not None
+        header, commands = yaml.safe_load_all(path.read_text(encoding="utf-8"))
+        assert header["platform"] == platform
+        assert commands == [{alias: relative}]
+        (step,) = FsqExecutableStepAdapter(registry_snapshot=registry.snapshot()).to_executable_steps(FsqCaseLoader().load_case(path))
+        assert (step.action_name, step.params) == (canonical, relative)
+        harness.artifact_store = ArtifactStore(tmp_path / "replayed")
+        replayed = StepRunner(harness, capability_registry=registry).run_step("replayed", step)
+        assert replayed.status == "passed", replayed.error_message
+    finally:
+        harness.close()
+    expected = (15, 35, 27, 32) if platform == "macos" else (0.25, 0.75)
+    assert calls == [expected, expected]
+
+
 def test_publish_recorded_case_rejects_candidate_containing_absolute_point(tmp_path: Path) -> None:
     from fsq_agent.execution import publish_recorded_case
     from fsq_agent.models import ConfigurationError

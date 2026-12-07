@@ -35,6 +35,7 @@ Shared declaration rules:
 Android declaration block:
 
 - Android `appium_connect_agent` driver methods use catalog-backed `platform_driver_capability` entries with Android replay aliases and parameter models.
+- Android `double_tap_on` is a driver-backed `action` capability with `AndroidDoubleTapOnParams` and authored replay alias `doubleTapOn`. It resolves through the active platform's catalog, independently of the equivalent iOS alias.
 - Android platform-level non-driver behavior must not introduce a live `harness` executor kind; new recordable platform behavior should be represented as a driver-backed PlatformTool or a CommonTool after SPEC review.
 
 Web declaration block:

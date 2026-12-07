@@ -38,6 +38,8 @@ fsq
 │   ├── create [--platform PLATFORM] [--goal TEXT] [--spec -|FILE] [--app APP] [--target-id ID] [--url URL] [--save [MODULE/SLUG|PATH|false]] [--sandbox BACKEND]
 │   ├── test CASE_PATHS... [--platform PLATFORM] [--tag TAG]... [--filter PATTERN] [--fail-fast] [--spec -|FILE] [--app APP] [--device ID] [--url URL] [--sandbox BACKEND] [--junit-xml FILE] [--markdown-summary FILE] [--suggest]
 │   └── format PATH
+├── knowledge
+│   └── check [PATH] [--json]
 ├── ui
 ├── providers
 │   ├── configure NAME
@@ -57,7 +59,7 @@ The first-time Coding Agent bootstrap batches ordinary read-only checks and disc
 
 `case create` accepts the same Explore inputs as `quick-test run`, including optional `fsq.yaml`, structured `--spec`, and explicit `--save`. It requests one passing-valid-recording promotion by default (equivalent to bare `--save`); `--save=false` or explicit `save_case: false` is verification-only. A specified module/slug or contained relative `.fsq.yaml` path bypasses AI naming. Publication is atomic and never replaces differing bytes. Save/naming failures retain the authoritative Run verdict and artifact references; where the save fails after a passing Run, the top-level machine status and exit report failure. The operation is `case.create`, without a deprecation warning.
 
-`case test` uses the same discovery, target resolution, serial Strict execution and suite-result/report contract as `quick-test replay`, including optional `--spec`, project defaults, files/directories, JUnit, and Markdown. Its machine operation is `case.test`, without a deprecation warning. The explicit `--suggest` option applies only to one explicit Case file and performs read-only AI analysis after the single deterministic Run; it writes the suggestion and candidate only inside that Run and cannot change the completed verdict. Human output and machine per-Case results report available suggestion/candidate paths. The source Case is immutable. Without `--suggest`, a Case without authored AI assertions requires no Provider.
+`case test` uses the same discovery, target resolution, serial Strict execution and suite-result/report contract as `quick-test replay`, including optional `--spec`, project defaults, files/directories, JUnit, and Markdown. Its machine operation is `case.test`, without a deprecation warning. The explicit `--suggest` option applies only to one explicit Case file and performs read-only AI analysis after the single deterministic Run using preserved step/failure execution facts and optional module-matched `fsq-tests/knowledge/` context; it writes the suggestion and candidate only inside that Run and cannot change the completed verdict. Human output and machine per-Case results report available suggestion/candidate paths. The source Case is immutable. Without `--suggest`, a Case without authored AI assertions requires no Provider.
 
 The Skill guides `case create`, `case test`, `case format`, `doctor`, exact `runs` queries, and authorized `sandbox` lifecycle commands, not `quick-test`. It submits once and validates `fsq.machine/v1` operation identity, safe event ordering, one terminal result, and consistent process exit. It leaves Case publication disabled for verification-only requests and requires static validation and separate explicit authorization before Strict replay. It never infers readiness or success from silence, resubmits unknown outcomes, edits Case YAML, repairs prerequisites, or acquires Provider or signing secrets in chat. Warm iteration checks `sandbox status` and does not stop/reset an instance outside user authorization.
 
@@ -95,6 +97,14 @@ Verification covers the unsupported and unmanaged boundaries, disposable fallbac
 Verification covers mode exclusivity, structured diagnostics and exit codes, no-Workspace invocation, no runtime side effects, invalid-file preservation, idempotent writes, generation/CLI byte equivalence, stable create names, and publication conflicts.
 
 `docs/case-format.md` documents the canonical format and the Coding Agent check/fix/recheck interface, including machine fields, exit codes, diff behavior, comment normalization, and the distinction between static validity and successful execution. Agent write authorization and workflow instructions remain owned by repository workflow-control files, not project specifications.
+
+## Knowledge Check Command
+
+`fsq knowledge check [PATH] [--json]` statically validates a project knowledge directory without LLM calls, Workspace registration, Provider configuration, or runtime construction. When `PATH` is omitted, it resolves `<project-root>/fsq-tests/knowledge` (using the nearest valid project `fsq.yaml` root when present, otherwise `cwd`). When `PATH` is supplied, relative paths resolve from `cwd` and target that knowledge directory directly.
+
+- Validation checks: root existence and directory type; containment with rejection of escaping or circular symlinks anywhere beneath the root; valid UTF-8 and the 32 KiB (`32,768` bytes) single-file byte limit on `project.md`, `<platform>/index.md`, and `<platform>/pages/*` text/Markdown files; valid `page_knowledge_index_v1` JSON payload inside `<platform>/index.md` with unique nonblank `page_id` entries, matching platform, and safe contained `file` paths pointing to existing regular files (preventing dead links); and non-blocking warnings for unindexed files under `<platform>/pages/` or unknown top-level subdirectories.
+- `--json` selects the existing JSON terminal envelope (`operation="knowledge.check"`) with the structured `KnowledgeCheckResult` payload; global `--output json|jsonl` modes remain supported.
+- Exit `0` means valid (zero errors; warnings permitted); `1` means one or more static knowledge validation errors were found; `2` means missing/invalid target path or CLI usage error; `3` means invalid project `fsq.yaml` configuration during default discovery; `5` means file I/O or internal failure; `130` means interruption.
 
 ## Provider Commands
 

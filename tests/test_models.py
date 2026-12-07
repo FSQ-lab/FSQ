@@ -148,7 +148,12 @@ def test_models_public_surface_does_not_export_removed_tool_execution_settings()
         ({"title_re": " \t\n"}, "nonblank"),
         ({"title": " \t", "automation_id": "row"}, "nonblank"),
         ({"title": "Progress", "title_re": "Progress"}, "mutually exclusive"),
-        ({"title_re": "Progress", "parent_title_re": "Panel"}, "Extra inputs"),
+        ({"title": "Open", "parent_title_re": "["}, "valid Python regular expression"),
+        ({"title": "Open", "parent_title_re": "a{99999999999}"}, "valid Python regular expression"),
+        ({"title": "Open", "parent_title_re": ""}, "nonblank"),
+        ({"title": "Open", "parent_title_re": " \t\n"}, "nonblank"),
+        ({"title": "Open", "parent_title": " \t"}, "nonblank"),
+        ({"title": "Open", "parent_title": "History", "parent_title_re": "History"}, "mutually exclusive"),
     ],
 )
 def test_windows_locator_rejects_invalid_title_criteria(locator, message):
@@ -162,6 +167,19 @@ def test_windows_title_re_is_a_standalone_locator_and_preserves_pattern() -> Non
     assert params.locator is not None
     assert params.locator.has_value()
     assert params.model_dump(mode="json", exclude_none=True) == {"locator": {"title_re": pattern}}
+
+
+def test_windows_parent_title_re_preserves_pattern_and_requires_target_lookup_field() -> None:
+    pattern = r" bing\.com .* 7:33 PM "
+    parent_only = WindowsLocator.model_validate({"parent_title_re": pattern})
+    assert not parent_only.has_value()
+    with pytest.raises(ValidationError, match="requires non-empty locator"):
+        WindowsClickOnParams.model_validate({"locator": {"parent_title_re": pattern}})
+
+    params = WindowsClickOnParams.model_validate({"locator": {"control_type": "Button", "parent_title_re": pattern}})
+    assert params.locator is not None
+    assert params.locator.parent_title_re == pattern
+    assert params.model_dump(mode="json", exclude_none=True) == {"locator": {"control_type": "Button", "parent_title_re": pattern}}
 
 
 @pytest.mark.parametrize(
@@ -207,10 +225,18 @@ def test_capability_parameter_schemas_include_llm_facing_guidance() -> None:
     assert "descriptive" in windows_click_schema["properties"]["target"]["description"]
     assert "Windows control locator" in windows_click_schema["properties"]["locator"]["description"]
     title_re_description = windows_click_schema["$defs"]["WindowsLocator"]["properties"]["title_re"]["description"]
+    parent_title_re_description = windows_click_schema["$defs"]["WindowsLocator"]["properties"]["parent_title_re"]["description"]
     assert "minimal invariant identifying features" in title_re_description
     assert "Omit transient suffixes or decorative labels entirely" in title_re_description
     assert "avoid anchoring the end with '$' when trailing text may vary" in title_re_description
+    assert "?zx=" in title_re_description
+    assert "Mutually exclusive with parent_title" in parent_title_re_description
+    assert "re.search" in parent_title_re_description
 
+    windows_assert_state_schema = models.WindowsAssertStateParams.model_json_schema()
+    text_props = windows_assert_state_schema["$defs"]["WindowsTextAssertion"]["properties"]
+    assert "URL" in text_props["contains"]["description"]
+    assert "exact" in text_props["equals"]["description"].lower()
     assert "target, non-empty locator, or point" in macos_click_schema["description"]
     assert "macOS screen point" in macos_click_schema["properties"]["point"]["description"]
 

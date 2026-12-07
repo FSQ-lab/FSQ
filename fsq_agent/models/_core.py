@@ -959,7 +959,8 @@ class WindowsLocator(BaseModel):
         default=None,
         description=(
             "Python regex searched within the control title (re.search). Mutually exclusive with title. "
-            "When a control lacks a stable unique ID and its title contains volatile or data-driven text, "
+            "When a control lacks a stable unique ID and its title contains volatile or data-driven text "
+            "(such as query parameters like '?zx=...', timestamps like '7:33 PM', or dynamic suffixes), "
             "match only the minimal invariant identifying features "
             "(for example, stable tokens connected with '.*' so repeated-run variations still match). "
             "Omit transient suffixes or decorative labels entirely instead of listing them, "
@@ -970,7 +971,16 @@ class WindowsLocator(BaseModel):
     automation_id: str | None = Field(default=None, description="Automation id to match.")
     class_name: str | None = Field(default=None, description="Control class name to match.")
     index: int | None = Field(default=None, ge=1, description="One-based match index when multiple controls match.")
-    parent_title: str | None = Field(default=None, description="Optional parent title constraint.")
+    parent_title: str | None = Field(default=None, description="Exact literal parent control title constraint. Mutually exclusive with parent_title_re.")
+    parent_title_re: str | None = Field(
+        default=None,
+        description=(
+            "Python regex searched within the parent control title (re.search). Mutually exclusive with parent_title. "
+            "Prefer parent_title_re when a parent control title contains volatile text "
+            "(such as query parameters like '?zx=...', timestamps like '7:33 PM', or dynamic suffixes); "
+            "match only minimal invariant identifying features and avoid anchoring the end with '$' when trailing text may vary."
+        ),
+    )
     parent_control_type: str | None = Field(default=None, description="Optional parent control type constraint.")
     parent_automation_id: str | None = Field(default=None, description="Optional parent automation id constraint.")
 
@@ -978,13 +988,16 @@ class WindowsLocator(BaseModel):
     def _validate_titles(self) -> "WindowsLocator":
         if self.title is not None and self.title_re is not None:
             raise ValueError("title and title_re are mutually exclusive")
-        if any(value is not None and not value.strip() for value in (self.title, self.title_re)):
-            raise ValueError("title and title_re must be nonblank when supplied")
-        if self.title_re is not None:
-            try:
-                re.compile(self.title_re)
-            except (re.error, OverflowError, RecursionError) as exc:
-                raise ValueError("title_re must be a valid Python regular expression") from exc
+        if self.parent_title is not None and self.parent_title_re is not None:
+            raise ValueError("parent_title and parent_title_re are mutually exclusive")
+        if any(value is not None and not value.strip() for value in (self.title, self.title_re, self.parent_title, self.parent_title_re)):
+            raise ValueError("title, title_re, parent_title, and parent_title_re must be nonblank when supplied")
+        for field_name, pattern in (("title_re", self.title_re), ("parent_title_re", self.parent_title_re)):
+            if pattern is not None:
+                try:
+                    re.compile(pattern)
+                except (re.error, OverflowError, RecursionError) as exc:
+                    raise ValueError(f"{field_name} must be a valid Python regular expression") from exc
         return self
 
     def has_value(self) -> bool:
@@ -1264,8 +1277,14 @@ class WindowsTextAssertion(BaseModel):
         json_schema_extra={"description": "Windows deterministic text assertion on the located control. Provide exactly one of contains or equals."},
     )
 
-    contains: str | None = Field(default=None, description="Expected substring in the selected Windows text attribute.")
-    equals: str | None = Field(default=None, description="Expected exact string in the selected Windows text attribute.")
+    contains: str | None = Field(
+        default=None,
+        description="Expected substring in the selected Windows text attribute. Prefer contains for URLs, address-bar values, and browser-normalized or dynamic text.",
+    )
+    equals: str | None = Field(
+        default=None,
+        description="Expected exact string in the selected Windows text attribute. Reserve equals for strict exact-string requirements; prefer contains for URLs or dynamic text.",
+    )
     attribute: Literal["auto", "value", "title", "text"] = Field(
         default="auto",
         description="Attribute to evaluate: 'auto' selects the first available string in (value, title, text).",

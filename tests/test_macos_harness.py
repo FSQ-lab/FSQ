@@ -679,7 +679,9 @@ def test_mac2_pointer_actions_pass_anchor_without_guessing_point(monkeypatch, me
 
 @pytest.mark.parametrize("reject", [False, True])
 def test_mac2_drag_element_path_delegates_both_ratios_without_fallback(monkeypatch, reject):
-    from appium_connect_agent.automation import InvalidRequestError
+    class InvalidRequestError(RuntimeError):
+        code = "invalid_argument"
+        request_state = "not_sent"
 
     source, destination = FakeMacElement(), FakeMacElement()
     session = FakeMacSession({"Source": source, "Destination": destination})
@@ -688,12 +690,15 @@ def test_mac2_drag_element_path_delegates_both_ratios_without_fallback(monkeypat
     def drag(element, *, wait_timeout_seconds, control, **kwargs):
         calls.append((element, kwargs))
         if reject:
-            raise InvalidRequestError("invalid_argument", "0" * 32, "not_sent")
+            raise InvalidRequestError("invalid drag geometry")
 
     monkeypatch.setattr(source, "drag_and_drop", drag, raising=False)
     with closing(AppiumConnectMacOSDriver(session=session)) as driver:
         result = driver.drag_to(MacOSDragToParams(source={"target": "Source", "anchor": {"x": 1, "y": 0}}, destination={"target": "Destination", "anchor": None}))
     assert result["status"] == ("failed" if reject else "passed"), result
+    if reject:
+        assert result["failure_category"] == "configuration_error"
+        assert result["metadata"]["request_state"] == "not_sent"
     assert calls == [(destination, {"source_x_ratio": 1.0, "source_y_ratio": 0.0, "destination_x_ratio": 0.5, "destination_y_ratio": 0.5, "duration_ms": 250})]
     assert not session.pointer_calls
     assert ("bounds",) not in source.inspected_attributes + destination.inspected_attributes

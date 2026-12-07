@@ -45,6 +45,7 @@ _DEFAULT_MIME_TYPES: dict[EvidenceArtifactKind, str] = {
     "text": "text/plain",
     "other": "application/octet-stream",
 }
+_MAX_SLUG_LENGTH = 24
 
 
 class ArtifactStore:
@@ -198,4 +199,10 @@ class ArtifactStore:
 
     def _slug(self, value: str) -> str:
         slug = re.sub(r"[^a-zA-Z0-9]+", "-", value.strip().lower()).strip("-")
-        return slug or "artifact"
+        if not slug:
+            return "artifact"
+        if len(slug) <= _MAX_SLUG_LENGTH:
+            return slug
+        digest = hashlib.sha256(slug.encode("utf-8")).hexdigest()[:8]
+        prefix = slug[: _MAX_SLUG_LENGTH - len(digest) - 1].rstrip("-")
+        return f"{prefix}-{digest}" if prefix else digest

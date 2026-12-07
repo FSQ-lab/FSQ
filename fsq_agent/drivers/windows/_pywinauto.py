@@ -96,6 +96,7 @@ SW_SHOWMINNOACTIVE = 7
 SMTO_ERRORONEXIT = 0x0020
 GW_OWNER = 4
 _SYSTEM_MENU_WINDOW_CLASS = "#32768"
+_SYSTEM_MENU_HOVER_SETTLE_SECONDS = 0.05
 _ERROR_INVALID_WINDOW_HANDLE = 1400
 PW_RENDERFULLCONTENT = 0x00000002
 BI_RGB = 0
@@ -817,6 +818,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             coords = self._validated_pointer_point(params.point.x, params.point.y, hwnd)
             mouse = self._mouse_module()
             self._require_foreground(hwnd)
+            self._settle_system_menu_hover(mouse, coords, hwnd)
             if params.double:
                 mouse.double_click(coords=coords, button=button)
             else:
@@ -828,6 +830,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 hwnd = self._ensure_window_foreground_if_configured()
             mouse = self._mouse_module()
             self._require_foreground(hwnd)
+            self._settle_system_menu_hover(mouse, coords, hwnd)
             if params.double:
                 mouse.double_click(coords=coords, button=button)
             else:
@@ -1810,6 +1813,29 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             if p_right > p_left and p_bottom > p_top and p_left <= x < p_right and p_top <= y < p_bottom:
                 return True
         return False
+
+    def _point_in_active_system_menu(self, x: int, y: int, hwnd: int | None) -> bool:
+        if hwnd is None:
+            return False
+        target_pid = self._window_process_id(hwnd)
+        if target_pid is None:
+            return False
+        for menu_hwnd in self._enumerate_visible_system_menu_handles(hwnd, target_pid):
+            menu_rect = self._win32_window_rect(menu_hwnd)
+            if menu_rect is None:
+                continue
+            m_left, m_top, m_right, m_bottom = menu_rect
+            if m_right > m_left and m_bottom > m_top and m_left <= x < m_right and m_top <= y < m_bottom:
+                return True
+        return False
+
+    def _settle_system_menu_hover(self, mouse: Any, coords: tuple[int, int], hwnd: int | None) -> None:
+        if not self._point_in_active_system_menu(coords[0], coords[1], hwnd):
+            return
+        move = getattr(mouse, "move", None)
+        if callable(move):
+            move(coords=coords)
+            time.sleep(_SYSTEM_MENU_HOVER_SETTLE_SECONDS)
 
     def _validated_pointer_point(self, x: int, y: int, hwnd: int | None) -> tuple[int, int]:
         if not self._has_window_target():

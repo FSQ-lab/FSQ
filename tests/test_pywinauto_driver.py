@@ -3436,3 +3436,46 @@ def test_resolve_locator_point_allows_menu_item_inside_authorized_popup_below_bo
         assert retried is False
     finally:
         driver.close()
+
+
+def test_click_on_system_menu_32768_moves_and_settles_before_click(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    target_hwnd, menu_hwnd = 7101, 7199
+    target_pid = 8810
+    mouse = _FakeMouse(events)
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_ensure_window_foreground_if_configured", lambda: target_hwnd)
+    monkeypatch.setattr(driver, "_require_foreground", lambda hwnd: None)
+    monkeypatch.setattr(driver, "_mouse_module", lambda: mouse)
+    monkeypatch.setattr(driver, "_resolve_pointer_coords", lambda params, hwnd, validate_center=True: ((420, 315), False))
+    monkeypatch.setattr(driver, "_window_process_id", lambda handle: target_pid if handle == target_hwnd else None)
+    monkeypatch.setattr(driver, "_enumerate_visible_system_menu_handles", lambda hwnd, pid: [menu_hwnd] if hwnd == target_hwnd and pid == target_pid else [])
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda hwnd: (320, 40, 620, 420) if hwnd == menu_hwnd else (0, 0, 1600, 1000))
+    monkeypatch.setattr("fsq_agent.drivers.windows._pywinauto.time.sleep", lambda seconds: events.append(f"sleep:{seconds:.3f}"))
+    try:
+        result = driver._click_on(WindowsClickOnParams(locator={"title_re": "^Browser task manager\\b", "control_type": "MenuItem"}))
+        assert result["status"] == "passed"
+        assert events == ["mouse_move:(420, 315)", "sleep:0.050", "mouse_click:(420, 315):left"]
+    finally:
+        driver.close()
+
+
+def test_click_on_non_system_menu_point_does_not_hover_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    target_hwnd = 7102
+    target_pid = 8811
+    mouse = _FakeMouse(events)
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_ensure_window_foreground_if_configured", lambda: target_hwnd)
+    monkeypatch.setattr(driver, "_require_foreground", lambda hwnd: None)
+    monkeypatch.setattr(driver, "_mouse_module", lambda: mouse)
+    monkeypatch.setattr(driver, "_resolve_pointer_coords", lambda params, hwnd, validate_center=True: ((200, 120), False))
+    monkeypatch.setattr(driver, "_window_process_id", lambda handle: target_pid if handle == target_hwnd else None)
+    monkeypatch.setattr(driver, "_enumerate_visible_system_menu_handles", lambda hwnd, pid: [])
+    monkeypatch.setattr("fsq_agent.drivers.windows._pywinauto.time.sleep", lambda seconds: events.append(f"sleep:{seconds:.3f}"))
+    try:
+        result = driver._click_on(WindowsClickOnParams(locator={"title": "New tab", "control_type": "Button"}))
+        assert result["status"] == "passed"
+        assert events == ["mouse_click:(200, 120):left"]
+    finally:
+        driver.close()

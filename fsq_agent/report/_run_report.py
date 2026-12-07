@@ -782,7 +782,14 @@ class RunReportService:
             status = "incomplete"
         timing = {"duration_ms": metric(raw.get("duration_ms"), measured=_duration_measured(raw), reason=raw.get("unavailable_reason") or "unmeasured")}
         entered_invoke = any(item.get("phase") in {"invoke", "settle", "finalize"} for item in phases)
-        prepare_aborted = any(item.get("phase") == "prepare" and item.get("status") != "passed" for item in phases) and not entered_invoke
+        prepare_phases = [item for item in phases if item.get("phase") == "prepare"]
+        prepare_aborted = any(item.get("status") != "passed" for item in prepare_phases) and not entered_invoke
+        prepare_pre_capture_aborted = (
+            prepare_aborted
+            and (raw.get("failure_category") == "configuration_error" or any(item.get("failure_category") == "configuration_error" for item in prepare_phases))
+            and not raw.get("evidence_errors")
+            and not any(ref.get("availability") == "failed" for item in prepare_phases for ref in item.get("artifact_refs", []))
+        )
         for name in ("prepare", "invoke", "settle", "finalize"):
             phase = next((item for item in phases if item.get("phase") == name), {})
             measured = _duration_measured(phase)
@@ -830,6 +837,7 @@ class RunReportService:
             "evidence_policy": metadata.get("evidence_policy") or {},
             "required_evidence": metadata.get("required_evidence") or [],
             "prepare_aborted": prepare_aborted,
+            "prepare_pre_capture_aborted": prepare_pre_capture_aborted,
             "container": bool((source.get("metadata") or {}).get("hook_action_name") == "runCase" or metadata.get("hook_action_name") == "runCase"),
             "assertion": assertion,
             "assertion_details": assertion_details,
@@ -990,10 +998,14 @@ class RunReportService:
             for phase, key in (("prepare", "capture_before"), ("finalize", "capture_after")):
                 if phase == "finalize" and step.get("prepare_aborted"):
                     continue
+                if phase == "prepare" and step.get("prepare_pre_capture_aborted"):
+                    continue
                 if policy.get(key):
                     required.extend({"kind": kind, "phase": phase} for kind in policy.get("artifact_kinds", ("screenshot", "ui_snapshot")))
             for expected in required:
                 if expected.get("phase") == "finalize" and step.get("prepare_aborted"):
+                    continue
+                if expected.get("phase") == "prepare" and step.get("prepare_pre_capture_aborted"):
                     continue
                 found = any(
                     item.get("step_execution_id") == step["step_execution_id"]

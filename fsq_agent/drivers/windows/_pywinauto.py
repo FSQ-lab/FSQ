@@ -97,6 +97,9 @@ SMTO_ERRORONEXIT = 0x0020
 GW_OWNER = 4
 _SYSTEM_MENU_WINDOW_CLASS = "#32768"
 _SYSTEM_MENU_HOVER_SETTLE_SECONDS = 0.05
+_RIGHT_CLICK_HOVER_SETTLE_SECONDS = 0.05
+_HOVER_APPROACH_OFFSET_PX = 2
+_HOVER_APPROACH_SETTLE_SECONDS = 0.03
 _ERROR_INVALID_WINDOW_HANDLE = 1400
 PW_RENDERFULLCONTENT = 0x00000002
 BI_RGB = 0
@@ -884,6 +887,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             coords = self._validated_pointer_point(params.point.x, params.point.y, hwnd)
             mouse = self._mouse_module()
             self._require_foreground(hwnd)
+            self._settle_right_click_hover(mouse, coords)
             mouse.click(coords=coords, button="right")
             return self._passed()
         if params.anchor is not None or hwnd is not None:
@@ -892,6 +896,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 hwnd = self._ensure_window_foreground_if_configured()
             mouse = self._mouse_module()
             self._require_foreground(hwnd)
+            self._settle_right_click_hover(mouse, coords)
             mouse.click(coords=coords, button="right")
             return self._passed()
         control, retried = self._control_with_retry_flag(params)
@@ -940,14 +945,19 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     def _hover_on(self, params: WindowsHoverOnParams) -> dict[str, object]:
         hwnd = self._ensure_window_foreground_if_configured()
         retried = False
+        control_bounds: tuple[int, int, int, int] | None = None
         if params.point is not None:
             point = self._validated_pointer_point(params.point.x, params.point.y, hwnd)
         else:
-            point, retried = self._resolve_pointer_coords(params, hwnd, validate_center=False)
+            point, retried, control_bounds = self._resolve_pointer_coords_with_bounds(params, hwnd, validate_center=False)
         if retried:
             hwnd = self._ensure_window_foreground_if_configured()
+        approach = self._hover_approach_point(point, hwnd, control_bounds=control_bounds)
         mouse = self._mouse_module()
         self._require_foreground(hwnd)
+        if approach is not None:
+            mouse.move(coords=approach)
+            time.sleep(_HOVER_APPROACH_SETTLE_SECONDS)
         mouse.move(coords=point)
         return self._passed()
 
@@ -1772,18 +1782,37 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         return mouse
 
     def _control_center(self, control: Any, *, require_positive_area: bool = False) -> tuple[int, int]:
+        point, _bounds = self._control_center_with_bounds(control, require_positive_area=require_positive_area)
+        return point
+
+    def _control_center_with_bounds(
+        self,
+        control: Any,
+        *,
+        require_positive_area: bool = False,
+    ) -> tuple[tuple[int, int], tuple[int, int, int, int] | None]:
         rect = control.rectangle()
-        if require_positive_area and all(hasattr(rect, attr) for attr in ("left", "top", "right", "bottom")):
+        bounds = self._extract_positive_rect_bounds(rect)
+        if require_positive_area and bounds is None and all(hasattr(rect, attr) for attr in ("left", "top", "right", "bottom")):
             left, top, right, bottom = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
             if right <= left or bottom <= top:
                 raise LookupError(f"Windows control has non-positive bounds ({left}, {top}, {right}, {bottom}).")
         midpoint = rect.mid_point()
         if hasattr(midpoint, "x") and hasattr(midpoint, "y"):
-            return int(midpoint.x), int(midpoint.y)
+            return (int(midpoint.x), int(midpoint.y)), bounds
         x, y = midpoint
-        return int(x), int(y)
+        return (int(x), int(y)), bounds
 
     def _anchored_control_point(self, control: Any, anchor: WindowsAnchor, hwnd: int | None) -> tuple[int, int]:
+        point, _bounds = self._anchored_control_point_with_bounds(control, anchor, hwnd)
+        return point
+
+    def _anchored_control_point_with_bounds(
+        self,
+        control: Any,
+        anchor: WindowsAnchor,
+        hwnd: int | None,
+    ) -> tuple[tuple[int, int], tuple[int, int, int, int]]:
         rect_fn = getattr(control, "rectangle", None)
         raw_rect = rect_fn() if callable(rect_fn) else None
         if raw_rect is None:
@@ -1800,7 +1829,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         raw_y = round(top + height * anchor.y)
         x = min(max(raw_x, left), right - 1)
         y = min(max(raw_y, top), bottom - 1)
-        return self._validated_pointer_point(x, y, hwnd)
+        return self._validated_pointer_point(x, y, hwnd), (left, top, right, bottom)
 
     def _point_in_authorized_popup(self, x: int, y: int, hwnd: int | None) -> bool:
         if hwnd is None:
@@ -1836,6 +1865,63 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         if callable(move):
             move(coords=coords)
             time.sleep(_SYSTEM_MENU_HOVER_SETTLE_SECONDS)
+
+    def _settle_right_click_hover(self, mouse: Any, coords: tuple[int, int]) -> None:
+        move = getattr(mouse, "move", None)
+        if callable(move):
+            move(coords=coords)
+            time.sleep(_RIGHT_CLICK_HOVER_SETTLE_SECONDS)
+
+    def _hover_bounds_for_point(
+        self,
+        point: tuple[int, int],
+        hwnd: int | None,
+        *,
+        control_bounds: tuple[int, int, int, int] | None = None,
+    ) -> tuple[int, int, int, int] | None:
+        x, y = point
+        if control_bounds is not None:
+            left, top, right, bottom = control_bounds
+            if right > left and bottom > top and left <= x < right and top <= y < bottom:
+                return control_bounds
+        if hwnd is not None:
+            rect = self._win32_window_rect(hwnd)
+            if rect is not None:
+                left, top, right, bottom = rect
+                if right > left and bottom > top and left <= x < right and top <= y < bottom:
+                    return rect
+            target_pid = self._window_process_id(hwnd)
+            if target_pid is not None:
+                for _popup_hwnd, popup_rect in self._enumerate_visible_owned_popups(hwnd, target_pid, None):
+                    p_left, p_top, p_right, p_bottom = popup_rect
+                    if p_right > p_left and p_bottom > p_top and p_left <= x < p_right and p_top <= y < p_bottom:
+                        return popup_rect
+                for menu_hwnd in self._enumerate_visible_system_menu_handles(hwnd, target_pid):
+                    menu_rect = self._win32_window_rect(menu_hwnd)
+                    if menu_rect is None:
+                        continue
+                    m_left, m_top, m_right, m_bottom = menu_rect
+                    if m_right > m_left and m_bottom > m_top and m_left <= x < m_right and m_top <= y < m_bottom:
+                        return menu_rect
+        return None
+
+    def _hover_approach_point(
+        self,
+        point: tuple[int, int],
+        hwnd: int | None,
+        *,
+        control_bounds: tuple[int, int, int, int] | None = None,
+    ) -> tuple[int, int] | None:
+        bounds = self._hover_bounds_for_point(point, hwnd, control_bounds=control_bounds)
+        if bounds is None:
+            return None
+        left, top, right, bottom = bounds
+        x, y = point
+        for offset in range(_HOVER_APPROACH_OFFSET_PX, 0, -1):
+            for cand_x, cand_y in ((x - offset, y), (x + offset, y), (x, y - offset), (x, y + offset)):
+                if left <= cand_x < right and top <= cand_y < bottom and (cand_x, cand_y) != point:
+                    return (cand_x, cand_y)
+        return None
 
     def _validated_pointer_point(self, x: int, y: int, hwnd: int | None) -> tuple[int, int]:
         if not self._has_window_target():
@@ -2630,15 +2716,39 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 return self._visible_control_from_locator(menu_window, locator, exact_control_titles=True)
         raise self._control_lookup_error(kwargs)
 
+    @staticmethod
+    def _extract_positive_rect_bounds(raw_rect: Any) -> tuple[int, int, int, int] | None:
+        if raw_rect is None or not all(hasattr(raw_rect, attr) for attr in ("left", "top", "right", "bottom")):
+            return None
+        try:
+            left, top, right, bottom = int(raw_rect.left), int(raw_rect.top), int(raw_rect.right), int(raw_rect.bottom)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if right <= left or bottom <= top:
+            return None
+        return (left, top, right, bottom)
+
     def _resolve_pointer_coords(self, params: Any, hwnd: int | None, *, validate_center: bool) -> tuple[tuple[int, int], bool]:
+        point, retried, _bounds = self._resolve_pointer_coords_with_bounds(params, hwnd, validate_center=validate_center)
+        return point, retried
+
+    def _resolve_pointer_coords_with_bounds(
+        self,
+        params: Any,
+        hwnd: int | None,
+        *,
+        validate_center: bool,
+    ) -> tuple[tuple[int, int], bool, tuple[int, int, int, int] | None]:
         if "_control" in self.__dict__:
             control = self._control(params)
             anchor = getattr(params, "anchor", None)
             if anchor is not None:
-                return self._anchored_control_point(control, anchor, hwnd), False
-            return self._control_center(control), False
+                point, bounds = self._anchored_control_point_with_bounds(control, anchor, hwnd)
+            else:
+                point, bounds = self._control_center_with_bounds(control)
+            return point, False, bounds
         data = params.model_dump(mode="python", exclude_none=True)
-        return self._resolve_locator_point(
+        return self._resolve_locator_point_with_bounds(
             data["locator"],
             anchor=getattr(params, "anchor", None),
             hwnd=hwnd,
@@ -2653,6 +2763,22 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         hwnd: int | None,
         validate_center: bool,
     ) -> tuple[tuple[int, int], bool]:
+        point, retried, _bounds = self._resolve_locator_point_with_bounds(
+            locator,
+            anchor=anchor,
+            hwnd=hwnd,
+            validate_center=validate_center,
+        )
+        return point, retried
+
+    def _resolve_locator_point_with_bounds(
+        self,
+        locator: dict[str, Any],
+        *,
+        anchor: WindowsAnchor | None,
+        hwnd: int | None,
+        validate_center: bool,
+    ) -> tuple[tuple[int, int], bool, tuple[int, int, int, int] | None]:
         lookup_deadline = time.monotonic() + _LOCATOR_LOOKUP_TIMEOUT_SECONDS
         geom_deadline: float | None = None
         geom_attempts = 0
@@ -2667,9 +2793,9 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             retried = retried or control_retried
             try:
                 if anchor is not None:
-                    point = self._anchored_control_point(control, anchor, hwnd)
+                    point, bounds = self._anchored_control_point_with_bounds(control, anchor, hwnd)
                 else:
-                    point = self._control_center(control, require_positive_area=validate_center)
+                    point, bounds = self._control_center_with_bounds(control, require_positive_area=validate_center)
             except Exception as exc:
                 if not _is_transient_uia_com_error(exc):
                     raise
@@ -2690,7 +2816,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                         left, top, right, bottom = rect
                         if right > left and bottom > top and not (left <= point[0] < right and top <= point[1] < bottom) and not self._point_in_authorized_popup(point[0], point[1], hwnd):
                             raise LookupError(f"Windows pointer coordinate ({point[0]}, {point[1]}) is outside the bound window bounds ({left}, {top}, {right}, {bottom}).")
-                return point, retried
+                return point, retried, bounds
 
     def _visible_control_from_locator(self, scope: Any, locator: dict[str, Any], *, exact_control_titles: bool = False) -> Any:
         parent_kwargs = self._parent_locator_kwargs(locator)

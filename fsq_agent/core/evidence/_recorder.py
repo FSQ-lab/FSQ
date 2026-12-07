@@ -500,11 +500,20 @@ def _bundle(bundle_id, run_id, events, steps, planned, sequence, metadata, *, in
             continue
         policy = result.metadata.get("evidence_policy") or {}
         entered_invoke = any(item.phase in {"invoke", "settle", "finalize"} for item in result.phase_reports)
-        prepare_aborted = any(item.phase == "prepare" and item.status != "passed" for item in result.phase_reports) and not entered_invoke
+        prepare_phases = [item for item in result.phase_reports if item.phase == "prepare"]
+        prepare_aborted = any(item.status != "passed" for item in prepare_phases) and not entered_invoke
+        prepare_pre_capture_aborted = (
+            prepare_aborted
+            and (result.failure_category == "configuration_error" or any(item.failure_category == "configuration_error" for item in prepare_phases))
+            and not result.evidence_errors
+            and not any(ref.availability == "failed" for item in prepare_phases for ref in item.artifact_refs)
+        )
         for phase, requested in (("prepare", policy.get("capture_before")), ("finalize", policy.get("capture_after"))):
             if not requested:
                 continue
             if phase == "finalize" and prepare_aborted:
+                continue
+            if phase == "prepare" and prepare_pre_capture_aborted:
                 continue
             captures = [ref for item in result.phase_reports if item.phase == phase for ref in item.artifact_refs]
             for kind in policy.get("artifact_kinds", []):

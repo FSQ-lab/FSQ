@@ -684,6 +684,125 @@ def test_sitecustomize_source_guards_comtypes_and_uses_shared_mount_constants() 
     compile(bootstrap, "guest_bootstrap.py", "exec")
 
 
+def test_guest_bootstrap_enables_file_extensions_before_running_guest_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import runpy
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from fsq_agent.adapters.cli._windows_sandbox import _render_guest_bootstrap_source
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    snapshot_dir = tmp_path / "snapshot"
+    snapshot_dir.mkdir()
+    (out_dir / "command.json").write_text(
+        json.dumps({"cwd": str(tmp_path), "cli_args": ["--version"], "sandbox_reused": False}),
+        encoding="utf-8",
+    )
+    (out_dir / "_run_job.py").write_text("", encoding="utf-8")
+
+    events: list[tuple[object, ...]] = []
+
+    class _FakeKey:
+        def __enter__(self) -> object:
+            return "fake-key-handle"
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    fake_winreg = SimpleNamespace(
+        HKEY_CURRENT_USER="HKCU",
+        KEY_SET_VALUE=0x0002,
+        REG_DWORD=4,
+        CreateKeyEx=lambda root, sub_key, reserved, access: (events.append(("create", root, sub_key, reserved, access)), _FakeKey())[1],
+        SetValueEx=lambda key, name, reserved, reg_type, value: events.append(("set", key, name, reserved, reg_type, value)),
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+
+    def _fake_run_guest_command(cmd: list[str], **kwargs: object) -> int:
+        events.append(("run_guest_command", cmd))
+        return 0
+
+    fake_helpers = {
+        "isolated_guest_user_config": lambda _root: nullcontext(),
+        "run_guest_command": _fake_run_guest_command,
+    }
+
+    bootstrap_path = out_dir / "guest_bootstrap.py"
+    bootstrap_path.write_text(
+        _render_guest_bootstrap_source(guest_out_dir=str(out_dir), guest_snapshot=str(snapshot_dir)),
+        encoding="utf-8",
+    )
+    namespace = runpy.run_path(str(bootstrap_path))
+    main_fn = namespace["main"]
+    main_fn.__globals__["run_path"] = lambda _path: fake_helpers
+    main_fn.__globals__["GUEST_FSQ"] = tmp_path / "guest_fsq"
+
+    rc = main_fn()
+    assert rc == 0
+    assert events[0] == (
+        "create",
+        "HKCU",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+        0,
+        0x0002,
+    )
+    assert events[1] == ("set", "fake-key-handle", "HideFileExt", 0, 4, 0)
+    assert events[2][0] == "run_guest_command"
+
+
+def test_guest_bootstrap_file_extensions_failure_is_best_effort(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import runpy
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from fsq_agent.adapters.cli._windows_sandbox import _render_guest_bootstrap_source
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    snapshot_dir = tmp_path / "snapshot"
+    snapshot_dir.mkdir()
+    (out_dir / "command.json").write_text(
+        json.dumps({"cwd": str(tmp_path), "cli_args": ["--version"], "sandbox_reused": False}),
+        encoding="utf-8",
+    )
+    (out_dir / "_run_job.py").write_text("", encoding="utf-8")
+
+    def _raise_os_error(*_args: object) -> None:
+        raise OSError("registry unavailable")
+
+    fake_winreg = SimpleNamespace(
+        HKEY_CURRENT_USER="HKCU",
+        KEY_SET_VALUE=0x0002,
+        REG_DWORD=4,
+        CreateKeyEx=_raise_os_error,
+        SetValueEx=_raise_os_error,
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+
+    ran: list[bool] = []
+    fake_helpers = {
+        "isolated_guest_user_config": lambda _root: nullcontext(),
+        "run_guest_command": lambda _cmd, **_kwargs: (ran.append(True), 0)[1],
+    }
+
+    bootstrap_path = out_dir / "guest_bootstrap.py"
+    bootstrap_path.write_text(
+        _render_guest_bootstrap_source(guest_out_dir=str(out_dir), guest_snapshot=str(snapshot_dir)),
+        encoding="utf-8",
+    )
+    namespace = runpy.run_path(str(bootstrap_path))
+    main_fn = namespace["main"]
+    main_fn.__globals__["run_path"] = lambda _path: fake_helpers
+    main_fn.__globals__["GUEST_FSQ"] = tmp_path / "guest_fsq"
+
+    rc = main_fn()
+    assert rc == 0
+    assert ran == [True]
+
+
 def test_stage_runtime_dlls_uses_fallback_dirs_and_includes_pywin32_and_optional_dlls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from fsq_agent.adapters.cli._windows_sandbox import _stage_sandbox_files
 

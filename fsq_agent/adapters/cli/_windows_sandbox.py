@@ -384,6 +384,21 @@ def _sync_user_config() -> None:
                 shutil.copy2(item, dst_auth / item.name)
 
 
+def _enable_file_extensions() -> None:
+    try:
+        import winreg
+
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.SetValueEx(key, "HideFileExt", 0, winreg.REG_DWORD, 0)
+    except (ImportError, OSError):
+        pass
+
+
 def main() -> int:
     spec = json.loads((OUT_DIR / "command.json").read_text(encoding="utf-8"))
     reused = spec.get("sandbox_reused")
@@ -403,6 +418,7 @@ def main() -> int:
     stderr_path = OUT_DIR / "guest_stderr.log"
     with helpers["isolated_guest_user_config"](GUEST_FSQ):
         _sync_user_config()
+        _enable_file_extensions()
         with stdout_path.open("w", encoding="utf-8", buffering=1) as out_stream, stderr_path.open("w", encoding="utf-8", buffering=1) as err_stream:
             rc = helpers["run_guest_command"](cmd, cwd=spec["cwd"], stdout=out_stream, stderr=err_stream, cancel_file=cancel_file)
     (OUT_DIR / "cleanup.marker").touch()

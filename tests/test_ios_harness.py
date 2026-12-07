@@ -684,6 +684,47 @@ def test_ios_actions_touch_scroll_swipe_keyboard_alert_and_coordinate_scaling() 
     assert driver.stop_app(IOSStopAppParams()) == {"status": "passed", "output": {"bundle_id": "com.apple.Preferences", "terminated": True}}
 
 
+@pytest.mark.parametrize("action, sdk_method", [("tapOn", "click"), ("doubleTapOn", "double_click"), ("longPressOn", "long_click")])
+@pytest.mark.parametrize("mode", ["anchored", "null", "omitted", "invalid_anchor", "sdk_rejection"])
+def test_ios_element_gesture_dispatches_anchor_without_retry(monkeypatch, action: str, sdk_method: str, mode: str) -> None:
+    session = FakeSession()
+    element = session.default_element
+    params: dict[str, object] = {"locator": {"accessibility_id": "btn_general"}}
+    if mode != "omitted":
+        params["anchor"] = None if mode == "null" else {"x": -0.1 if mode == "invalid_anchor" else 0.0, "y": 0.75}
+    if action == "longPressOn":
+        params["duration_ms"] = 1200
+    rejection = TargetError("invalid_argument", "Resolved point is outside the display")
+    rejection.request_state = "not_sent"
+    gesture = Mock(side_effect=rejection if mode == "sdk_rejection" else None)
+    monkeypatch.setattr(element, sdk_method, gesture)
+    driver = AppiumConnectIOSDriver(session=session)
+    try:
+        result = IOSHarness(driver).invoke_action(
+            ExecutableStep(step_id="touch", kind="action", action_name=action, params=params),
+            HarnessContext(platform="ios"),
+        )
+        assert session.device.calls == []
+        if mode == "invalid_anchor":
+            assert result.failure_category == "configuration_error"
+            gesture.assert_not_called()
+            assert element.calls == []
+        else:
+            if mode == "sdk_rejection":
+                assert result.status == "failed"
+                assert result.metadata["request_state"] == "not_sent"
+            else:
+                assert result.status == "passed"
+            gesture.assert_called_once()
+            sdk_params = gesture.call_args.kwargs
+            ratios = {key: value for key, value in sdk_params.items() if key in {"x_ratio", "y_ratio"}}
+            assert ratios == ({"x_ratio": 0.0, "y_ratio": 0.75} if mode in {"anchored", "sdk_rejection"} else {})
+            if action == "longPressOn":
+                assert sdk_params["duration_ms"] == 1200
+    finally:
+        driver.close()
+
+
 def test_ios_input_text_rejects_non_editable_and_falls_back_to_mobile_keys_without_echoing_secret() -> None:
     session = FakeSession()
     driver = AppiumConnectIOSDriver(bundle_id="com.apple.Preferences", session=session)

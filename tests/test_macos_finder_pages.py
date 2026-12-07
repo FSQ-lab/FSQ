@@ -49,6 +49,7 @@ class _FinderAX:
             (8, "AXTitle"): "Another item",
         }
         self.hits = {1: 7, 99: 7}
+        self.point = CENTER
         self.recheck_app_hit = None
         self.changed_pids = iter((42, 42))
         self.true = True
@@ -77,7 +78,7 @@ class _FinderAX:
         return (-25205, None) if value is None else (0, value)
 
     def hit(self, ref, x, y, pointer):
-        assert (x, y) == CENTER
+        assert (x, y) == self.point
         was_called = "app_hit" in self.events
         self.events.append("system_hit" if ref == 99 else "app_hit")
         result = self.recheck_app_hit if ref == 1 and was_called and self.recheck_app_hit is not None else self.hits[ref]
@@ -118,7 +119,7 @@ def finder(monkeypatch):
         return SimpleNamespace(width=state.width, height=958)
 
     def click_at(x, y, **kwargs):
-        assert (x, y) == CENTER
+        assert (x, y) == ax.point
         assert kwargs["button"] == "left"
         assert kwargs["double"] is False
         assert kwargs["control"].timeout_seconds > 0
@@ -154,6 +155,19 @@ def test_search_suggestion_final_proof_then_exactly_one_device_click(finder):
     assert driver.click_on(_suggestion_params())["status"] == "passed"
     assert events[-7:] == ["display", "foreground", "app_hit", "system_hit", "app_hit", "foreground", "device_click"]
     assert events.count("device_click") == 1
+    assert "wda_click" not in events
+
+
+@pytest.mark.parametrize("wrong_hit", [False, True])
+def test_search_suggestion_anchor_checks_and_dispatches_only_the_requested_point(finder, wrong_hit):
+    driver, ax, _, events = finder
+    ax.point = (1087, 373)
+    if wrong_hit:
+        ax.hits[99] = 8
+    params = MacOSClickOnParams(locator={"title": TITLE, "controlType": "XCUIElementTypeMenuItem"}, anchor={"x": 1, "y": 0})
+    result = driver.click_on(params)
+    assert result["status"] == ("failed" if wrong_hit else "passed"), result
+    assert events.count("device_click") == int(not wrong_hit)
     assert "wda_click" not in events
 
 

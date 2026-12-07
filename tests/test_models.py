@@ -671,6 +671,62 @@ def test_relative_anchor_shared_and_windows_alias_and_web_params() -> None:
     assert "anchor" in models.WebHoverOnParams.model_json_schema()["properties"]
 
 
+@pytest.mark.parametrize(
+    "model", [models.AndroidTapOnParams, models.AndroidDoubleTapOnParams, models.AndroidLongPressOnParams, models.IOSTapOnParams, models.IOSDoubleTapOnParams, models.IOSLongPressOnParams]
+)
+def test_mobile_anchor_requires_element_and_two_strict_ratios(model) -> None:
+    assert model.model_validate({"target": "Canvas", "anchor": {"x": 0, "y": 1}}).anchor == models.RelativeAnchor(x=0, y=1)
+    assert model.model_validate({"target": "Canvas", "anchor": None}).anchor is None
+    for payload in ({"anchor": {"x": 0, "y": 1}}, {"target": "Canvas", "anchor": {"x": 0}}, {"target": "Canvas", "anchor": {"x": True, "y": 0.5}}, {"target": "Canvas", "point": {"x": 1, "y": 2}}):
+        with pytest.raises(ValidationError):
+            model.model_validate(payload)
+
+
+@pytest.mark.parametrize("model", [models.AndroidTapAtParams, models.IOSTapAtParams])
+def test_mobile_tap_at_rejects_anchor(model) -> None:
+    with pytest.raises(ValidationError):
+        model.model_validate({"point": {"x": 1, "y": 2}, "anchor": {"x": 0, "y": 1}})
+
+
+@pytest.mark.parametrize(
+    ("model", "extra"),
+    [
+        (models.MacOSClickOnParams, {}),
+        (models.MacOSDoubleClickOnParams, {}),
+        (models.MacOSRightClickOnParams, {}),
+        (models.MacOSHoverOnParams, {}),
+        (models.MacOSScrollOnParams, {"delta_y": 120}),
+        (models.MacOSDragEndpoint, {}),
+        (models.MacOSDragDestination, {}),
+    ],
+)
+def test_macos_anchor_accepts_only_element_targets(model, extra) -> None:
+    anchor = {"x": 1.0, "y": 0.0}
+    for element in ({"target": "Canvas"}, {"locator": {"role": "AXGroup"}}):
+        assert model.model_validate({**extra, **element, "anchor": anchor}).anchor == models.RelativeAnchor(**anchor)
+    point = {"x": 10, "y": 20}
+    for invalid in ({}, {"locator": {}}, {"target": "Canvas", "point": point}, {"locator": {"point": point}}):
+        with pytest.raises(ValidationError):
+            model.model_validate({**extra, **invalid, "anchor": anchor})
+
+
+def test_macos_drag_offset_is_a_distinct_nonzero_destination_mode() -> None:
+    params = models.MacOSDragToParams.model_validate({"source": {"locator": {"point": {"x": -2, "y": 3}}}, "destination": {"offset": {"x": -5}}})
+    assert params.destination.offset == models.MacOSOffset(x=-5, y=0)
+    for invalid in (
+        {},
+        {"offset": {}},
+        {"offset": {"y": 0}},
+        {"offset": {"x": True}},
+        {"offset": {"x": 1}, "point": {"x": 3, "y": 4}},
+        {"offset": {"x": 1}, "locator": {}},
+        {"offset": {"x": 1}, "target": "Canvas"},
+        {"offset": {"x": 1}, "anchor": {"x": 0.5, "y": 0.5}},
+    ):
+        with pytest.raises(ValidationError):
+            models.MacOSDragToParams.model_validate({"source": {"target": "Canvas"}, "destination": invalid})
+
+
 def test_assertion_budget_default_timeout_is_60_seconds() -> None:
     assert models.AssertionBudget().timeout_seconds == 60.0
     assert models.AIVisualInspectionRequest.model_fields["timeout_seconds"].default == 60.0

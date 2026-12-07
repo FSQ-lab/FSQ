@@ -346,7 +346,7 @@ def desktop(monkeypatch):
     calls = []
     hit_checks = []
     foreground_checks = []
-    state = SimpleNamespace(pid=42, pre_dispatch_pid=None, post_dispatch_pid=None, hit=True, focus=True)
+    state = SimpleNamespace(pid=42, pre_dispatch_pid=None, post_dispatch_pid=None, hit=True, focus=True, display_size=(1000, 1000))
     bundle = "com.apple.iWork.Keynote"
 
     class Desktop:
@@ -382,12 +382,18 @@ def desktop(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("Logical target input must not use the WDA host")
 
+    def display_size(*, control):
+        if state.display_size is None:
+            raise automation.InvalidRequestError("invalid_argument", "0" * 32, "not_sent")
+        return SimpleNamespace(width=state.display_size[0], height=state.display_size[1])
+
     monkeypatch.setattr(automation, "NativeMacOSDesktop", Desktop, raising=False)
     monkeypatch.setattr(appium, "_frontmost_pid", foreground)
     monkeypatch.setattr(appium, "_verify_ax_point_hit", hit)
     monkeypatch.setattr(appium, "_focused_ax_handle", focus)
     monkeypatch.setattr(appium, "_verify_ax_focus", lambda *args, **kwargs: state.focus)
-    driver = AppiumConnectMacOSDriver(bundle_id=bundle, app_path="/Applications/Keynote.app", session=SimpleNamespace(device=object(), observe_tree=unexpected, element=unexpected))
+    device = SimpleNamespace(display_size=display_size)
+    driver = AppiumConnectMacOSDriver(bundle_id=bundle, app_path="/Applications/Keynote.app", session=SimpleNamespace(device=device, observe_tree=unexpected, element=unexpected))
     driver._wda_host_bundle_id = "com.apple.finder"
     return driver, calls, hit_checks, foreground_checks, state
 
@@ -444,6 +450,47 @@ def test_native_foreign_drag_destination_rejects_entire_gesture(desktop):
     driver, calls, _, _, _ = desktop
     result = driver.drag_to(MacOSDragToParams(source={"point": {"x": 5, "y": 7}}, destination={"point": {"x": 999, "y": 999}}))
     assert result["status"] == "failed"
+    assert not calls
+
+
+@pytest.mark.parametrize(("width", "dx", "passed"), [(1, 2, True), (0, 2, False), (1, 994, False)])
+def test_native_drag_anchor_and_offset_require_independent_live_hits(monkeypatch, desktop, width, dx, passed):
+    driver, calls, hits, _, _ = desktop
+    handle = object()
+    bounds = SimpleNamespace(state="value", value=SimpleNamespace(x=5, y=998, width=width, height=2))
+    node = SimpleNamespace(visibility="partially_visible", bounds=bounds, handle=handle)
+    element = appium._NativeAXElement(driver, node, bundle_id="com.apple.iWork.Keynote")
+    monkeypatch.setattr(driver, "_resolve_element_or_none", lambda _: element)
+    result = driver.drag_to(MacOSDragToParams(source={"target": "Canvas", "anchor": {"x": 1, "y": 1}}, destination={"offset": {"x": dx}}))
+    if passed:
+        assert result["status"] == "passed", result
+        assert [(name, args) for name, args, _ in calls] == [("drag_between", (5, 999, 7, 999))]
+        assert (handle, 42, 5, 999) in hits
+        assert (None, 42, 7, 999) in hits
+    else:
+        assert result["status"] == "failed", result
+        assert not calls
+
+
+@pytest.mark.parametrize("display_size", [None, (6, 100)])
+@pytest.mark.parametrize("method", ["click_on", "drag_to"])
+def test_native_relative_pointer_refuses_unproven_display_even_when_ax_hits_match(monkeypatch, desktop, method, display_size):
+    driver, calls, hits, _, state = desktop
+    state.display_size = display_size
+    handle = object()
+    bounds = SimpleNamespace(state="value", value=SimpleNamespace(x=5, y=7, width=5, height=1))
+    node = SimpleNamespace(visibility="partially_visible", bounds=bounds, handle=handle)
+    element = appium._NativeAXElement(driver, node, bundle_id="com.apple.iWork.Keynote")
+    monkeypatch.setattr(driver, "_resolve_element_or_none", lambda _: element)
+    if method == "click_on":
+        result = driver.click_on(MacOSClickOnParams(target="Canvas", anchor={"x": 1, "y": 0}))
+        assert (handle, 42, 9, 7) in hits
+    else:
+        result = driver.drag_to(MacOSDragToParams(source={"point": {"x": 5, "y": 7}}, destination={"offset": {"x": 4}}))
+        assert (None, 42, 5, 7) in hits
+        assert (None, 42, 9, 7) in hits
+    assert result["status"] == "failed", result
+    assert result["metadata"]["request_state"] == "not_sent"
     assert not calls
 
 

@@ -15,6 +15,7 @@ from pathlib import Path
 from socketserver import TCPServer
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 from xml.etree import ElementTree
 
 import pytest
@@ -783,6 +784,42 @@ def test_business_failure_is_not_replayed_or_followed_by_an_fsq_reconnect(androi
         assert result["failure_category"] == "action_error"
         assert result["metadata"]["request_state"] == request_state
         assert session.calls == [("back",)]
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize("method, sdk_method", [("tap_on", "click"), ("double_tap_on", "double_click"), ("long_press_on", "long_click")])
+@pytest.mark.parametrize("mode", ["anchored", "null", "omitted", "invalid_anchor", "sdk_rejection"])
+def test_android_element_gesture_dispatches_anchor_without_retry(monkeypatch, method: str, sdk_method: str, mode: str) -> None:
+    session = FakeSession()
+    params: dict[str, object] = {"locator": {"accessibilityId": "Menu"}}
+    if mode != "omitted":
+        params["anchor"] = None if mode == "null" else {"x": -0.1 if mode == "invalid_anchor" else 0.0, "y": 0.75}
+    expected_locator = ("element", "accessibility id", "Menu", False)
+    rejection = CommandError("invalid_argument", "Resolved point is outside the display")
+    rejection.request_state = "not_sent"
+    gesture = Mock(side_effect=rejection if mode == "sdk_rejection" else None)
+    monkeypatch.setattr(FakeElement, sdk_method, gesture, raising=sdk_method != "double_click")
+    driver = AppiumConnectAndroidDriver(app_id="com.example.app", session=session)
+    try:
+        result = getattr(driver, method)(params)
+        if mode == "invalid_anchor":
+            assert result["failure_category"] == "configuration_error"
+            gesture.assert_not_called()
+            assert session.calls == []
+        else:
+            assert session.calls == [expected_locator]
+            if mode == "sdk_rejection":
+                assert result["status"] == "failed"
+                assert result["metadata"]["request_state"] == "not_sent"
+            else:
+                assert result["status"] == "passed"
+            gesture.assert_called_once()
+            sdk_params = gesture.call_args.kwargs
+            ratios = {key: value for key, value in sdk_params.items() if key in {"x_ratio", "y_ratio"}}
+            assert ratios == ({"x_ratio": 0.0, "y_ratio": 0.75} if mode in {"anchored", "sdk_rejection"} else {})
+            if method == "long_press_on":
+                assert sdk_params["duration_ms"] == 1000
     finally:
         driver.close()
 

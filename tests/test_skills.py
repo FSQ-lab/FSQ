@@ -212,3 +212,43 @@ def test_all_skills_align_with_issue_124_recording_guard() -> None:
     assert "automatic Case recording" in loaded["ios-harness"]
     assert "internal Strict/Replay recording only" not in loaded["android-harness"]
     assert "belongs strictly to offline Strict/Replay" not in loaded["ios-harness"]
+
+
+def test_loaded_shared_skill_prefers_recordable_pointer_targets() -> None:
+    root = Path(__file__).resolve().parents[1] / "fsq_agent" / "resources" / "skills"
+    [bundle] = SkillLoader(root).load([SkillConfig(name="automation-basics", path=Path("automation-basics.md"), required=True)])
+    pointer_rule = next(line for line in bundle.instructions.splitlines() if "recording.absolute_coordinates_unsupported" in line)
+
+    assert all(platform in pointer_rule for platform in ("Android", "iOS", "macOS", "Windows", "Web"))
+    assert pointer_rule.index("unique structural `locator`") < pointer_rule.index("normalized `anchor`") < pointer_rule.index("explicit current `point`")
+    assert "0.0..1.0" in pointer_rule
+    assert "remain recordable" in pointer_rule
+
+
+@pytest.mark.parametrize("platform", ["android", "ios"])
+def test_loaded_mobile_skill_distinguishes_anchored_taps_from_absolute_taps(platform: str) -> None:
+    root = Path(__file__).resolve().parents[1] / "fsq_agent" / "resources" / "skills"
+    name = f"{platform}-harness"
+    [bundle] = SkillLoader(root).load([SkillConfig(name=name, path=Path(f"{name}.md"), required=True)])
+    touch_rule = next(line for line in bundle.instructions.splitlines() if "`doubleTapOn`" in line)
+
+    assert all(alias in touch_rule for alias in ("`tapOn`", "`longPressOn`"))
+    assert "normalized `anchor`" in touch_rule
+    point_rule = next(line for line in bundle.instructions.splitlines() if "`tapAt`" in line)
+    assert "not a locator or anchor" in point_rule
+    if platform == "android":
+        assert "not two separate `tap_on` calls" in touch_rule
+        budget_rule = next(line for line in bundle.instructions.splitlines() if "receipt activates write-quota" in line)
+        assert "`double_tap_on`" in budget_rule
+    else:
+        assert "logical points" in point_rule
+
+
+def test_loaded_macos_skill_distinguishes_drag_endpoint_modes() -> None:
+    root = Path(__file__).resolve().parents[1] / "fsq_agent" / "resources" / "skills"
+    [bundle] = SkillLoader(root).load([SkillConfig(name="macos-harness", path=Path("macos-harness.md"), required=True)])
+    drag_rule = next(line for line in bundle.instructions.splitlines() if "`destination.offset`" in line)
+
+    assert "Each element endpoint may have its own `anchor`" in drag_rule
+    assert "from the resolved source position (including its anchor" in drag_rule
+    assert "cannot be combined with a destination `target`, `locator`, `anchor`, or `point`" in drag_rule

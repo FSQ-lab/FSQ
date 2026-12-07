@@ -55,6 +55,7 @@ Android command block:
 | `killApp` | `kill_app` | `{}` |
 | `pressKey: {key: Enter}` | `press_key` | `{"key": "Enter"}` |
 | `tapOn: {target: Login}` | `tap_on` | `{"target": "Login"}` |
+| `doubleTapOn: {target: Photo, anchor: {x: 0.25, y: 0.5}}` | `double_tap_on` | validated `AndroidDoubleTapOnParams` dump preserving `anchor` |
 | `inputText: {text: bing.com, ...}` | `input_text` | validated `AndroidInputTextParams` dump |
 | `assertVisible: {...}` | `assert_visible` | validated `AndroidAssertVisibleParams` dump |
 | `assertNotVisible: {...}` | `assert_not_visible` | validated `AndroidAssertNotVisibleParams` dump |
@@ -98,6 +99,7 @@ macOS command block:
 | `hoverOn: {target: Menu}` | `hover_on` | validated `MacOSHoverOnParams` dump |
 | `scrollOn: {target: Results, delta_y: -120.0}` | `scroll_on` | validated `MacOSScrollOnParams` dump |
 | `dragTo: {source: {target: File}, destination: {target: Folder}}` | `drag_to` | validated `MacOSDragToParams` dump |
+| `dragTo: {source: {target: File, anchor: {x: 0.75, y: 0.5}}, destination: {offset: {x: 40}}}` | `drag_to` | validated `MacOSDragToParams` dump preserving `source.anchor` and `destination.offset` |
 | `takeScreenshot: {}` | `take_screenshot` | validated `MacOSTakeScreenshotParams` dump |
 | `uiSnapshot: {}` | `ui_snapshot` | validated `MacOSUiSnapshotParams` dump |
 | `inspectElement: {target: Title, attributes: [label, value]}` | `inspect_element` | validated `MacOSInspectElementParams` dump |
@@ -176,6 +178,7 @@ Invalid FSQ YAML raises `ConfigurationError` with the failing path. Unsupported 
 - FSQ commands are deterministic ordered input for the strict-core execution path when converted by `FsqExecutableStepAdapter`. Generated recorded cases may include strict replay refs and pure wait commands, but those are still deterministic authored input by the time strict execution begins.
 - FSQ lifecycle hooks are deterministic metadata around Case execution, not commands in `case.commands`. FSQ validates hook syntax and preserves order; Execution coordinates owning modules so FSQ stays independent of path resolution, shell execution, harnesses, evidence, and reports.
 - Deterministic command payload normalization uses the platform-selected capability registry snapshot. Authored command payloads use the same object field names as the capability parameter models, including `textType` on text-entry commands, which keeps case parsing, case generation, harness dispatch, and SDK schemas aligned to one payload contract while preserving authored names in metadata. Missing `textType` is interpreted as `literal` for YAML compatibility.
+- Strict Case parsing and replay preserve validated relative `anchor` payloads on macOS, Android, and iOS and `destination.offset` on macOS, without rewriting them into absolute coordinates. The active Android or iOS registry resolves `doubleTapOn` to that platform's `double_tap_on` capability. Relative payloads remain eligible for automatic recording under the existing absolute-coordinate guard.
 - Capability decorators and platform action catalogs are declaration-time inputs only. FSQ parsing consumes resolved `CapabilityDefinition` data from the registry snapshot and must not inspect decorated functions or platform catalog objects directly.
 - `waitMs` is a generated strict replay alias for the inherited `wait_ms` CommonTool capability. It is validated by `WaitMsParams`, converted into an `ExecutableStep(action_name="wait_ms")`, and later handled by `StepRunner` through the normal registry path without invoking Android gesture or Web page actions.
 - `assertWithAI` is parsed and validated like any other authored assertion command. This module does not evaluate AI assertions, build provider-backed evaluators, capture screenshots, or decide assertion verdicts.

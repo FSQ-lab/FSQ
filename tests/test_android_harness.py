@@ -15,6 +15,7 @@ from fsq_agent.models import (
     AndroidAssertStateParams,
     AndroidAssertVisibleParams,
     AndroidAssertWithAIParams,
+    AndroidDoubleTapOnParams,
     AndroidInputTextParams,
     AndroidKillAppParams,
     AndroidLaunchAppParams,
@@ -61,6 +62,10 @@ class FakeAndroidDriver(AIAssertionBackendToolMixin):
     @_android_driver_tool("tapOn", description="Test Android capability tap_on")
     def tap_on(self, params: AndroidTapOnParams) -> dict[str, object]:
         return self._record("tap_on", params)
+
+    @_android_driver_tool("doubleTapOn", description="Test Android capability double_tap_on")
+    def double_tap_on(self, params: AndroidDoubleTapOnParams) -> dict[str, object]:
+        return self._record("double_tap_on", params)
 
     @_android_driver_tool("tapAt", description="Test Android capability tap_at")
     def tap_at(self, params: AndroidTapAtParams) -> dict[str, object]:
@@ -134,6 +139,7 @@ def test_android_harness_dispatches_fsq_action_names_to_driver() -> None:
         ("launchApp", {}, "launch_app"),
         ("killApp", {}, "kill_app"),
         ("tapOn", {"target": "Menu"}, "tap_on"),
+        ("doubleTapOn", {"locator": {"accessibilityId": "Menu"}, "anchor": {"x": 0.0, "y": 0.75}}, "double_tap_on"),
         ("tapAt", {"point": {"x": 100, "y": 200}}, "tap_at"),
         ("assertVisible", {"target": "Menu"}, "assert_visible"),
         ("inputText", {"text": "bing.com", "textType": "literal", "target": "Search box"}, "input_text"),
@@ -279,11 +285,11 @@ def test_android_harness_returns_failed_result_for_unsupported_action() -> None:
     driver = FakeAndroidDriver()
     harness = AndroidHarness(driver=driver)
 
-    result = harness.invoke_action(_step("doubleTapOn", {"target": "Menu"}), harness.get_context())
+    result = harness.invoke_action(_step("dragTo", {"target": "Menu"}), harness.get_context())
 
     assert result.status == "failed"
     assert result.failure_category == "configuration_error"
-    assert result.error_message == "Unsupported Android action: doubleTapOn"
+    assert result.error_message == "Unsupported Android action: dragTo"
     assert driver.calls == [("context", None)]
 
 

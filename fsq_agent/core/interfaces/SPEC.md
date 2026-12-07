@@ -19,6 +19,7 @@ The package exports the approved protocols and factories used across module boun
 - `HarnessInterface`, `DriverObservationInterface`, and `AIAssertionEvaluatorProtocol`.
 - `HarnessInterface.close() -> None`, `DriverObservationInterface.close() -> None`, and `AIAssertionEvaluatorProtocol.close() -> None` release resources owned by the instance without executing a recordable capability. Closing is synchronous, idempotent after successful disposal, and does not initialize resources that have never been opened. Concrete platform protocols inherit the Driver disposal contract; borrowed-resource wrappers retain ownership of the resources they borrow.
 - `AndroidDriverInterface`, `WebDriverInterface`, `WindowsDriverInterface`, `MacOSDriverInterface`, and `IOSDriverInterface`.
+- `AndroidDriverInterface.double_tap_on(params: AndroidDoubleTapOnParams) -> dict[str, object]` exposes element double tap through the Android driver protocol with the Models-owned optional relative anchor.
 - `CapabilityRegistryInterface`, `RuntimeSecretResolver`, `CancellationCheck`, and `EvidenceSink`; existing event/result/bundle methods remain supported.
 - `EvidenceJournalSink`: synchronous durable acknowledgement of incremental step, phase, action-result, artifact-outcome, and completion facts using Models values. Failure cannot be represented as successful acknowledgement; Core Evidence owns persistence and recovery.
 - `DriverFactory` and `HarnessFactory` as stable composition boundaries with private selection implementations.

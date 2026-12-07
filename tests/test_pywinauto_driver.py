@@ -203,7 +203,7 @@ def test_launch_app_restores_iconic_hwnd_and_sets_focus_after_binding(monkeypatc
         (
             "right_click_on",
             lambda d: d.right_click_on(WindowsRightClickOnParams(target="Context menu", locator={"title": "Item"})),
-            ["child_window:iconic=False:focused=True", "rect:iconic=False:focused=True", "mouse_click:(240, 180):right"],
+            ["child_window:iconic=False:focused=True", "rect:iconic=False:focused=True", "mouse_move:(240, 180)", "mouse_click:(240, 180):right"],
         ),
         (
             "type_text",
@@ -659,7 +659,7 @@ def test_press_key_foreground_diagnostic_probe_errors_preserve_runtime_error(mon
         (
             "right_click_on",
             lambda d: d.right_click_on(WindowsRightClickOnParams(target="Install button", locator={"title": "Install"})),
-            ["child_window:iconic=False:focused=False", "rect:iconic=False:focused=False", "mouse_click:(240, 180):right"],
+            ["child_window:iconic=False:focused=False", "rect:iconic=False:focused=False", "mouse_move:(240, 180)", "mouse_click:(240, 180):right"],
         ),
         (
             "type_text",
@@ -680,7 +680,7 @@ def test_press_key_foreground_diagnostic_probe_errors_preserve_runtime_error(mon
         (
             "hover_on",
             lambda d: d.hover_on(WindowsHoverOnParams(target="Install button", locator={"title": "Install"})),
-            ["child_window:iconic=False:focused=False", "rect:iconic=False:focused=False", "mouse_move:(240, 180)"],
+            ["child_window:iconic=False:focused=False", "rect:iconic=False:focused=False", "mouse_move:(238, 180)", "mouse_move:(240, 180)"],
         ),
         (
             "scroll_on",
@@ -1770,7 +1770,9 @@ def test_pywinauto_driver_point_actions_enforce_bound_window_bounds_and_foregrou
             f"set_focus:{hwnd}:iconic=False",
             "mouse_click:(250, 350):left",
             "mouse_double_click:(260, 360):left",
+            "mouse_move:(270, 370)",
             "mouse_click:(270, 370):right",
+            "mouse_move:(278, 380)",
             "mouse_move:(280, 380)",
             "mouse_scroll:(290, 390):-2",
         ]
@@ -2197,7 +2199,9 @@ def test_pywinauto_driver_anchored_pointer_and_drag_actions(monkeypatch: pytest.
             "mouse_click:(100, 200):left",
             "mouse_click:(199, 299):left",
             "mouse_double_click:(125, 275):left",
+            "mouse_move:(180, 290)",
             "mouse_click:(180, 290):right",
+            "mouse_move:(148, 250)",
             "mouse_move:(150, 250)",
             "mouse_scroll:(130, 240):-3",
             "mouse_click:(150, 250):left",
@@ -3643,5 +3647,92 @@ def test_windows_parent_title_re_across_lookups_assertions_and_system_menu_fallb
         not_vis_ambiguous = driver._assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Delete", "control_type": "Button", "parent_title_re": r"7:3\d PM"}))
         assert not_vis_ambiguous["status"] == "failed"
         assert not_vis_ambiguous["failure_category"] == "target_resolution_error"
+    finally:
+        driver.close()
+
+
+def test_right_click_on_moves_and_settles_before_native_click(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    hwnd = 7201
+    mouse = _FakeMouse(events)
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    driver._bound_handle = hwnd
+    monkeypatch.setattr(driver, "_ensure_window_foreground_if_configured", lambda: hwnd)
+    monkeypatch.setattr(driver, "_require_foreground", lambda _hwnd: None)
+    monkeypatch.setattr(driver, "_mouse_module", lambda: mouse)
+    monkeypatch.setattr(driver, "_validated_pointer_point", lambda x, y, _hwnd: (int(x), int(y)))
+    monkeypatch.setattr(driver, "_resolve_pointer_coords", lambda params, _hwnd, validate_center=True: ((310, 220), False))
+    monkeypatch.setattr("fsq_agent.drivers.windows._pywinauto.time.sleep", lambda seconds: events.append(f"sleep:{seconds:.3f}"))
+    try:
+        assert driver.right_click_on(WindowsRightClickOnParams(locator={"title": "Tab"}))["status"] == "passed"
+        assert events == ["mouse_move:(310, 220)", "sleep:0.050", "mouse_click:(310, 220):right"]
+
+        events.clear()
+        assert driver.right_click_on(WindowsRightClickOnParams(point={"x": 180, "y": 140}))["status"] == "passed"
+        assert events == ["mouse_move:(180, 140)", "sleep:0.050", "mouse_click:(180, 140):right"]
+    finally:
+        driver.close()
+
+
+def test_hover_on_two_step_approach_respects_control_window_edge_and_1px_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    hwnd = 7202
+    mouse = _FakeMouse(events)
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    driver._bound_handle = hwnd
+    state = {"iconic": False, "focused": True}
+    window = _FakeInteractiveWindow(hwnd, 9202, events, state)
+
+    class _Control:
+        def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+            self._rect = SimpleNamespace(
+                left=left,
+                top=top,
+                right=right,
+                bottom=bottom,
+                mid_point=lambda: ((left + right) // 2, (top + bottom) // 2),
+            )
+
+        def rectangle(self) -> Any:
+            return self._rect
+
+    controls = {
+        "Panel": _Control(100, 200, 200, 300),
+        "TwoPx": _Control(150, 250, 152, 251),
+        "OnePx": _Control(150, 250, 151, 251),
+    }
+
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_mouse_module", lambda: mouse)
+    monkeypatch.setattr(driver, "_is_win32_window", lambda candidate: candidate == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _candidate: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: hwnd)
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda candidate: (100, 200, 500, 600) if candidate == hwnd else None)
+    monkeypatch.setattr(driver, "_control_from_kwargs", lambda locator: controls[locator["title"]])
+    monkeypatch.setattr("fsq_agent.drivers.windows._pywinauto.time.sleep", lambda seconds: events.append(f"sleep:{seconds:.3f}"))
+    try:
+        # Locator center hover approaches from (x - 2, y) within control bounds
+        assert driver.hover_on(WindowsHoverOnParams(locator={"title": "Panel"}))["status"] == "passed"
+        assert events == ["mouse_move:(148, 250)", "sleep:0.030", "mouse_move:(150, 250)"]
+
+        # Top-left anchor (0.0, 0.0) clamps inward to +2px instead of leaving control bounds
+        events.clear()
+        assert driver.hover_on(WindowsHoverOnParams(locator={"title": "Panel"}, anchor={"x": 0.0, "y": 0.0}))["status"] == "passed"
+        assert events == ["mouse_move:(102, 200)", "sleep:0.030", "mouse_move:(100, 200)"]
+
+        # 2px-wide control falls back to 1px inward offset when 2px does not fit
+        events.clear()
+        assert driver.hover_on(WindowsHoverOnParams(locator={"title": "TwoPx"}, anchor={"x": 0.0, "y": 0.0}))["status"] == "passed"
+        assert events == ["mouse_move:(151, 250)", "sleep:0.030", "mouse_move:(150, 250)"]
+
+        # 1x1 control has no distinct in-bounds approach point -> single mouse.move without sleep
+        events.clear()
+        assert driver.hover_on(WindowsHoverOnParams(locator={"title": "OnePx"}, anchor={"x": 0.0, "y": 0.0}))["status"] == "passed"
+        assert events == ["mouse_move:(150, 250)"]
+
+        # Explicit point uses bound window rectangle; top-left corner approaches from +2px inward
+        events.clear()
+        assert driver.hover_on(WindowsHoverOnParams(point={"x": 100, "y": 200}))["status"] == "passed"
+        assert events == ["mouse_move:(102, 200)", "sleep:0.030", "mouse_move:(100, 200)"]
     finally:
         driver.close()

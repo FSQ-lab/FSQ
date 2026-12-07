@@ -4,6 +4,13 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
+- Add cross-platform `RelativeAnchor` pointer targeting across Web (`clickOn`, `hoverOn`) and macOS, Android, and iOS (#160, #161), and bump `appium-connect-agent` to `0.1.8` (#162).
+- Add zero-config `fsq-tests/knowledge` project knowledge discovery with Windows Sandbox staging, `32 KiB` knowledge file limit, and `SKILL.md` failure-triage guidance (#166).
+- Expand Windows driver and WSB automation reliability: support cross-process owned popups, post-launch overlays, `#32768` Win32 system menus, visible authorized popup pointer coordinates, `parent_title_re` locator scoping, semantic URL/empty-state verification equivalence, `1600x1000` minimized WSB client windows, and visible file extensions (`HideFileExt=0`) in WSB guest bootstrap (#163, #167).
+- Harden Windows `hoverOn` with bounded two-step approach moves (`2px` / `30ms`), add `50ms` hover settle before native `rightClickOn` dispatch, and exempt pre-capture `prepare` `configuration_error` aborts (without capture failure) from spurious `required_capture_missing` evidence errors across runner, evidence, and report projection (#167).
+
 ## [0.4.9] - 2026-12-06
 
 - Add Windows `assertElementsOrder` (#144), `assertState` and `inspectElement` (#156), recordable normalized `anchor` targeting (#153), and recordable drag/automation arguments (#143).
@@ -256,7 +263,8 @@ Release preparation; this entry does not establish a published package, tag, or 
 
 - This is an alpha release. Public APIs and Case authoring details may evolve before 1.0.
 
-[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.4.9...HEAD
+[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/FSQ-lab/FSQ/compare/v0.4.9...v0.5.0
 [0.4.9]: https://github.com/FSQ-lab/FSQ/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/FSQ-lab/FSQ/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/FSQ-lab/FSQ/compare/v0.4.6...v0.4.7

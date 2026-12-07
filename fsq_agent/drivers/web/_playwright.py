@@ -17,6 +17,7 @@ from fsq_agent.drivers._capabilities import _web_driver_tool
 from fsq_agent.drivers._host_visual_inspection import _run_host_visual_inspection
 from fsq_agent.models import (
     ConfigurationError,
+    RelativeAnchor,
     WebAssertNotVisibleParams,
     WebAssertTextParams,
     WebAssertVisibleParams,
@@ -186,6 +187,11 @@ class PlaywrightWebDriver(AIAssertionBackendToolMixin):
         kwargs: dict[str, object] = {}
         if params.button is not None:
             kwargs["button"] = params.button
+        if params.anchor is not None:
+            position, position_failure = self._resolve_anchor_position(locator, params.anchor, params=params)
+            if position_failure is not None:
+                return position_failure
+            kwargs["position"] = position
         try:
             if params.double:
                 locator.dblclick(**kwargs)
@@ -251,8 +257,14 @@ class PlaywrightWebDriver(AIAssertionBackendToolMixin):
         locator, resolution_failure = self._resolve_target(params.locator, params=params)
         if resolution_failure is not None:
             return resolution_failure
+        kwargs: dict[str, object] = {}
+        if params.anchor is not None:
+            position, position_failure = self._resolve_anchor_position(locator, params.anchor, params=params)
+            if position_failure is not None:
+                return position_failure
+            kwargs["position"] = position
         try:
-            locator.hover()
+            locator.hover(**kwargs)
         except Exception as exc:  # noqa: BLE001
             return self._interaction_failure("Web hover failed.", params, exc)
         return self._passed()
@@ -786,6 +798,48 @@ class PlaywrightWebDriver(AIAssertionBackendToolMixin):
         if not isinstance(value, str):
             return None
         return value, source[consumed:], source[:consumed]
+
+    def _resolve_anchor_position(
+        self,
+        locator: Any,
+        anchor: RelativeAnchor,
+        *,
+        params: BaseModel,
+    ) -> tuple[dict[str, float] | None, dict[str, object] | None]:
+        try:
+            box = locator.bounding_box()
+        # Playwright bounding_box failures use optional-backend exception classes outside the core contract.
+        except Exception as exc:  # noqa: BLE001
+            return None, self._failed(
+                "target_resolution_error",
+                "Cannot read Web element bounding box for anchored interaction.",
+                metadata={
+                    "params": params.model_dump(mode="json", exclude_none=True),
+                    "diagnostic": self._safe_exception_message(exc),
+                },
+            )
+        if not isinstance(box, dict):
+            return None, self._failed(
+                "target_resolution_error",
+                "Web element bounding box is unavailable for anchored interaction.",
+                metadata={"params": params.model_dump(mode="json", exclude_none=True)},
+            )
+        width = box.get("width")
+        height = box.get("height")
+        if isinstance(width, bool) or isinstance(height, bool) or not isinstance(width, (int, float)) or not isinstance(height, (int, float)) or width <= 0 or height <= 0:
+            return None, self._failed(
+                "target_resolution_error",
+                "Web element bounding box has non-positive area for anchored interaction.",
+                metadata={
+                    "params": params.model_dump(mode="json", exclude_none=True),
+                    "bounding_box": box,
+                },
+            )
+        width_f = float(width)
+        height_f = float(height)
+        pos_x = min(max(0.0, width_f * anchor.x), max(0.0, width_f - 1e-3))
+        pos_y = min(max(0.0, height_f * anchor.y), max(0.0, height_f - 1e-3))
+        return {"x": pos_x, "y": pos_y}, None
 
     def _interaction_failure(self, message: str, params: BaseModel, exc: Exception) -> dict[str, object]:
         return self._failed(

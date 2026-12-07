@@ -7,7 +7,7 @@ Use when `harness.platform` is Web. This skill contains Web-specific stability g
 - Start Web workflows with `start_browser`, then navigate with `navigate_to`. Do not treat navigation as browser startup.
 - Close Web workflows with `close_browser` as the final lifecycle action. For multi-cycle workflows, call `close_browser` before the next `start_browser` cycle.
 - Use `ui_snapshot` for semantic page inspection. It returns ref-free role/name hierarchy and does not create state required by later actions.
-- Construct element actions only from schema-valid role/name locators. Prefer a unique role/name, then a unique `within` scope, and use `index` only as an order-sensitive last resort.
+- Construct element actions only from schema-valid role/name locators. Prefer a unique role/name, then a unique `within` scope, then `locator` + normalized relative `anchor` (`x, y` in `0.0..1.0` on `click_on` / `hover_on` for blank areas, canvases, or relative positions inside containers), and use `index` only as an order-sensitive last resort.
 - Refresh the snapshot after relevant state changes or when a target is stale or missing. Do not retry an ambiguous locator unchanged.
 - Do not infer that a page changed from a screenshot path alone. Use a fresh snapshot or assertion after the action.
 - Treat screenshots as evidence artifacts. They can support debugging, but they do not replace `ui_snapshot` for action targeting.

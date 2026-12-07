@@ -630,6 +630,47 @@ def test_windows_drag_source_and_destination_anchor_validation() -> None:
     assert "anchor" in drag_schema["$defs"]["WindowsMouseDestination"]["properties"]
 
 
+def test_relative_anchor_shared_and_windows_alias_and_web_params() -> None:
+    assert models.WindowsAnchor is models.RelativeAnchor
+    anchor = models.RelativeAnchor(x=0.25, y=0.75)
+    assert anchor == models.WindowsAnchor(x=0.25, y=0.75)
+
+    for bad_payload in (
+        {"x": True, "y": 0.5},
+        {"x": 0.5, "y": False},
+        {"x": "0.5", "y": 0.5},
+        {"x": float("nan"), "y": 0.5},
+        {"x": float("inf"), "y": 0.5},
+        {"x": float("-inf"), "y": 0.5},
+        {"x": -0.001, "y": 0.5},
+        {"x": 1.001, "y": 0.5},
+        {"x": 0.5, "y": 0.5, "extra": 1},
+    ):
+        with pytest.raises(ValidationError):
+            models.RelativeAnchor.model_validate(bad_payload)
+
+    click_default = models.WebClickOnParams.model_validate({"locator": {"role": "region", "name": "Canvas"}})
+    assert click_default.anchor is None
+    click_anchored = models.WebClickOnParams.model_validate({"locator": {"role": "region", "name": "Canvas"}, "anchor": {"x": 0.25, "y": 0.75}})
+    assert click_anchored.anchor == models.RelativeAnchor(x=0.25, y=0.75)
+    assert click_anchored.model_dump(mode="json", exclude_none=True) == {
+        "locator": {"role": "region", "name": "Canvas"},
+        "anchor": {"x": 0.25, "y": 0.75},
+    }
+
+    hover_default = models.WebHoverOnParams.model_validate({"locator": {"role": "region", "name": "Canvas"}})
+    assert hover_default.anchor is None
+    hover_anchored = models.WebHoverOnParams.model_validate({"locator": {"role": "region", "name": "Canvas"}, "anchor": {"x": 0.0, "y": 1.0}})
+    assert hover_anchored.anchor == models.RelativeAnchor(x=0.0, y=1.0)
+    assert hover_anchored.model_dump(mode="json", exclude_none=True) == {
+        "locator": {"role": "region", "name": "Canvas"},
+        "anchor": {"x": 0.0, "y": 1.0},
+    }
+
+    assert "anchor" in models.WebClickOnParams.model_json_schema()["properties"]
+    assert "anchor" in models.WebHoverOnParams.model_json_schema()["properties"]
+
+
 def test_assertion_budget_default_timeout_is_60_seconds() -> None:
     assert models.AssertionBudget().timeout_seconds == 60.0
     assert models.AIVisualInspectionRequest.model_fields["timeout_seconds"].default == 60.0

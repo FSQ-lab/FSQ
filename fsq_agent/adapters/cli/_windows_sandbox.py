@@ -202,9 +202,11 @@ _OPTIONAL_VC_RUNTIME_DLLS = (
 )
 _SANDBOX_CLIENT_PROCESS_NAMES = ("WindowsSandboxClient.exe", "WindowsSandboxRemoteSession.exe")
 _HWND_BOTTOM = 1
-_SWP_NOSIZE = 0x0001
-_SWP_NOMOVE = 0x0002
 _SWP_NOACTIVATE = 0x0010
+_SPI_GETWORKAREA = 0x0030
+_SW_SHOWMINNOACTIVE = 7
+_WSB_DEFAULT_WINDOW_WIDTH = 1600
+_WSB_DEFAULT_WINDOW_HEIGHT = 1000
 _WINDOWS_STATUS_NAMES: dict[int, str] = {
     0x80004005: "E_FAIL",
     0x80070002: "ERROR_FILE_NOT_FOUND",
@@ -596,6 +598,7 @@ def _execute_in_locked_sandbox(
 
         connect_proc = _connect_and_background_sandbox_window(wsb_executable, sandbox_id=sandbox_id)
         _wait_for_existing_login_session(wsb_executable, sandbox_id=sandbox_id)
+        _minimize_sandbox_client_window()
         _run_wsb_command(wsb_executable, ["exec", "--id", sandbox_id, "-r", "System", "-c", rf"{_GUEST_OUT_DIR}\_setup.cmd", "--raw"], timeout=30.0)
 
         if spec.sandbox_spec is not None and spec.sandbox_spec.setup:
@@ -766,6 +769,7 @@ def _prepare_warm_sandbox(wsb_executable: Path, spec: QuickTestSandboxSpec, leas
     connect_proc = _connect_and_background_sandbox_window(wsb_executable, sandbox_id=lease.wsb_id)
     try:
         _wait_for_existing_login_session(wsb_executable, sandbox_id=lease.wsb_id)
+        _minimize_sandbox_client_window()
         _run_wsb_command(wsb_executable, ["exec", "--id", lease.wsb_id, "-r", "System", "-c", rf"{_GUEST_OUT_DIR}\_setup.cmd", "--raw"], timeout=30.0)
         if spec.setup:
             _run_sandbox_setup_commands(wsb_executable, sandbox_id=lease.wsb_id, commands=spec.setup, timeout_seconds=spec.setup_timeout_seconds, staging_dir=control)
@@ -2231,14 +2235,48 @@ def _get_foreground_hwnd() -> int:
         return 0
 
 
+def _sandbox_client_target_rect() -> tuple[int, int, int, int]:
+    if os.name != "nt":
+        return 0, 0, _WSB_DEFAULT_WINDOW_WIDTH, _WSB_DEFAULT_WINDOW_HEIGHT
+    try:
+        from ctypes import wintypes
+
+        work_area = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(_SPI_GETWORKAREA, 0, ctypes.byref(work_area), 0):
+            work_width = int(work_area.right - work_area.left)
+            work_height = int(work_area.bottom - work_area.top)
+            if work_width > 0 and work_height > 0:
+                return (
+                    int(work_area.left),
+                    int(work_area.top),
+                    min(_WSB_DEFAULT_WINDOW_WIDTH, work_width),
+                    min(_WSB_DEFAULT_WINDOW_HEIGHT, work_height),
+                )
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return 0, 0, _WSB_DEFAULT_WINDOW_WIDTH, _WSB_DEFAULT_WINDOW_HEIGHT
+
+
 def _send_window_to_bottom_restore_foreground(hwnd: int, saved_fg: int) -> None:
     if os.name != "nt" or not hwnd:
         return
     try:
         user32 = ctypes.windll.user32
-        user32.SetWindowPos(hwnd, _HWND_BOTTOM, 0, 0, 0, 0, _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
+        left, top, width, height = _sandbox_client_target_rect()
+        user32.SetWindowPos(hwnd, _HWND_BOTTOM, left, top, width, height, _SWP_NOACTIVATE)
         if saved_fg and saved_fg != hwnd:
             user32.SetForegroundWindow(saved_fg)
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+
+def _minimize_sandbox_client_window() -> None:
+    if os.name != "nt":
+        return
+    try:
+        hwnd = _find_sandbox_client_hwnd()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, _SW_SHOWMINNOACTIVE)
     except Exception:  # noqa: BLE001, S110
         pass
 

@@ -1861,3 +1861,68 @@ def test_wsb_setup_commands_waits_briefly_for_vsmb_stderr_flush_on_nonzero_raw_e
     assert 1 <= len(bounded_sleeps) <= 10
     assert sum(bounded_sleeps) <= 0.5 + 1e-9
     assert empty_exc.value.details["exit_code"] == 1
+
+
+def test_wsb_client_window_sizing_clamps_to_work_area_and_minimizes_without_activation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from fsq_agent.adapters.cli import _windows_sandbox as wsb_mod
+
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    class _FakeUser32:
+        def SystemParametersInfoW(self, action: int, _param: int, rect_ptr: object, _winini: int) -> int:
+            assert action == wsb_mod._SPI_GETWORKAREA
+            rect = rect_ptr._obj  # type: ignore[attr-defined]
+            rect.left = 10
+            rect.top = 20
+            rect.right = 1376
+            rect.bottom = 788
+            return 1
+
+        def SetWindowPos(self, hwnd: int, insert_after: int, x: int, y: int, cx: int, cy: int, flags: int) -> int:
+            calls.append(("SetWindowPos", (hwnd, insert_after, x, y, cx, cy, flags)))
+            return 1
+
+        def SetForegroundWindow(self, hwnd: int) -> int:
+            calls.append(("SetForegroundWindow", (hwnd,)))
+            return 1
+
+        def ShowWindow(self, hwnd: int, cmd: int) -> int:
+            calls.append(("ShowWindow", (hwnd, cmd)))
+            return 1
+
+    fake_windll = SimpleNamespace(user32=_FakeUser32())
+    monkeypatch.setattr(wsb_mod.os, "name", "nt")
+    monkeypatch.setattr(wsb_mod.ctypes, "windll", fake_windll, raising=False)
+    monkeypatch.setattr(wsb_mod, "_find_sandbox_client_hwnd", lambda: 777)
+
+    assert wsb_mod._sandbox_client_target_rect() == (10, 20, 1366, 768)
+
+    wsb_mod._send_window_to_bottom_restore_foreground(777, 999)
+    wsb_mod._minimize_sandbox_client_window()
+
+    assert calls == [
+        ("SetWindowPos", (777, wsb_mod._HWND_BOTTOM, 10, 20, 1366, 768, wsb_mod._SWP_NOACTIVATE)),
+        ("SetForegroundWindow", (999,)),
+        ("ShowWindow", (777, wsb_mod._SW_SHOWMINNOACTIVE)),
+    ]
+
+
+def test_wsb_client_window_sizing_uses_default_1600x1000_on_large_display(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from fsq_agent.adapters.cli import _windows_sandbox as wsb_mod
+
+    class _LargeUser32:
+        def SystemParametersInfoW(self, _action: int, _param: int, rect_ptr: object, _winini: int) -> int:
+            rect = rect_ptr._obj  # type: ignore[attr-defined]
+            rect.left = 0
+            rect.top = 0
+            rect.right = 2560
+            rect.bottom = 1400
+            return 1
+
+    monkeypatch.setattr(wsb_mod.os, "name", "nt")
+    monkeypatch.setattr(wsb_mod.ctypes, "windll", SimpleNamespace(user32=_LargeUser32()), raising=False)
+    assert wsb_mod._sandbox_client_target_rect() == (0, 0, 1600, 1000)

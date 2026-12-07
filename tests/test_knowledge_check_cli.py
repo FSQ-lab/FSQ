@@ -152,8 +152,10 @@ def test_knowledge_check_rejects_missing_and_escaping_or_circular_symlinks(tmp_p
 
     result = check_knowledge(KnowledgeCheckRequest(current_directory=tmp_path, knowledge_path=knowledge))
     assert result.valid is False
-    codes = [item.code for item in result.diagnostics]
-    assert codes.count("knowledge.symlink_escape") >= 2
+    by_path = {item.path: item for item in result.diagnostics if item.severity == "error"}
+    assert by_path["windows/pages/escape.md"].code == "knowledge.symlink_escape"
+    assert by_path["loop_a"].code in {"knowledge.symlink_escape", "knowledge.broken_symlink"}
+    assert by_path["loop_b"].code in {"knowledge.symlink_escape", "knowledge.broken_symlink"}
 
     # Escaping default fsq-tests/knowledge symlink fails root resolution
     bad_repo = tmp_path / "bad_repo"

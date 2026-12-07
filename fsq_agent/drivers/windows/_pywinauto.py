@@ -2599,7 +2599,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _resolve_control_once(self, locator: dict[str, Any]) -> Any:
         window = self._require_window()
-        if "title_re" in locator:
+        if "title_re" in locator or "parent_title_re" in locator:
             try:
                 return self._visible_control_from_locator(window, locator)
             except LookupError as exc:
@@ -2731,7 +2731,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         return window.child_window(**kwargs)
 
     def _parent_locator_kwargs(self, locator: dict[str, Any]) -> dict[str, Any]:
-        return {key: value for key in ("title", "control_type", "automation_id") if isinstance(value := locator.get(f"parent_{key}"), str) and value.strip()}
+        return {key: value for key in ("title", "title_re", "control_type", "automation_id") if isinstance(value := locator.get(f"parent_{key}"), str) and value.strip()}
 
     def _target_locator_kwargs(self, locator: dict[str, Any]) -> dict[str, Any]:
         return {key: value for key in ("title", "title_re", "control_type", "automation_id", "class_name") if isinstance(value := locator.get(key), str) and value.strip()}

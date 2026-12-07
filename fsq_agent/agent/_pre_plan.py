@@ -69,6 +69,15 @@ contradictory observations remain unverified; planning cannot claim observations
 Preserve an explicitly requested complete filename exactly, including an explicit absence of extension. A default .md
 suffix is not equivalent. Plan complete saved-name/destination verification in the actual file-list/file-management view,
 not an editor title that may hide extensions; never add a save/rename that violates a draft or no-save restriction.
+Apply semantic URL equivalence and authoritative empty-state equivalence without weakening explicit literal constraints:
+manual URL references such as bing.com or www.bing.com are semantically satisfied by browser-normalized URLs
+(such as http://www.bing.com/ or https://www.google.com/?zx=...) when host and target path match, unless the request
+explicitly requires exact raw URL formatting. An explicit empty-results message (e.g., "No results found for ...") is
+sufficient proof of empty search results without requiring extra negative row enumeration, and an explicit empty-state
+message carrying an echoed query suffix or contextual qualifier (e.g., "No results found for 'mscaaa'" or "No search
+results found for ...") satisfies a requested empty-state phrase such as "No results found" unless the request
+explicitly requires standalone exact-string equality. Keep explicit literal constraints (complete filenames including
+extensionless names, exact codes/answers, units, and rounding) strict.
 Put execution-critical qualifications in the same key action's notes; preserve observed facts rather than inventing them.
 Only a valid tool-root write_budget receipt activates max/remaining throttling and write-quota reserves.
 Absent, malformed, or throwing optional budget hooks impose no quota-based restriction, synthetic counter, or stop.

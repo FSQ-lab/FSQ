@@ -3479,3 +3479,169 @@ def test_click_on_non_system_menu_point_does_not_hover_sleep(monkeypatch: pytest
         assert events == ["mouse_click:(200, 120):left"]
     finally:
         driver.close()
+
+
+def test_windows_parent_title_re_across_lookups_assertions_and_system_menu_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.models import (
+        WindowsAssertElementsOrderParams,
+        WindowsAssertNotVisibleParams,
+        WindowsAssertStateParams,
+        WindowsInspectElementParams,
+    )
+
+    class _Rect:
+        def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+            self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        def mid_point(self) -> tuple[int, int]:
+            return (self.left + self.right) // 2, (self.top + self.bottom) // 2
+
+    class _Control:
+        def __init__(
+            self,
+            title: str,
+            *,
+            control_type: str = "Button",
+            value: str | None = None,
+            visible: bool = True,
+            rect: _Rect | None = None,
+            children: list[_Control] | None = None,
+        ) -> None:
+            self._title = title
+            self._value = value
+            self._visible = visible
+            self._rect = rect or _Rect(10, 10, 110, 40)
+            self._children = list(children or [])
+            self.element_info = SimpleNamespace(
+                control_type=control_type,
+                automation_id="",
+                class_name="",
+                runtime_id=(2, id(self)),
+                name=title,
+            )
+
+        def window_text(self) -> str:
+            return self._title
+
+        def get_value(self) -> str:
+            if self._value is None:
+                raise AttributeError("no value")
+            return self._value
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def is_visible(self) -> bool:
+            return self._visible
+
+        def has_keyboard_focus(self) -> bool:
+            return False
+
+        def rectangle(self) -> _Rect:
+            return self._rect
+
+        def children(self) -> list[_Control]:
+            return list(self._children)
+
+        def descendants(self, **kwargs: Any) -> list[_Control]:
+            ct = kwargs.get("control_type")
+            title = kwargs.get("title")
+            out: list[_Control] = []
+
+            def _walk(node: _Control) -> None:
+                for child in node._children:
+                    if (ct is None or child.element_info.control_type == ct) and (title is None or child.window_text() == title):
+                        out.append(child)
+                    _walk(child)
+
+            _walk(self)
+            return out
+
+    bing_delete = _Control("Delete", control_type="Button", rect=_Rect(200, 100, 260, 130))
+    bing_row = _Control(
+        "Bing https://www.bing.com/?zx=123 7:33 PM",
+        control_type="ListItem",
+        rect=_Rect(10, 100, 400, 130),
+        children=[bing_delete],
+    )
+    google_delete = _Control("Delete", control_type="Button", rect=_Rect(200, 160, 260, 190))
+    google_row = _Control(
+        "Google https://www.google.com/?zx=999 7:34 PM",
+        control_type="ListItem",
+        rect=_Rect(10, 160, 400, 190),
+        children=[google_delete],
+    )
+    status_label = _Control("Ready", control_type="Text", value="https://www.bing.com/", rect=_Rect(10, 200, 300, 230))
+    status_panel = _Control("Status Panel (Updated 7:35 PM)", control_type="Group", children=[status_label])
+    main_window = _Control("History - Microsoft Edge", control_type="Window", children=[bing_row, google_row, status_panel])
+    main_window.handle = 7201
+
+    menu_action = _Control("Open in new tab", control_type="MenuItem", rect=_Rect(120, 80, 280, 110))
+    menu_group = _Control("History Context Menu 7:33 PM", control_type="Menu", children=[menu_action])
+    menu_window = _Control("System", control_type="Menu", children=[menu_group])
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_require_window", lambda: main_window)
+    monkeypatch.setattr(driver, "_active_system_menu_windows", lambda _window: [menu_window])
+    try:
+        # Positive lookup with literal child title + parent_title_re
+        resolved = driver._resolve_control_once({"title": "Delete", "control_type": "Button", "parent_title_re": r"bing\.com"})
+        assert resolved is bing_delete
+
+        # Positive lookup with title_re + parent_title_re
+        resolved_both_re = driver._resolve_control_once({"title_re": r"^Del", "control_type": "Button", "parent_title_re": r"google\.com"})
+        assert resolved_both_re is google_delete
+
+        # Ambiguous visible parents raise LookupError without falling back to #32768
+        with pytest.raises(LookupError, match="Multiple visible parent controls"):
+            driver._resolve_control_once({"title": "Delete", "control_type": "Button", "parent_title_re": r"7:3\d PM"})
+
+        # #32768 system-menu fallback with parent_title_re
+        resolved_menu = driver._resolve_control_once({"title": "Open in new tab", "control_type": "MenuItem", "parent_title_re": r"History Context Menu"})
+        assert resolved_menu is menu_action
+
+        # inspect_element with parent_title_re
+        inspected = driver._inspect_element(
+            WindowsInspectElementParams(
+                locator={"title": "Ready", "control_type": "Text", "parent_title_re": r"Status Panel"},
+                attributes=("title", "value"),
+            )
+        )
+        assert inspected["status"] == "passed"
+        assert inspected["output"]["attributes"]["value"] == {"state": "value", "value": "https://www.bing.com/"}
+
+        # assert_state with parent_title_re
+        state_ok = driver._assert_state(
+            WindowsAssertStateParams(
+                locator={"title": "Ready", "control_type": "Text", "parent_title_re": r"Status Panel"},
+                text={"contains": "bing.com"},
+                visible=True,
+            )
+        )
+        assert state_ok["status"] == "passed"
+
+        # assert_elements_order with parent_title_re
+        order_ok = driver._assert_elements_order(
+            WindowsAssertElementsOrderParams(
+                elements=[
+                    {"locator": {"title": "Delete", "control_type": "Button", "parent_title_re": r"bing\.com"}},
+                    {"locator": {"title": "Delete", "control_type": "Button", "parent_title_re": r"google\.com"}},
+                ],
+                direction="vertical",
+            )
+        )
+        assert order_ok["status"] == "passed"
+
+        # assert_not_visible with parent_title_re: missing parent passes, visible match fails, ambiguous parents fail
+        not_vis_missing_parent = driver._assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Delete", "control_type": "Button", "parent_title_re": r"example\.org"}))
+        assert not_vis_missing_parent["status"] == "passed"
+
+        not_vis_present = driver._assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Delete", "control_type": "Button", "parent_title_re": r"bing\.com"}))
+        assert not_vis_present["status"] == "failed"
+        assert not_vis_present["failure_category"] == "assertion_error"
+
+        not_vis_ambiguous = driver._assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Delete", "control_type": "Button", "parent_title_re": r"7:3\d PM"}))
+        assert not_vis_ambiguous["status"] == "failed"
+        assert not_vis_ambiguous["failure_category"] == "target_resolution_error"
+    finally:
+        driver.close()

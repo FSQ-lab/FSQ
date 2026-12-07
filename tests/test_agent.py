@@ -1349,17 +1349,17 @@ async def test_optional_knowledge_read_errors_are_safe_and_recoverable(tmp_path:
     (root / "index.md").write_text('{"pages":[{"page_id":"page","file":"pages/page.md"}]}', encoding="utf-8")
     (root / "pages" / "page.md").write_text("page guidance", encoding="utf-8")
     target = root / relative_file
-    original_read = Path.read_text
+    original_open = Path.open
 
     def unreadable(path: Path, *args, **kwargs):
-        if path == target:
+        if path.resolve() == target.resolve():
             raise OSError(f"private-read-detail {target}")
-        return original_read(path, *args, **kwargs)
+        return original_open(path, *args, **kwargs)
 
     if failure_kind == "decode":
         target.write_bytes(b"\xffprivate-read-detail")
     else:
-        monkeypatch.setattr(Path, "read_text", unreadable)
+        monkeypatch.setattr(Path, "open", unreadable)
     runtime = DefaultCodingAgentRuntime(_settings_with_knowledge(root), object())
     tool = next(binding for binding in runtime._build_pre_plan_tools() if binding.name == tool_name)
     call = ToolCall(name=tool_name, arguments={"page_id": "page"} if tool_name == "read_knowledge_page" else {}, call_id="knowledge-call")
@@ -1367,7 +1367,7 @@ async def test_optional_knowledge_read_errors_are_safe_and_recoverable(tmp_path:
     assert json.loads(output)["ok"] is False
     assert "private-read-detail" not in output
     assert str(root) not in output
-    monkeypatch.setattr(Path, "read_text", original_read)
+    monkeypatch.setattr(Path, "open", original_open)
     target.write_text("repaired guidance", encoding="utf-8")
     assert json.loads(await tool.invoke(call))["ok"] is True
 
@@ -1384,13 +1384,13 @@ async def test_optional_knowledge_read_cancellation_propagates(tmp_path: Path, m
     (tmp_path / "index.md").write_text("index", encoding="utf-8")
     cancellation = asyncio.CancelledError("knowledge cancelled")
 
-    def cancelled_read(path: Path, *args, **kwargs):
+    def cancelled_open(path: Path, *args, **kwargs):
         raise cancellation
 
     runtime = DefaultCodingAgentRuntime(_settings_with_knowledge(tmp_path), object())
     tool = next(binding for binding in runtime._build_pre_plan_tools() if binding.name == tool_name)
     call = ToolCall(name=tool_name, arguments={"page_id": "page"} if tool_name == "read_knowledge_page" else {}, call_id="cancelled-knowledge")
-    monkeypatch.setattr(Path, "read_text", cancelled_read)
+    monkeypatch.setattr(Path, "open", cancelled_open)
     with pytest.raises(asyncio.CancelledError) as failure:
         await tool.invoke(call)
     assert failure.value is cancellation
@@ -1470,3 +1470,55 @@ async def test_disabled_independent_verification_retains_runner_result(tmp_path:
     assert outcome.verification.summary == "Goal done"
     assert outcome.verification.satisfied_criteria == [task.verification_goal]
     assert "Goal observed" in outcome.verification.diagnostics
+
+
+@pytest.mark.asyncio
+async def test_pre_plan_knowledge_enforces_32k_limit_and_rejects_escaped_symlinks(tmp_path: Path) -> None:
+    from fsq_agent.knowledge import MAX_KNOWLEDGE_FILE_BYTES
+
+    knowledge_dir = tmp_path / "knowledge"
+    pages_dir = knowledge_dir / "pages"
+    pages_dir.mkdir(parents=True)
+    (knowledge_dir / "project.md").write_text("P" * (MAX_KNOWLEDGE_FILE_BYTES + 200), encoding="utf-8")
+    (knowledge_dir / "index.md").write_text("I" * (MAX_KNOWLEDGE_FILE_BYTES + 200), encoding="utf-8")
+    (pages_dir / "settings.md").write_text("S" * (MAX_KNOWLEDGE_FILE_BYTES + 200), encoding="utf-8")
+
+    settings = _settings_with_knowledge(knowledge_dir, runs_dir=tmp_path / "runs")
+    agent = FsqAgent(settings, Verifier(), _Reporter(), _KnowledgeLoader(), _SkillLoader(), _Runtime())
+    bundle = agent._load_pre_plan_knowledge()
+    assert len(bundle.items["project.md"].encode("utf-8")) == MAX_KNOWLEDGE_FILE_BYTES
+    assert len(bundle.items["index.md"].encode("utf-8")) == MAX_KNOWLEDGE_FILE_BYTES
+    assert any("project.md" in warning and "truncated" in warning for warning in bundle.warnings)
+    assert any("index.md" in warning and "truncated" in warning for warning in bundle.warnings)
+
+    runtime = DefaultCodingAgentRuntime(settings, object())  # type: ignore[arg-type]
+    index_payload = json.loads(await runtime._read_knowledge_index_tool(ToolCall(name="read_knowledge_index", arguments={}, call_id="call-idx")))
+    assert index_payload["ok"] is True
+    assert index_payload["truncated"] is True
+    assert "warning" in index_payload
+    assert all(entry["truncated"] is True and len(entry["content"].encode("utf-8")) == MAX_KNOWLEDGE_FILE_BYTES for entry in index_payload["entries"])
+
+    page_payload = json.loads(await runtime._read_knowledge_page_tool(ToolCall(name="read_knowledge_page", arguments={"file": "pages/settings.md"}, call_id="call-page")))
+    assert page_payload["ok"] is True
+    assert page_payload["truncated"] is True
+    assert "warning" in page_payload
+    assert len(page_payload["content"].encode("utf-8")) == MAX_KNOWLEDGE_FILE_BYTES
+
+    outside = tmp_path / "secret.md"
+    outside.write_text("top-secret", encoding="utf-8")
+    escaped_dir = tmp_path / "escaped_knowledge"
+    escaped_dir.mkdir()
+    try:
+        (escaped_dir / "project.md").symlink_to(outside)
+    except OSError:
+        return
+    escaped_settings = _settings_with_knowledge(escaped_dir, runs_dir=tmp_path / "runs2")
+    escaped_agent = FsqAgent(escaped_settings, Verifier(), _Reporter(), _KnowledgeLoader(), _SkillLoader(), _Runtime())
+    escaped_bundle = escaped_agent._load_pre_plan_knowledge()
+    assert "project.md" not in escaped_bundle.items
+    assert any("escaped" in warning for warning in escaped_bundle.warnings)
+
+    escaped_runtime = DefaultCodingAgentRuntime(escaped_settings, object())  # type: ignore[arg-type]
+    escaped_tool = json.loads(await escaped_runtime._read_knowledge_index_tool(ToolCall(name="read_knowledge_index", arguments={}, call_id="call-esc")))
+    assert escaped_tool["ok"] is False
+    assert "escaped" in escaped_tool["error"]

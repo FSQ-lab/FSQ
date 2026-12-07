@@ -14,7 +14,7 @@ from fsq_agent.agent._runtime import CodingAgentRuntime, CodingAgentRuntimeFacto
 from fsq_agent.agent._verifier import Verifier
 from fsq_agent.config import Settings
 from fsq_agent.core.interfaces import EvidenceJournalSink
-from fsq_agent.knowledge import PrivateKnowledgeLoader
+from fsq_agent.knowledge import MAX_KNOWLEDGE_FILE_BYTES, PrivateKnowledgeLoader, read_bounded_knowledge_text
 from fsq_agent.models import (
     ConfigurationError,
     DynamicAgentOutcome,
@@ -192,18 +192,39 @@ class FsqAgent:
 
     def _load_pre_plan_knowledge(self) -> KnowledgeBundle:
         items: dict[str, str] = {}
+        warnings: list[str] = []
         knowledge = self.settings.agent_context.knowledge
-        project_path = knowledge.root_dir / "project.md"
-        if project_path.exists():
-            project_knowledge = project_path.read_text(encoding="utf-8")
-            if project_knowledge.strip():
-                items["project.md"] = project_knowledge
+        project_text, project_truncated, project_warning = self._read_contained_pre_plan_file(knowledge.root_dir, "project.md")
+        if project_warning:
+            warnings.append(project_warning)
+        if project_truncated:
+            warnings.append(f"Knowledge file 'project.md' exceeded {MAX_KNOWLEDGE_FILE_BYTES} bytes and was truncated.")
+        if project_text is not None and project_text.strip():
+            items["project.md"] = project_text
 
         pre_plan_dir = knowledge.pre_plan.dir or knowledge.root_dir
-        index_path = pre_plan_dir / "index.md"
-        if index_path.exists():
-            items["index.md"] = index_path.read_text(encoding="utf-8")
-        return KnowledgeBundle(items=items)
+        index_text, index_truncated, index_warning = self._read_contained_pre_plan_file(pre_plan_dir, "index.md")
+        if index_warning:
+            warnings.append(index_warning)
+        if index_truncated:
+            warnings.append(f"Knowledge file 'index.md' exceeded {MAX_KNOWLEDGE_FILE_BYTES} bytes and was truncated.")
+        if index_text is not None:
+            items["index.md"] = index_text
+        return KnowledgeBundle(items=items, warnings=warnings)
+
+    @staticmethod
+    def _read_contained_pre_plan_file(root_dir: Path, filename: str) -> tuple[str | None, bool, str | None]:
+        candidate = root_dir / filename
+        if not candidate.exists() and not candidate.is_symlink():
+            return None, False, None
+        resolved_root = root_dir.resolve()
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(resolved_root):
+            return None, False, f"Knowledge file '{filename}' escaped the knowledge directory and was skipped."
+        if not resolved.exists() or not resolved.is_file():
+            return None, False, None
+        text, truncated = read_bounded_knowledge_text(resolved)
+        return text, truncated, None
 
     async def _augment_goal_only_task_with_pre_plan(
         self,

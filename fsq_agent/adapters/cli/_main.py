@@ -496,6 +496,7 @@ def quick_test_run(
                 SandboxCommandSpec(
                     kind="case_create" if creating else "quick_test_run",
                     current_directory=cwd,
+                    project_root=project_root,
                     output_format=context.obj["output"],
                     non_interactive=context.obj["non_interactive"],
                     goal=resolved_goal,

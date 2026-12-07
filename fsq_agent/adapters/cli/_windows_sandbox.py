@@ -36,6 +36,7 @@ from fsq_agent.application import (
     SandboxBackend,
 )
 from fsq_agent.config import (
+    load_project_config,
     load_user_provider_config,
     load_windows_application_catalogue,
     resolve_run_store_root,
@@ -449,6 +450,7 @@ class SandboxCommandSpec:
     cli_wsb: bool = False
     expected_case_digests: Mapping[Path, str] | None = None
     recover_candidate: bool = False
+    project_root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -576,6 +578,7 @@ def _execute_in_locked_sandbox(
             external_case_files=external_case_files,
             expected_case_digests=spec.expected_case_digests,
             sandbox_reused=False if spec.cli_wsb else None,
+            knowledge_project_root=_resolve_explore_knowledge_project_root(spec),
         )
         if spec.sandbox_spec is not None and spec.sandbox_spec.setup:
             _write_sandbox_setup_scripts(staging_dir, spec.sandbox_spec.setup)
@@ -846,6 +849,7 @@ def _execute_attached(
             guest_out_dir=guest_out_dir,
             guest_snapshot=rf"{_GUEST_HOST_FSQ_SNAPSHOT}\{run_seq}",
             sandbox_reused=True,
+            knowledge_project_root=_resolve_explore_knowledge_project_root(spec),
         )
         _stage_guest_target_spec(spec, staging_dir)
         exec_proc = subprocess.Popen(  # noqa: S603
@@ -1439,6 +1443,157 @@ def _stage_runtime_dlls(
                     staged_pywin32_dlls.add(dll_key)
 
 
+def _resolve_explore_knowledge_project_root(spec: SandboxCommandSpec) -> Path | None:
+    if spec.kind not in {"case_create", "quick_test_run"}:
+        return None
+    if spec.project_root is not None:
+        return spec.project_root
+    try:
+        project_cfg = load_project_config(spec.current_directory)
+    except ConfigurationError:
+        return spec.current_directory
+    return project_cfg.root_dir if project_cfg is not None else spec.current_directory
+
+
+def _safe_resolve_wsb_knowledge_path(path: Path, *, message: str, action: str) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except (RuntimeError, OSError) as exc:
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message=message,
+            action=action,
+        ) from exc
+
+
+def _stage_explore_knowledge(staging_dir: Path, *, project_root: Path, platform: str = "windows") -> None:
+    resolved_root = project_root.expanduser().resolve()
+    fsq_tests_dir = resolved_root / "fsq-tests"
+    if not fsq_tests_dir.exists() and not fsq_tests_dir.is_symlink():
+        return
+    resolved_fsq_tests = _safe_resolve_wsb_knowledge_path(
+        fsq_tests_dir,
+        message="Project 'fsq-tests' path could not be resolved safely.",
+        action="Fix or remove the invalid fsq-tests path and retry.",
+    )
+    if not resolved_fsq_tests.is_relative_to(resolved_root) or not resolved_fsq_tests.is_dir():
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message="Project path 'fsq-tests' must be a contained directory.",
+            action="Fix or remove the invalid fsq-tests path and retry.",
+        )
+    knowledge_dir = resolved_fsq_tests / "knowledge"
+    if not knowledge_dir.exists() and not knowledge_dir.is_symlink():
+        return
+    resolved_knowledge = _safe_resolve_wsb_knowledge_path(
+        knowledge_dir,
+        message="Project knowledge path 'fsq-tests/knowledge' could not be resolved safely.",
+        action="Fix or remove the invalid fsq-tests/knowledge path and retry.",
+    )
+    if not resolved_knowledge.is_relative_to(resolved_root) or not resolved_knowledge.is_dir():
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message="Project knowledge path 'fsq-tests/knowledge' must be a contained directory.",
+            action="Fix or remove the invalid fsq-tests/knowledge path and retry.",
+        )
+    dest_root = staging_dir / "fsq-tests" / "knowledge"
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    project_md = resolved_knowledge / "project.md"
+    if project_md.exists() or project_md.is_symlink():
+        resolved_project_md = _safe_resolve_wsb_knowledge_path(
+            project_md,
+            message="Project knowledge file 'project.md' could not be resolved safely.",
+            action="Fix or remove the invalid fsq-tests/knowledge/project.md path and retry.",
+        )
+        if not resolved_project_md.is_relative_to(resolved_knowledge) or not resolved_project_md.is_file():
+            raise ApplicationError(
+                code=ApplicationErrorCode.CONFIGURATION_INVALID,
+                category=ApplicationErrorCategory.CONFIGURATION,
+                message="Project knowledge file 'project.md' must remain inside fsq-tests/knowledge.",
+                action="Fix or remove the invalid fsq-tests/knowledge/project.md path and retry.",
+            )
+        shutil.copyfile(resolved_project_md, dest_root / "project.md")
+
+    platform_dir = resolved_knowledge / platform
+    if not platform_dir.exists() and not platform_dir.is_symlink():
+        return
+    resolved_platform = _safe_resolve_wsb_knowledge_path(
+        platform_dir,
+        message=f"Platform knowledge path 'fsq-tests/knowledge/{platform}' could not be resolved safely.",
+        action="Fix or remove the invalid platform knowledge directory and retry.",
+    )
+    if not resolved_platform.is_relative_to(resolved_knowledge) or not resolved_platform.is_dir():
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message=f"Platform knowledge path 'fsq-tests/knowledge/{platform}' must be a contained directory.",
+            action="Fix or remove the invalid platform knowledge directory and retry.",
+        )
+    _copy_contained_knowledge_tree(resolved_platform, dest_root / platform, boundary_root=resolved_knowledge)
+
+
+def _copy_contained_knowledge_tree(
+    source_dir: Path,
+    dest_dir: Path,
+    *,
+    boundary_root: Path,
+    _visited: set[Path] | None = None,
+) -> None:
+    visited = _visited if _visited is not None else set()
+    resolved_source = _safe_resolve_wsb_knowledge_path(
+        source_dir,
+        message="Project knowledge directory could not be resolved safely.",
+        action="Remove invalid or circular symlinks under fsq-tests/knowledge and retry.",
+    )
+    if resolved_source in visited:
+        return
+    visited.add(resolved_source)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for current_root, dir_names, file_names in os.walk(source_dir, followlinks=False):
+        current_path = Path(current_root)
+        rel_dir = current_path.relative_to(source_dir)
+        target_dir = dest_dir / rel_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for dir_name in list(dir_names):
+            candidate_dir = current_path / dir_name
+            if candidate_dir.is_symlink():
+                resolved_dir = _safe_resolve_wsb_knowledge_path(
+                    candidate_dir,
+                    message="Project knowledge symlink could not be resolved safely.",
+                    action="Remove invalid or circular symlinks under fsq-tests/knowledge and retry.",
+                )
+                if not resolved_dir.is_relative_to(boundary_root):
+                    raise ApplicationError(
+                        code=ApplicationErrorCode.CONFIGURATION_INVALID,
+                        category=ApplicationErrorCategory.CONFIGURATION,
+                        message="Project knowledge symlink must not escape fsq-tests/knowledge.",
+                        action="Remove escaping symlinks under fsq-tests/knowledge and retry.",
+                    )
+                dir_names.remove(dir_name)
+                if resolved_dir.is_dir():
+                    _copy_contained_knowledge_tree(resolved_dir, target_dir / dir_name, boundary_root=boundary_root, _visited=visited)
+        for file_name in file_names:
+            candidate_file = current_path / file_name
+            resolved_file = _safe_resolve_wsb_knowledge_path(
+                candidate_file,
+                message="Project knowledge file symlink could not be resolved safely.",
+                action="Remove invalid or circular symlinks under fsq-tests/knowledge and retry.",
+            )
+            if not resolved_file.is_relative_to(boundary_root):
+                raise ApplicationError(
+                    code=ApplicationErrorCode.CONFIGURATION_INVALID,
+                    category=ApplicationErrorCategory.CONFIGURATION,
+                    message="Project knowledge symlink must not escape fsq-tests/knowledge.",
+                    action="Remove escaping symlinks under fsq-tests/knowledge and retry.",
+                )
+            if resolved_file.is_file():
+                shutil.copyfile(resolved_file, target_dir / file_name)
+
+
 def _stage_sandbox_files(
     *,
     staging_dir: Path,
@@ -1452,6 +1607,7 @@ def _stage_sandbox_files(
     guest_out_dir: str = _GUEST_OUT_DIR,
     guest_snapshot: str = _GUEST_HOST_FSQ_SNAPSHOT,
     sandbox_reused: bool | None = None,
+    knowledge_project_root: Path | None = None,
 ) -> None:
     site_dirs = _normalize_site_packages_dirs(site_packages)
     guest_site_dirs = tuple(_guest_site_mount_path(idx) for idx in range(max(len(site_dirs), 1)))
@@ -1466,6 +1622,8 @@ def _stage_sandbox_files(
     )
     # Target and Sandbox inputs were resolved on the host. Do not rediscover guest project defaults.
     (staging_dir / "fsq.yaml").write_text("{}\n", encoding="utf-8")
+    if knowledge_project_root is not None:
+        _stage_explore_knowledge(staging_dir, project_root=knowledge_project_root)
     if external_case_files:
         case_src_dir = staging_dir / "case_src"
         case_src_dir.mkdir(parents=True, exist_ok=True)

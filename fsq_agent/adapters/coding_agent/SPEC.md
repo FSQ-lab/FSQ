@@ -94,6 +94,7 @@ Owned-resource cleanup failure remains an independent reportable runtime failure
 - Runtime forwards the allocated context's explicit `capture_action_before` policy (default `False`) through `HarnessToolAdapter` to `StepRunner`. By default, driver `action` steps omit prepare screenshot capture across dynamic and Strict paths while preserving finalize screenshot capture and all other step-kind policies. The adapter never infers capture intent from tool names, executor kind, or artifact-store availability.
 - CLI and Control Plane inject the same runtime factory at composition boundaries.
 - The adapter does not migrate user configuration or historical Run files. CLI and HTTP/SSE field shapes, report schemas, evidence paths, and business verdict semantics remain independent of the concrete Python runtime name.
+- Pre-plan knowledge tools (`read_knowledge_index` and `read_knowledge_page`) validate containment of `project.md`, `index.md`, and resolved page files within their respective knowledge directories, and read text through `CodingAgentPolicy.read_bounded_knowledge_text` (32 KiB limit). Oversized entries return UTF-8-safe truncated text alongside `"truncated": true` and a safe `"warning"` field.
 
 ## Verification Scope
 

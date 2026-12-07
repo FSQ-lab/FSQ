@@ -635,7 +635,21 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
     if not available:
         raise _error("prerequisites", target_name=application, reason="target_unavailable")
     cancel()
-    _bind_runtime_paths(settings, _run_store_root(request.user_config_root), resolved_project_root / "fsq-tests" / request.platform)
+    try:
+        project_knowledge_dirs = _resolve_project_knowledge_dirs(resolved_project_root, request.platform)
+    except ConfigurationError as exc:
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message=str(exc),
+            action="Fix or remove the invalid fsq-tests/knowledge path and retry.",
+        ) from None
+    _bind_runtime_paths(
+        settings,
+        _run_store_root(request.user_config_root),
+        resolved_project_root / "fsq-tests" / request.platform,
+        knowledge_dirs=project_knowledge_dirs,
+    )
     cancel()
     return QuickTestPrepareResult(
         platform=request.platform,
@@ -722,11 +736,67 @@ def _run_store_root(user_config_root: Path | None) -> Path:
         raise _error("persistence_failed", reason="io_error" if _has_io_cause(exc) else "unsafe_run_store") from None
 
 
-def _bind_runtime_paths(settings: Settings, run_store_root: Path, cases_dir: Path) -> None:
+def _safe_resolve_knowledge_path(path: Path, *, message: str) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except (RuntimeError, OSError) as exc:
+        raise ConfigurationError(message) from exc
+
+
+def _resolve_project_knowledge_dirs(project_root: Path, platform: str) -> tuple[Path, Path] | None:
+    resolved_root = project_root.resolve()
+    fsq_tests_dir = resolved_root / "fsq-tests"
+    if not fsq_tests_dir.exists() and not fsq_tests_dir.is_symlink():
+        return None
+    resolved_fsq_tests = _safe_resolve_knowledge_path(
+        fsq_tests_dir,
+        message="Project 'fsq-tests' path could not be resolved safely.",
+    )
+    if not resolved_fsq_tests.is_relative_to(resolved_root):
+        raise ConfigurationError("Project 'fsq-tests' symlink must not escape the project root.")
+    if not resolved_fsq_tests.is_dir():
+        raise ConfigurationError("Project path 'fsq-tests' must be a directory.")
+    knowledge_dir = resolved_fsq_tests / "knowledge"
+    if not knowledge_dir.exists() and not knowledge_dir.is_symlink():
+        return None
+    resolved_knowledge = _safe_resolve_knowledge_path(
+        knowledge_dir,
+        message="Project knowledge path 'fsq-tests/knowledge' could not be resolved safely.",
+    )
+    if not resolved_knowledge.is_relative_to(resolved_root):
+        raise ConfigurationError("Project knowledge directory must remain inside the project root.")
+    if not resolved_knowledge.is_dir():
+        raise ConfigurationError("Project knowledge path 'fsq-tests/knowledge' must be a directory.")
+    platform_dir = resolved_knowledge / platform
+    if platform_dir.exists() or platform_dir.is_symlink():
+        resolved_platform = _safe_resolve_knowledge_path(
+            platform_dir,
+            message=f"Platform knowledge path 'fsq-tests/knowledge/{platform}' could not be resolved safely.",
+        )
+        if not resolved_platform.is_relative_to(resolved_knowledge):
+            raise ConfigurationError(f"Platform knowledge directory 'fsq-tests/knowledge/{platform}' must remain inside fsq-tests/knowledge.")
+        if not resolved_platform.is_dir():
+            raise ConfigurationError(f"Platform knowledge path 'fsq-tests/knowledge/{platform}' must be a directory.")
+    else:
+        resolved_platform = resolved_knowledge / platform
+    return resolved_knowledge, resolved_platform
+
+
+def _bind_runtime_paths(
+    settings: Settings,
+    run_store_root: Path,
+    cases_dir: Path,
+    *,
+    knowledge_dirs: tuple[Path, Path] | None = None,
+) -> None:
     # The low-level root also supplies the historical on-disk Run namespace.
     settings.workspace.root_dir = run_store_root
     settings.output.runs_dir = run_store_root / ".fsq" / "runs" / settings.harness.platform
     settings.cases.dir = cases_dir
+    if knowledge_dirs is not None:
+        knowledge_root, pre_plan_dir = knowledge_dirs
+        settings.agent_context.knowledge.root_dir = knowledge_root
+        settings.agent_context.knowledge.pre_plan.dir = pre_plan_dir
 
 
 _SAVE_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")

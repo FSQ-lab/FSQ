@@ -3201,3 +3201,214 @@ def test_has_active_target_window_reports_false_when_launched_app_closed(monkeyp
         assert driver.has_active_target_window() is False
     finally:
         driver.close()
+
+
+def test_is_owned_popup_admits_cross_process_owned_dialog_from_same_executable_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd, dialog_hwnd, other_dialog_hwnd = 66300, 459318, 459319
+    target_pid, sibling_edge_pid, foreign_pid = 7952, 8500, 9999
+    driver = PywinautoWindowsDriver(app_path=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", window_title_re=".*Edge")
+    pid_map = {hwnd: target_pid, dialog_hwnd: sibling_edge_pid, other_dialog_hwnd: foreign_pid}
+    exe_map = {
+        target_pid: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        sibling_edge_pid: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        foreign_pid: r"C:\Windows\System32\notepad.exe",
+    }
+    monkeypatch.setattr(driver, "_window_process_id", pid_map.get)
+    monkeypatch.setattr(driver, "_process_executable_path", exe_map.get)
+    monkeypatch.setattr(driver, "_window_owner_handle", lambda handle: hwnd if handle in {dialog_hwnd, other_dialog_hwnd} else 0)
+    monkeypatch.setattr(driver, "_window_class_name", lambda _handle: "#32770")
+    try:
+        assert driver._is_owned_popup(dialog_hwnd, hwnd, target_pid) is True
+        assert driver._is_owned_popup(other_dialog_hwnd, hwnd, target_pid) is False
+    finally:
+        driver.close()
+
+
+def test_is_owned_popup_admits_post_launch_same_pid_overlay_and_rejects_pre_existing_or_disjoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd, overlay_hwnd, pre_existing_hwnd, disjoint_hwnd = 66296, 262534, 262535, 262536
+    target_pid = 8024
+    driver = PywinautoWindowsDriver(app_path=r"C:\Apps\msedge.exe", window_title_re=".*Edge")
+    driver._launched = True
+    driver._pre_existing_handles = {pre_existing_hwnd}
+    monkeypatch.setattr(driver, "_window_process_id", lambda _handle: target_pid)
+    monkeypatch.setattr(driver, "_window_owner_handle", lambda _handle: 0)
+    monkeypatch.setattr(driver, "_window_class_name", lambda _handle: "Chrome_WidgetWin_1")
+    rect_map = {
+        hwnd: (100, 100, 900, 700),
+        overlay_hwnd: (100, 100, 900, 700),
+        pre_existing_hwnd: (100, 100, 900, 700),
+        disjoint_hwnd: (1000, 100, 1400, 700),
+    }
+    monkeypatch.setattr(driver, "_win32_window_rect", rect_map.get)
+    try:
+        assert driver._is_owned_popup(overlay_hwnd, hwnd, target_pid) is True
+        assert driver._is_owned_popup(pre_existing_hwnd, hwnd, target_pid) is False
+        assert driver._is_owned_popup(disjoint_hwnd, hwnd, target_pid) is False
+    finally:
+        driver.close()
+
+
+def test_is_owned_popup_admits_same_pid_system_menu_32768_and_rejects_other_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd, menu_hwnd, foreign_menu_hwnd = 7001, 7090, 7091
+    target_pid, foreign_pid = 8800, 9999
+    hidden_menu_hwnd = 7092
+    driver = PywinautoWindowsDriver(window_title_re=".*Target")
+    pid_map = {hwnd: target_pid, menu_hwnd: target_pid, hidden_menu_hwnd: target_pid, foreign_menu_hwnd: foreign_pid}
+    monkeypatch.setattr(driver, "_window_process_id", pid_map.get)
+    monkeypatch.setattr(driver, "_window_owner_handle", lambda _handle: 0)
+    monkeypatch.setattr(driver, "_is_win32_window_visible", lambda handle: handle != hidden_menu_hwnd)
+    monkeypatch.setattr(driver, "_window_class_name", lambda handle: "#32768" if handle in {menu_hwnd, hidden_menu_hwnd, foreign_menu_hwnd} else "Chrome_WidgetWin_1")
+    try:
+        assert driver._is_owned_popup(menu_hwnd, hwnd, target_pid) is True
+        assert driver._is_owned_popup(hidden_menu_hwnd, hwnd, target_pid) is False
+        assert driver._is_owned_popup(foreign_menu_hwnd, hwnd, target_pid) is False
+    finally:
+        driver.close()
+
+
+def test_screenshot_composites_cross_process_owned_dialog_from_same_executable(monkeypatch: pytest.MonkeyPatch) -> None:
+    target_hwnd, dialog_hwnd = 66300, 459318
+    target_pid, dialog_pid = 7952, 8500
+
+    class _BoundWindow:
+        handle = target_hwnd
+        process_id = target_pid
+
+    driver = PywinautoWindowsDriver(app_path=r"C:\Apps\msedge.exe", window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: _BoundWindow())
+    monkeypatch.setattr(driver, "_is_win32_window", lambda hwnd: hwnd in {target_hwnd, dialog_hwnd})
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _hwnd: False)
+    pid_map = {target_hwnd: target_pid, dialog_hwnd: dialog_pid}
+    monkeypatch.setattr(driver, "_window_process_id", pid_map.get)
+    monkeypatch.setattr(driver, "_window_owner_handle", lambda handle: target_hwnd if handle == dialog_hwnd else 0)
+    monkeypatch.setattr(driver, "_process_executable_path", lambda pid: r"C:\Apps\msedge.exe" if pid in {target_pid, dialog_pid} else None)
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda hwnd: (100, 50, 140, 90) if hwnd == target_hwnd else None)
+    monkeypatch.setattr(driver, "_enumerate_visible_owned_popups", lambda hwnd, pid, base_rect: [(dialog_hwnd, (110, 60, 125, 75))])
+    monkeypatch.setattr(
+        driver,
+        "_capture_window_via_print_window",
+        lambda hwnd: Image.new("RGB", (40, 40), (10, 20, 30)) if hwnd == target_hwnd else Image.new("RGB", (15, 15), (220, 120, 0)),
+    )
+    try:
+        decoded = Image.open(BytesIO(driver.screenshot()))
+        assert decoded.getpixel((2, 2)) == (10, 20, 30)
+        assert decoded.getpixel((15, 15)) == (220, 120, 0)
+    finally:
+        driver.close()
+
+
+def test_ui_snapshot_and_locator_lookup_include_active_system_menu_32768(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Rect:
+        def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+            self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        def mid_point(self) -> tuple[int, int]:
+            return (self.left + self.right) // 2, (self.top + self.bottom) // 2
+
+    class _MenuItem:
+        def __init__(self, title: str) -> None:
+            self._title = title
+            self.element_info = SimpleNamespace(control_type="MenuItem", automation_id="", class_name="", runtime_id=(2, hash(title)))
+
+        def window_text(self) -> str:
+            return self._title
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def is_visible(self) -> bool:
+            return True
+
+        def rectangle(self) -> _Rect:
+            return _Rect(120, 80, 300, 110)
+
+        def children(self) -> list[Any]:
+            return []
+
+    class _MenuWindow:
+        def __init__(self, items: list[_MenuItem]) -> None:
+            self._items = items
+            self.element_info = SimpleNamespace(control_type="Menu", automation_id="", class_name="#32768", runtime_id=(1, 32768))
+
+        def window_text(self) -> str:
+            return "System"
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def is_visible(self) -> bool:
+            return True
+
+        def rectangle(self) -> _Rect:
+            return _Rect(110, 70, 310, 200)
+
+        def children(self) -> list[Any]:
+            return list(self._items)
+
+        def descendants(self, **kwargs: Any) -> list[Any]:
+            ct = kwargs.get("control_type")
+            return [item for item in self._items if ct is None or item.element_info.control_type == ct]
+
+    class _MainWindow:
+        handle = 7001
+        element_info = SimpleNamespace(control_type="Window", automation_id="", class_name="Chrome_WidgetWin_1", runtime_id=(1, 7001))
+
+        def window_text(self) -> str:
+            return "Google - Microsoft Edge"
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def is_visible(self) -> bool:
+            return True
+
+        def rectangle(self) -> _Rect:
+            return _Rect(0, 0, 1200, 800)
+
+        def children(self) -> list[Any]:
+            return []
+
+        def descendants(self, **kwargs: Any) -> list[Any]:
+            return []
+
+        def child_window(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(exists=lambda: False)
+
+    menu_item = _MenuItem("Turn on vertical tabs")
+    menu_window = _MenuWindow([menu_item])
+    main_window = _MainWindow()
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_require_window", lambda: main_window)
+    monkeypatch.setattr(driver, "_active_system_menu_windows", lambda _window: [menu_window])
+
+    try:
+        snap = driver._ui_snapshot()
+        assert snap["format"] == "xml"
+        assert "Turn on vertical tabs" in snap["xml"]
+        assert "#32768" in snap["xml"]
+
+        resolved_literal = driver._resolve_control_once({"title": "Turn on vertical tabs", "control_type": "MenuItem"})
+        assert resolved_literal is menu_item
+
+        resolved_regex = driver._resolve_control_once({"title_re": "^Turn on vertical", "control_type": "MenuItem"})
+        assert resolved_regex is menu_item
+    finally:
+        driver.close()
+
+
+def test_validated_pointer_point_allows_active_system_menu_extending_outside_bound_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    target_hwnd, menu_hwnd = 7001, 7090
+    target_pid = 8800
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_require_window", lambda: SimpleNamespace(handle=target_hwnd))
+    monkeypatch.setattr(driver, "_window_process_id", lambda handle: target_pid if handle in {target_hwnd, menu_hwnd} else None)
+    monkeypatch.setattr(driver, "_enumerate_visible_system_menu_handles", lambda hwnd, pid: [menu_hwnd] if hwnd == target_hwnd and pid == target_pid else [])
+    rect_map = {target_hwnd: (100, 100, 500, 400), menu_hwnd: (480, 120, 650, 320)}
+    monkeypatch.setattr(driver, "_win32_window_rect", rect_map.get)
+    try:
+        assert driver._validated_pointer_point(560, 200, target_hwnd) == (560, 200)
+        with pytest.raises(LookupError, match="outside the bound window bounds"):
+            driver._validated_pointer_point(700, 200, target_hwnd)
+    finally:
+        driver.close()

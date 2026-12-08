@@ -26,6 +26,7 @@ from fsq_agent.application import (
     DoctorRequest,
     ExportRunReportRequest,
     GenerateRunHtmlRequest,
+    KnowledgeCheckRequest,
     ListRunsRequest,
     QuickTestContextRequest,
     QuickTestPrepareRequest,
@@ -34,6 +35,7 @@ from fsq_agent.application import (
     ShowRunRequest,
     build_quick_test_error_diagnosis,
     build_quick_test_run_diagnosis,
+    check_knowledge,
     complete_github_configuration,
     configure_azure_openai,
     configure_deepseek,
@@ -228,7 +230,7 @@ def _requested_output(args: list[str] | None) -> str:
     values = args or []
     if "--json" in values and "format" in values:
         return "json"
-    if "--json" in values and _requested_operation(values) in {"sandbox.status", "sandbox.stop"}:
+    if "--json" in values and _requested_operation(values) in {"knowledge.check", "sandbox.status", "sandbox.stop"}:
         return "json"
     for index, value in enumerate(values):
         if value == "--output" and index + 1 < len(values):
@@ -257,7 +259,7 @@ def _requested_operation(args: list[str] | None) -> str:
         positional.append(value)
     if not positional:
         return "fsq"
-    if positional[0] in {"case", "providers", "runs", "quick-test", "sandbox"} and len(positional) > 1:
+    if positional[0] in {"case", "knowledge", "providers", "runs", "quick-test", "sandbox"} and len(positional) > 1:
         return ".".join(positional[:2])
     return positional[0]
 
@@ -497,6 +499,7 @@ def quick_test_run(
                 SandboxCommandSpec(
                     kind="case_create" if creating else "quick_test_run",
                     current_directory=cwd,
+                    project_root=project_root,
                     output_format=context.obj["output"],
                     non_interactive=context.obj["non_interactive"],
                     goal=resolved_goal,
@@ -870,6 +873,40 @@ def case_format(context: click.Context, case_path: Path, check: bool, show_diff:
     if not result.valid:
         raise click.exceptions.Exit(ExitCode.USAGE)
     if not result.formatted:
+        raise click.exceptions.Exit(ExitCode.CASE_FAILED)
+
+
+@main.group(name="knowledge")
+def knowledge_group() -> None:
+    """Inspect and validate project knowledge under fsq-tests/knowledge/."""
+
+
+@knowledge_group.command(name="check")
+@click.argument("knowledge_path", required=False, type=click.Path(path_type=Path))
+@click.option("--json", "json_output", is_flag=True, help="Return structured static knowledge check diagnostics.")
+@click.pass_context
+def knowledge_check(context: click.Context, knowledge_path: Path | None, json_output: bool) -> None:
+    """Statically validate project knowledge without LLM calls or runtime startup."""
+    if json_output:
+        context.obj["output"] = "json"
+    try:
+        result = check_knowledge(KnowledgeCheckRequest(current_directory=Path.cwd(), knowledge_path=knowledge_path))
+    except ApplicationError as error:
+        _application_error(context, error)
+    if context.obj["output"] == "human":
+        status_label = "Valid" if result.valid else "Invalid"
+        platforms_label = ", ".join(result.platforms) if result.platforms else "none"
+        click.echo(
+            f"{status_label} knowledge: {result.root_path} "
+            f"(platforms: {platforms_label}; checked {result.checked_files} file{'s' if result.checked_files != 1 else ''}; "
+            f"{result.error_count} error{'s' if result.error_count != 1 else ''}, "
+            f"{result.warning_count} warning{'s' if result.warning_count != 1 else ''})"
+        )
+        for diagnostic in result.diagnostics:
+            click.echo(f"  [{diagnostic.severity}] {diagnostic.code}: {diagnostic.path} - {diagnostic.message}")
+    else:
+        _emit_terminal(context, result.model_dump(mode="json"))
+    if not result.valid:
         raise click.exceptions.Exit(ExitCode.CASE_FAILED)
 
 

@@ -72,9 +72,11 @@ from fsq_agent.application.contracts.cases import (
     CaseSaveRequest,
     CaseSaveResult,
 )
+from fsq_agent.application.contracts.knowledge import KnowledgeCheckDiagnostic, KnowledgeCheckRequest, KnowledgeCheckResult
 from fsq_agent.application.contracts.runs import ExportRunReportRequest, ExportRunReportResult, GetRunReportRequest, GetRunReportResult, ResolvedRunArtifact, ResolveRunArtifactRequest
 from fsq_agent.application.doctor import diagnose_host, diagnose_platform_settings
 from fsq_agent.application.environments import list_environments
+from fsq_agent.application.knowledge import check_knowledge
 from fsq_agent.application.providers import (
     complete_github_configuration,
     configure_azure_openai,
@@ -139,6 +141,9 @@ __all__ = [
     "GenerateRunHtmlResult",
     "GetRunReportRequest",
     "GetRunReportResult",
+    "KnowledgeCheckDiagnostic",
+    "KnowledgeCheckRequest",
+    "KnowledgeCheckResult",
     "ListRunsRequest",
     "ListRunsResult",
     "PlatformDiagnosticContext",
@@ -180,6 +185,7 @@ __all__ = [
     "ShowRunResult",
     "build_quick_test_error_diagnosis",
     "build_quick_test_run_diagnosis",
+    "check_knowledge",
     "complete_github_configuration",
     "configure_azure_openai",
     "configure_deepseek",

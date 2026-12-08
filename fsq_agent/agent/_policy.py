@@ -15,6 +15,7 @@ from fsq_agent.agent._pre_plan import (
 from fsq_agent.agent._prompt import PromptModelBuilder, PromptRenderer
 from fsq_agent.agent._structured_output import coerce_agent_final_output, coerce_string_list, serialize_agent_final_output
 from fsq_agent.agent._verification_task import VERIFICATION_AGENT_INSTRUCTIONS, VerificationEvidenceBuilder
+from fsq_agent.knowledge import MAX_KNOWLEDGE_FILE_BYTES, read_bounded_knowledge_text
 from fsq_agent.models import AgentFinalOutput, AgentPromptConfig, KnowledgeBundle, SkillBundle, StepResult, Task
 
 
@@ -30,6 +31,7 @@ Judge only verification_goal, preserving explicit exact text, objective outcomes
 Report readback/repair only if already observed while the Harness was open. No closing or post-close repair, new execution loop, synthetic budget, or assumed refund is authorized. The structured envelope's completion is not proof of goal success."""
     read_knowledge_index_schema = ReadKnowledgeIndexArgs
     read_knowledge_page_schema = ReadKnowledgePageArgs
+    max_knowledge_file_bytes = MAX_KNOWLEDGE_FILE_BYTES
 
     def build_pre_plan_input(self, reference_text: str, knowledge: KnowledgeBundle, skills: list[SkillBundle], **kwargs: Any) -> str:
         return build_pre_plan_input(reference_text, knowledge, skills, **kwargs)
@@ -39,6 +41,9 @@ Report readback/repair only if already observed while the Harness was open. No c
 
     def safe_page_relative_path(self, value: str) -> Path | None:
         return safe_page_relative_path(value)
+
+    def read_bounded_knowledge_text(self, path: Path, *, max_bytes: int = MAX_KNOWLEDGE_FILE_BYTES) -> tuple[str, bool]:
+        return read_bounded_knowledge_text(path, max_bytes=max_bytes)
 
     def coerce_agent_final_output(self, output: Any) -> AgentFinalOutput | None:
         return coerce_agent_final_output(output)

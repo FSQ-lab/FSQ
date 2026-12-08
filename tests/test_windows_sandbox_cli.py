@@ -684,6 +684,125 @@ def test_sitecustomize_source_guards_comtypes_and_uses_shared_mount_constants() 
     compile(bootstrap, "guest_bootstrap.py", "exec")
 
 
+def test_guest_bootstrap_enables_file_extensions_before_running_guest_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import runpy
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from fsq_agent.adapters.cli._windows_sandbox import _render_guest_bootstrap_source
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    snapshot_dir = tmp_path / "snapshot"
+    snapshot_dir.mkdir()
+    (out_dir / "command.json").write_text(
+        json.dumps({"cwd": str(tmp_path), "cli_args": ["--version"], "sandbox_reused": False}),
+        encoding="utf-8",
+    )
+    (out_dir / "_run_job.py").write_text("", encoding="utf-8")
+
+    events: list[tuple[object, ...]] = []
+
+    class _FakeKey:
+        def __enter__(self) -> object:
+            return "fake-key-handle"
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    fake_winreg = SimpleNamespace(
+        HKEY_CURRENT_USER="HKCU",
+        KEY_SET_VALUE=0x0002,
+        REG_DWORD=4,
+        CreateKeyEx=lambda root, sub_key, reserved, access: (events.append(("create", root, sub_key, reserved, access)), _FakeKey())[1],
+        SetValueEx=lambda key, name, reserved, reg_type, value: events.append(("set", key, name, reserved, reg_type, value)),
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+
+    def _fake_run_guest_command(cmd: list[str], **kwargs: object) -> int:
+        events.append(("run_guest_command", cmd))
+        return 0
+
+    fake_helpers = {
+        "isolated_guest_user_config": lambda _root: nullcontext(),
+        "run_guest_command": _fake_run_guest_command,
+    }
+
+    bootstrap_path = out_dir / "guest_bootstrap.py"
+    bootstrap_path.write_text(
+        _render_guest_bootstrap_source(guest_out_dir=str(out_dir), guest_snapshot=str(snapshot_dir)),
+        encoding="utf-8",
+    )
+    namespace = runpy.run_path(str(bootstrap_path))
+    main_fn = namespace["main"]
+    main_fn.__globals__["run_path"] = lambda _path: fake_helpers
+    main_fn.__globals__["GUEST_FSQ"] = tmp_path / "guest_fsq"
+
+    rc = main_fn()
+    assert rc == 0
+    assert events[0] == (
+        "create",
+        "HKCU",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+        0,
+        0x0002,
+    )
+    assert events[1] == ("set", "fake-key-handle", "HideFileExt", 0, 4, 0)
+    assert events[2][0] == "run_guest_command"
+
+
+def test_guest_bootstrap_file_extensions_failure_is_best_effort(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import runpy
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from fsq_agent.adapters.cli._windows_sandbox import _render_guest_bootstrap_source
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    snapshot_dir = tmp_path / "snapshot"
+    snapshot_dir.mkdir()
+    (out_dir / "command.json").write_text(
+        json.dumps({"cwd": str(tmp_path), "cli_args": ["--version"], "sandbox_reused": False}),
+        encoding="utf-8",
+    )
+    (out_dir / "_run_job.py").write_text("", encoding="utf-8")
+
+    def _raise_os_error(*_args: object) -> None:
+        raise OSError("registry unavailable")
+
+    fake_winreg = SimpleNamespace(
+        HKEY_CURRENT_USER="HKCU",
+        KEY_SET_VALUE=0x0002,
+        REG_DWORD=4,
+        CreateKeyEx=_raise_os_error,
+        SetValueEx=_raise_os_error,
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+
+    ran: list[bool] = []
+    fake_helpers = {
+        "isolated_guest_user_config": lambda _root: nullcontext(),
+        "run_guest_command": lambda _cmd, **_kwargs: (ran.append(True), 0)[1],
+    }
+
+    bootstrap_path = out_dir / "guest_bootstrap.py"
+    bootstrap_path.write_text(
+        _render_guest_bootstrap_source(guest_out_dir=str(out_dir), guest_snapshot=str(snapshot_dir)),
+        encoding="utf-8",
+    )
+    namespace = runpy.run_path(str(bootstrap_path))
+    main_fn = namespace["main"]
+    main_fn.__globals__["run_path"] = lambda _path: fake_helpers
+    main_fn.__globals__["GUEST_FSQ"] = tmp_path / "guest_fsq"
+
+    rc = main_fn()
+    assert rc == 0
+    assert ran == [True]
+
+
 def test_stage_runtime_dlls_uses_fallback_dirs_and_includes_pywin32_and_optional_dlls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from fsq_agent.adapters.cli._windows_sandbox import _stage_sandbox_files
 
@@ -1861,6 +1980,175 @@ def test_wsb_setup_commands_waits_briefly_for_vsmb_stderr_flush_on_nonzero_raw_e
     assert 1 <= len(bounded_sleeps) <= 10
     assert sum(bounded_sleeps) <= 0.5 + 1e-9
     assert empty_exc.value.details["exit_code"] == 1
+
+
+def test_wsb_client_window_sizing_clamps_to_work_area_and_minimizes_without_activation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from fsq_agent.adapters.cli import _windows_sandbox as wsb_mod
+
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    class _FakeUser32:
+        def SystemParametersInfoW(self, action: int, _param: int, rect_ptr: object, _winini: int) -> int:
+            assert action == wsb_mod._SPI_GETWORKAREA
+            rect = rect_ptr._obj  # type: ignore[attr-defined]
+            rect.left = 10
+            rect.top = 20
+            rect.right = 1376
+            rect.bottom = 788
+            return 1
+
+        def SetWindowPos(self, hwnd: int, insert_after: int, x: int, y: int, cx: int, cy: int, flags: int) -> int:
+            calls.append(("SetWindowPos", (hwnd, insert_after, x, y, cx, cy, flags)))
+            return 1
+
+        def SetForegroundWindow(self, hwnd: int) -> int:
+            calls.append(("SetForegroundWindow", (hwnd,)))
+            return 1
+
+        def ShowWindow(self, hwnd: int, cmd: int) -> int:
+            calls.append(("ShowWindow", (hwnd, cmd)))
+            return 1
+
+    fake_windll = SimpleNamespace(user32=_FakeUser32())
+    monkeypatch.setattr(wsb_mod.os, "name", "nt")
+    monkeypatch.setattr(wsb_mod.ctypes, "windll", fake_windll, raising=False)
+    monkeypatch.setattr(wsb_mod, "_find_sandbox_client_hwnd", lambda: 777)
+
+    assert wsb_mod._sandbox_client_target_rect() == (10, 20, 1366, 768)
+
+    wsb_mod._send_window_to_bottom_restore_foreground(777, 999)
+    wsb_mod._minimize_sandbox_client_window()
+
+    assert calls == [
+        ("SetWindowPos", (777, wsb_mod._HWND_BOTTOM, 10, 20, 1366, 768, wsb_mod._SWP_NOACTIVATE)),
+        ("SetForegroundWindow", (999,)),
+        ("ShowWindow", (777, wsb_mod._SW_SHOWMINNOACTIVE)),
+    ]
+
+
+def test_wsb_client_window_sizing_uses_default_1600x1000_on_large_display(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from fsq_agent.adapters.cli import _windows_sandbox as wsb_mod
+
+    class _LargeUser32:
+        def SystemParametersInfoW(self, _action: int, _param: int, rect_ptr: object, _winini: int) -> int:
+            rect = rect_ptr._obj  # type: ignore[attr-defined]
+            rect.left = 0
+            rect.top = 0
+            rect.right = 2560
+            rect.bottom = 1400
+            return 1
+
+    monkeypatch.setattr(wsb_mod.os, "name", "nt")
+    monkeypatch.setattr(wsb_mod.ctypes, "windll", SimpleNamespace(user32=_LargeUser32()), raising=False)
+    assert wsb_mod._sandbox_client_target_rect() == (0, 0, 1600, 1000)
+
+
+def test_wsb_explore_stages_isolated_knowledge_and_strict_replay_skips_it(tmp_path: Path) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import (
+        SandboxCommandSpec,
+        _resolve_explore_knowledge_project_root,
+        _stage_sandbox_files,
+    )
+    from fsq_agent.application import ApplicationErrorCode
+
+    project_root = tmp_path / "repo"
+    knowledge = project_root / "fsq-tests" / "knowledge"
+    (knowledge / "windows" / "pages").mkdir(parents=True)
+    (knowledge / "web" / "pages").mkdir(parents=True)
+    (knowledge / "project.md").write_text("# Global", encoding="utf-8")
+    (knowledge / "windows" / "index.md").write_text("# Win Index", encoding="utf-8")
+    (knowledge / "windows" / "pages" / "settings.md").write_text("# Win Settings", encoding="utf-8")
+    (knowledge / "web" / "pages" / "home.md").write_text("# Web Home", encoding="utf-8")
+
+    create_spec = SandboxCommandSpec(kind="case_create", current_directory=project_root, project_root=project_root, output_format="json", non_interactive=True)
+    replay_spec = SandboxCommandSpec(kind="case_test", current_directory=project_root, project_root=project_root, output_format="json", non_interactive=True)
+    assert _resolve_explore_knowledge_project_root(create_spec) == project_root
+    assert _resolve_explore_knowledge_project_root(replay_spec) is None
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    _stage_sandbox_files(
+        staging_dir=staging,
+        guest_cwd=r"C:\fsq_sandbox",
+        guest_cli_args=["case", "create"],
+        include_package_root=False,
+        sandbox_reused=True,
+        knowledge_project_root=project_root,
+    )
+    assert (staging / "fsq-tests" / "knowledge" / "project.md").read_text(encoding="utf-8") == "# Global"
+    assert (staging / "fsq-tests" / "knowledge" / "windows" / "index.md").read_text(encoding="utf-8") == "# Win Index"
+    assert (staging / "fsq-tests" / "knowledge" / "windows" / "pages" / "settings.md").read_text(encoding="utf-8") == "# Win Settings"
+    assert not (staging / "fsq-tests" / "knowledge" / "web").exists()
+
+    # Strict replay staging does not copy knowledge.
+    staging_replay = tmp_path / "staging_replay"
+    staging_replay.mkdir()
+    _stage_sandbox_files(
+        staging_dir=staging_replay,
+        guest_cwd=r"C:\fsq_sandbox",
+        guest_cli_args=["case", "test"],
+        include_package_root=False,
+        sandbox_reused=True,
+        knowledge_project_root=_resolve_explore_knowledge_project_root(replay_spec),
+    )
+    assert not (staging_replay / "fsq-tests").exists()
+
+    # Escaping symlink inside windows/pages is rejected.
+    outside_secret = tmp_path / "outside.md"
+    outside_secret.write_text("secret", encoding="utf-8")
+    try:
+        (knowledge / "windows" / "pages" / "escape.md").symlink_to(outside_secret)
+    except OSError:
+        return
+    staging_bad = tmp_path / "staging_bad"
+    staging_bad.mkdir()
+    with pytest.raises(ApplicationError) as exc_info:
+        _stage_sandbox_files(
+            staging_dir=staging_bad,
+            guest_cwd=r"C:\fsq_sandbox",
+            guest_cli_args=["case", "create"],
+            include_package_root=False,
+            sandbox_reused=True,
+            knowledge_project_root=project_root,
+        )
+    assert exc_info.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+
+    # Non-directory fsq-tests and non-directory platform knowledge dir are rejected.
+    bad_root = tmp_path / "bad_repo"
+    bad_root.mkdir()
+    (bad_root / "fsq-tests").write_text("not a dir", encoding="utf-8")
+    staging_bad_root = tmp_path / "staging_bad_root"
+    staging_bad_root.mkdir()
+    with pytest.raises(ApplicationError) as bad_root_err:
+        _stage_sandbox_files(
+            staging_dir=staging_bad_root,
+            guest_cwd=r"C:\fsq_sandbox",
+            guest_cli_args=["case", "create"],
+            include_package_root=False,
+            sandbox_reused=True,
+            knowledge_project_root=bad_root,
+        )
+    assert bad_root_err.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+
+    bad_plat_root = tmp_path / "bad_plat_repo"
+    (bad_plat_root / "fsq-tests" / "knowledge").mkdir(parents=True)
+    (bad_plat_root / "fsq-tests" / "knowledge" / "windows").write_text("not a dir", encoding="utf-8")
+    staging_bad_plat = tmp_path / "staging_bad_plat"
+    staging_bad_plat.mkdir()
+    with pytest.raises(ApplicationError) as bad_plat_err:
+        _stage_sandbox_files(
+            staging_dir=staging_bad_plat,
+            guest_cwd=r"C:\fsq_sandbox",
+            guest_cli_args=["case", "create"],
+            include_package_root=False,
+            sandbox_reused=True,
+            knowledge_project_root=bad_plat_root,
+        )
+    assert bad_plat_err.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
 
 
 def test_guest_provider_snapshot_syncs_gh_cli_and_stamps_only_guest_copy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

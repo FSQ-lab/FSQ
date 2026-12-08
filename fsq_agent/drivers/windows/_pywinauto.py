@@ -95,6 +95,11 @@ SW_SHOWNOACTIVATE = 4
 SW_SHOWMINNOACTIVE = 7
 SMTO_ERRORONEXIT = 0x0020
 GW_OWNER = 4
+_SYSTEM_MENU_WINDOW_CLASS = "#32768"
+_SYSTEM_MENU_HOVER_SETTLE_SECONDS = 0.05
+_RIGHT_CLICK_HOVER_SETTLE_SECONDS = 0.05
+_HOVER_APPROACH_OFFSET_PX = 2
+_HOVER_APPROACH_SETTLE_SECONDS = 0.03
 _ERROR_INVALID_WINDOW_HANDLE = 1400
 PW_RENDERFULLCONTENT = 0x00000002
 BI_RGB = 0
@@ -816,6 +821,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             coords = self._validated_pointer_point(params.point.x, params.point.y, hwnd)
             mouse = self._mouse_module()
             self._require_foreground(hwnd)
+            self._settle_system_menu_hover(mouse, coords, hwnd)
             if params.double:
                 mouse.double_click(coords=coords, button=button)
             else:
@@ -827,6 +833,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 hwnd = self._ensure_window_foreground_if_configured()
             mouse = self._mouse_module()
             self._require_foreground(hwnd)
+            self._settle_system_menu_hover(mouse, coords, hwnd)
             if params.double:
                 mouse.double_click(coords=coords, button=button)
             else:
@@ -880,6 +887,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             coords = self._validated_pointer_point(params.point.x, params.point.y, hwnd)
             mouse = self._mouse_module()
             self._require_foreground(hwnd)
+            self._settle_right_click_hover(mouse, coords)
             mouse.click(coords=coords, button="right")
             return self._passed()
         if params.anchor is not None or hwnd is not None:
@@ -888,6 +896,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 hwnd = self._ensure_window_foreground_if_configured()
             mouse = self._mouse_module()
             self._require_foreground(hwnd)
+            self._settle_right_click_hover(mouse, coords)
             mouse.click(coords=coords, button="right")
             return self._passed()
         control, retried = self._control_with_retry_flag(params)
@@ -936,14 +945,19 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     def _hover_on(self, params: WindowsHoverOnParams) -> dict[str, object]:
         hwnd = self._ensure_window_foreground_if_configured()
         retried = False
+        control_bounds: tuple[int, int, int, int] | None = None
         if params.point is not None:
             point = self._validated_pointer_point(params.point.x, params.point.y, hwnd)
         else:
-            point, retried = self._resolve_pointer_coords(params, hwnd, validate_center=False)
+            point, retried, control_bounds = self._resolve_pointer_coords_with_bounds(params, hwnd, validate_center=False)
         if retried:
             hwnd = self._ensure_window_foreground_if_configured()
+        approach = self._hover_approach_point(point, hwnd, control_bounds=control_bounds)
         mouse = self._mouse_module()
         self._require_foreground(hwnd)
+        if approach is not None:
+            mouse.move(coords=approach)
+            time.sleep(_HOVER_APPROACH_SETTLE_SECONDS)
         mouse.move(coords=point)
         return self._passed()
 
@@ -1414,9 +1428,19 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     def _ui_snapshot(self) -> dict[str, object]:
         window = self._require_window()
         state = {"count": 0, "truncated": False}
+        menu_elements: list[ElementTree.Element] = []
+        for menu_window in self._active_system_menu_windows(window):
+            if state["count"] >= UI_SNAPSHOT_MAX_NODES:
+                state["truncated"] = True
+                break
+            menu_el = self._extract_xml_element(menu_window, depth=1, seen=set(), state=state)
+            if menu_el is not None:
+                menu_elements.append(menu_el)
         xml_root = self._extract_xml_element(window, depth=0, seen=set(), state=state)
         if xml_root is None:
             return empty_compacted_envelope(empty_root_tag="Window", max_depth=UI_SNAPSHOT_MAX_DEPTH, max_xml_chars=UI_SNAPSHOT_MAX_XML_CHARS)
+        for menu_el in menu_elements:
+            xml_root.append(menu_el)
         try:
             compacted = compact_xml_element_tree(
                 xml_root,
@@ -1758,18 +1782,37 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         return mouse
 
     def _control_center(self, control: Any, *, require_positive_area: bool = False) -> tuple[int, int]:
+        point, _bounds = self._control_center_with_bounds(control, require_positive_area=require_positive_area)
+        return point
+
+    def _control_center_with_bounds(
+        self,
+        control: Any,
+        *,
+        require_positive_area: bool = False,
+    ) -> tuple[tuple[int, int], tuple[int, int, int, int] | None]:
         rect = control.rectangle()
-        if require_positive_area and all(hasattr(rect, attr) for attr in ("left", "top", "right", "bottom")):
+        bounds = self._extract_positive_rect_bounds(rect)
+        if require_positive_area and bounds is None and all(hasattr(rect, attr) for attr in ("left", "top", "right", "bottom")):
             left, top, right, bottom = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
             if right <= left or bottom <= top:
                 raise LookupError(f"Windows control has non-positive bounds ({left}, {top}, {right}, {bottom}).")
         midpoint = rect.mid_point()
         if hasattr(midpoint, "x") and hasattr(midpoint, "y"):
-            return int(midpoint.x), int(midpoint.y)
+            return (int(midpoint.x), int(midpoint.y)), bounds
         x, y = midpoint
-        return int(x), int(y)
+        return (int(x), int(y)), bounds
 
     def _anchored_control_point(self, control: Any, anchor: WindowsAnchor, hwnd: int | None) -> tuple[int, int]:
+        point, _bounds = self._anchored_control_point_with_bounds(control, anchor, hwnd)
+        return point
+
+    def _anchored_control_point_with_bounds(
+        self,
+        control: Any,
+        anchor: WindowsAnchor,
+        hwnd: int | None,
+    ) -> tuple[tuple[int, int], tuple[int, int, int, int]]:
         rect_fn = getattr(control, "rectangle", None)
         raw_rect = rect_fn() if callable(rect_fn) else None
         if raw_rect is None:
@@ -1786,7 +1829,99 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         raw_y = round(top + height * anchor.y)
         x = min(max(raw_x, left), right - 1)
         y = min(max(raw_y, top), bottom - 1)
-        return self._validated_pointer_point(x, y, hwnd)
+        return self._validated_pointer_point(x, y, hwnd), (left, top, right, bottom)
+
+    def _point_in_authorized_popup(self, x: int, y: int, hwnd: int | None) -> bool:
+        if hwnd is None:
+            return False
+        target_pid = self._window_process_id(hwnd)
+        if target_pid is None:
+            return False
+        for _popup_hwnd, popup_rect in self._enumerate_visible_owned_popups(hwnd, target_pid, None):
+            p_left, p_top, p_right, p_bottom = popup_rect
+            if p_right > p_left and p_bottom > p_top and p_left <= x < p_right and p_top <= y < p_bottom:
+                return True
+        return False
+
+    def _point_in_active_system_menu(self, x: int, y: int, hwnd: int | None) -> bool:
+        if hwnd is None:
+            return False
+        target_pid = self._window_process_id(hwnd)
+        if target_pid is None:
+            return False
+        for menu_hwnd in self._enumerate_visible_system_menu_handles(hwnd, target_pid):
+            menu_rect = self._win32_window_rect(menu_hwnd)
+            if menu_rect is None:
+                continue
+            m_left, m_top, m_right, m_bottom = menu_rect
+            if m_right > m_left and m_bottom > m_top and m_left <= x < m_right and m_top <= y < m_bottom:
+                return True
+        return False
+
+    def _settle_system_menu_hover(self, mouse: Any, coords: tuple[int, int], hwnd: int | None) -> None:
+        if not self._point_in_active_system_menu(coords[0], coords[1], hwnd):
+            return
+        move = getattr(mouse, "move", None)
+        if callable(move):
+            move(coords=coords)
+            time.sleep(_SYSTEM_MENU_HOVER_SETTLE_SECONDS)
+
+    def _settle_right_click_hover(self, mouse: Any, coords: tuple[int, int]) -> None:
+        move = getattr(mouse, "move", None)
+        if callable(move):
+            move(coords=coords)
+            time.sleep(_RIGHT_CLICK_HOVER_SETTLE_SECONDS)
+
+    def _hover_bounds_for_point(
+        self,
+        point: tuple[int, int],
+        hwnd: int | None,
+        *,
+        control_bounds: tuple[int, int, int, int] | None = None,
+    ) -> tuple[int, int, int, int] | None:
+        x, y = point
+        if control_bounds is not None:
+            left, top, right, bottom = control_bounds
+            if right > left and bottom > top and left <= x < right and top <= y < bottom:
+                return control_bounds
+        if hwnd is not None:
+            rect = self._win32_window_rect(hwnd)
+            if rect is not None:
+                left, top, right, bottom = rect
+                if right > left and bottom > top and left <= x < right and top <= y < bottom:
+                    return rect
+            target_pid = self._window_process_id(hwnd)
+            if target_pid is not None:
+                for _popup_hwnd, popup_rect in self._enumerate_visible_owned_popups(hwnd, target_pid, None):
+                    p_left, p_top, p_right, p_bottom = popup_rect
+                    if p_right > p_left and p_bottom > p_top and p_left <= x < p_right and p_top <= y < p_bottom:
+                        return popup_rect
+                for menu_hwnd in self._enumerate_visible_system_menu_handles(hwnd, target_pid):
+                    menu_rect = self._win32_window_rect(menu_hwnd)
+                    if menu_rect is None:
+                        continue
+                    m_left, m_top, m_right, m_bottom = menu_rect
+                    if m_right > m_left and m_bottom > m_top and m_left <= x < m_right and m_top <= y < m_bottom:
+                        return menu_rect
+        return None
+
+    def _hover_approach_point(
+        self,
+        point: tuple[int, int],
+        hwnd: int | None,
+        *,
+        control_bounds: tuple[int, int, int, int] | None = None,
+    ) -> tuple[int, int] | None:
+        bounds = self._hover_bounds_for_point(point, hwnd, control_bounds=control_bounds)
+        if bounds is None:
+            return None
+        left, top, right, bottom = bounds
+        x, y = point
+        for offset in range(_HOVER_APPROACH_OFFSET_PX, 0, -1):
+            for cand_x, cand_y in ((x - offset, y), (x + offset, y), (x, y - offset), (x, y + offset)):
+                if left <= cand_x < right and top <= cand_y < bottom and (cand_x, cand_y) != point:
+                    return (cand_x, cand_y)
+        return None
 
     def _validated_pointer_point(self, x: int, y: int, hwnd: int | None) -> tuple[int, int]:
         if not self._has_window_target():
@@ -1798,7 +1933,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         left, top, right, bottom = rect
         if right <= left or bottom <= top:
             raise LookupError(f"Windows bound window has non-positive bounds ({left}, {top}, {right}, {bottom}).")
-        if not (left <= x < right and top <= y < bottom):
+        if not (left <= x < right and top <= y < bottom) and not self._point_in_authorized_popup(x, y, hwnd):
             raise LookupError(f"Windows pointer coordinate ({x}, {y}) is outside the bound window bounds ({left}, {top}, {right}, {bottom}).")
         return int(x), int(y)
 
@@ -2203,16 +2338,73 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             return 0
         return int(owner)
 
-    def _is_owned_popup(self, candidate: int, hwnd: int, target_pid: int) -> bool:
-        seen: set[int] = set()
-        while candidate != hwnd:
-            if not candidate or candidate in seen or len(seen) >= 2048 or self._window_process_id(candidate) != target_pid:
-                return False
-            seen.add(candidate)
-            candidate = self._window_owner_handle(candidate)
-        return True
+    def _is_same_target_executable_pid(self, pid: int, target_pid: int) -> bool:
+        if pid == target_pid:
+            return True
+        target_exe = self._safe_normalized_process_path(target_pid)
+        if target_exe is None:
+            return False
+        return self._safe_normalized_process_path(pid) == target_exe
 
-    def _enumerate_visible_owned_popups(self, hwnd: int, target_pid: int, base_rect: _WindowRect) -> list[tuple[int, _WindowRect]]:
+    def _rects_intersect(self, first: _WindowRect, second: _WindowRect) -> bool:
+        f_left, f_top, f_right, f_bottom = first
+        s_left, s_top, s_right, s_bottom = second
+        if f_right <= f_left or f_bottom <= f_top or s_right <= s_left or s_bottom <= s_top:
+            return False
+        return not (f_right <= s_left or f_left >= s_right or f_bottom <= s_top or f_top >= s_bottom)
+
+    def _is_system_menu_window(self, candidate: int, target_pid: int) -> bool:
+        if candidate <= 0 or self._window_process_id(candidate) != target_pid:
+            return False
+        if not self._is_win32_window_visible(candidate):
+            return False
+        try:
+            class_name = self._window_class_name(candidate)
+        except Exception:  # noqa: BLE001 - treat inaccessible/disappeared windows as non-menu.
+            return False
+        return class_name == _SYSTEM_MENU_WINDOW_CLASS
+
+    def _is_post_launch_same_pid_overlay(self, candidate: int, hwnd: int, target_pid: int, *, owner_verified_zero: bool = False) -> bool:
+        if not self._launched or candidate <= 0 or candidate == hwnd or candidate in self._pre_existing_handles:
+            return False
+        if self._window_process_id(candidate) != target_pid:
+            return False
+        if not owner_verified_zero and self._window_owner_handle(candidate) != 0:
+            return False
+        base_rect = self._win32_window_rect(hwnd)
+        cand_rect = self._win32_window_rect(candidate)
+        if base_rect is None or cand_rect is None:
+            return False
+        return self._rects_intersect(base_rect, cand_rect)
+
+    def _is_owned_popup(self, candidate: int, hwnd: int, target_pid: int) -> bool:
+        if candidate <= 0:
+            return False
+        if candidate == hwnd:
+            return True
+        seen: set[int] = set()
+        current = candidate
+        first_owner: int | None = None
+        while current != hwnd:
+            if not current or current in seen or len(seen) >= 2048:
+                break
+            cand_pid = self._window_process_id(current)
+            if cand_pid is None or not self._is_same_target_executable_pid(cand_pid, target_pid):
+                break
+            seen.add(current)
+            owner = self._window_owner_handle(current)
+            if current == candidate:
+                first_owner = owner
+            current = owner
+        if current == hwnd:
+            return True
+        if self._is_system_menu_window(candidate, target_pid):
+            return True
+        if first_owner is not None and first_owner != 0:
+            return False
+        return self._is_post_launch_same_pid_overlay(candidate, hwnd, target_pid, owner_verified_zero=(first_owner == 0))
+
+    def _enumerate_visible_system_menu_handles(self, hwnd: int, target_pid: int) -> list[int]:
         if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:
             return []
         import ctypes
@@ -2227,7 +2419,56 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         is_window_visible.argtypes = [wintypes.HWND]
         is_window_visible.restype = wintypes.BOOL
 
-        base_left, base_top, base_right, base_bottom = base_rect
+        menus: list[int] = []
+
+        def _callback(candidate: int, _lparam: int) -> bool:
+            cand = int(candidate)
+            if cand <= 0 or cand == hwnd:
+                return True
+            if not is_window_visible(cand) or self._is_window_iconic(cand):
+                return True
+            if self._is_system_menu_window(cand, target_pid):
+                menus.append(cand)
+            return True
+
+        with suppress(OSError):
+            enum_windows(enum_proc(_callback), 0)
+        return menus
+
+    def _active_system_menu_windows(self, window: Any) -> list[Any]:
+        hwnd = self._real_window_handle(window)
+        if hwnd is None:
+            return []
+        target_pid = self._window_process_id(hwnd)
+        if target_pid is None:
+            return []
+        handles = self._enumerate_visible_system_menu_handles(hwnd, target_pid)
+        if not handles:
+            return []
+        result: list[Any] = []
+        with suppress(Exception):
+            application_cls = self._application_cls()
+            for menu_hwnd in handles:
+                with suppress(Exception):
+                    connected = application_cls(backend=self.backend_kind).connect(handle=menu_hwnd)
+                    result.append(connected.window(handle=menu_hwnd).wrapper_object())
+        return result
+
+    def _enumerate_visible_owned_popups(self, hwnd: int, target_pid: int, base_rect: _WindowRect | None) -> list[tuple[int, _WindowRect]]:
+        if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:
+            return []
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        enum_windows = user32.EnumWindows
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        enum_windows.argtypes = [enum_proc, wintypes.LPARAM]
+        enum_windows.restype = wintypes.BOOL
+        is_window_visible = user32.IsWindowVisible
+        is_window_visible.argtypes = [wintypes.HWND]
+        is_window_visible.restype = wintypes.BOOL
+
         popups_top_to_bottom: list[tuple[int, _WindowRect]] = []
 
         def _callback(candidate: int, _lparam: int) -> bool:
@@ -2235,8 +2476,6 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             if cand == hwnd or cand <= 0:
                 return True
             if not is_window_visible(cand) or self._is_window_iconic(cand):
-                return True
-            if self._window_process_id(cand) != target_pid:
                 return True
             try:
                 if not self._is_owned_popup(cand, hwnd, target_pid):
@@ -2249,7 +2488,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             p_left, p_top, p_right, p_bottom = popup_rect
             if p_right <= p_left or p_bottom <= p_top:
                 return True
-            if p_right <= base_left or p_left >= base_right or p_bottom <= base_top or p_top >= base_bottom:
+            if base_rect is not None and not self._rects_intersect(popup_rect, base_rect):
                 return True
             popups_top_to_bottom.append((cand, popup_rect))
             return True
@@ -2266,7 +2505,8 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             try:
                 with suppress(Exception):
                     popup_image = self._capture_window_via_print_window(popup_hwnd)
-                    if self._window_process_id(popup_hwnd) != target_pid:
+                    popup_pid = self._window_process_id(popup_hwnd)
+                    if popup_pid is None or (popup_pid != target_pid and not self._is_owned_popup(popup_hwnd, hwnd, target_pid)):
                         continue
                     offset_x = popup_rect[0] - base_left
                     offset_y = popup_rect[1] - base_top
@@ -2444,8 +2684,17 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 time.sleep(min(remaining, _LOCATOR_LOOKUP_POLL_SECONDS))
 
     def _resolve_control_once(self, locator: dict[str, Any]) -> Any:
-        if "title_re" in locator:
-            return self._visible_control_from_locator(self._require_window(), locator)
+        window = self._require_window()
+        if "title_re" in locator or "parent_title_re" in locator:
+            try:
+                return self._visible_control_from_locator(window, locator)
+            except LookupError as exc:
+                if "Multiple visible" in str(exc):
+                    raise
+                for menu_window in self._active_system_menu_windows(window):
+                    with suppress(LookupError):
+                        return self._visible_control_from_locator(menu_window, locator)
+                raise
 
         kwargs: dict[str, Any] = {}
         title = locator.get("title")
@@ -2459,21 +2708,47 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             kwargs["class_name"] = locator["class_name"]
         index = locator.get("index")
         kwargs["found_index"] = (index - 1) if isinstance(index, int) and index >= 1 else 0
-        window = self._require_window()
         control = self._child_window(window=window, **kwargs)
         if control is not None and control.exists():
             return control.wrapper_object()
+        for menu_window in self._active_system_menu_windows(window):
+            with suppress(LookupError):
+                return self._visible_control_from_locator(menu_window, locator, exact_control_titles=True)
         raise self._control_lookup_error(kwargs)
 
+    @staticmethod
+    def _extract_positive_rect_bounds(raw_rect: Any) -> tuple[int, int, int, int] | None:
+        if raw_rect is None or not all(hasattr(raw_rect, attr) for attr in ("left", "top", "right", "bottom")):
+            return None
+        try:
+            left, top, right, bottom = int(raw_rect.left), int(raw_rect.top), int(raw_rect.right), int(raw_rect.bottom)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if right <= left or bottom <= top:
+            return None
+        return (left, top, right, bottom)
+
     def _resolve_pointer_coords(self, params: Any, hwnd: int | None, *, validate_center: bool) -> tuple[tuple[int, int], bool]:
+        point, retried, _bounds = self._resolve_pointer_coords_with_bounds(params, hwnd, validate_center=validate_center)
+        return point, retried
+
+    def _resolve_pointer_coords_with_bounds(
+        self,
+        params: Any,
+        hwnd: int | None,
+        *,
+        validate_center: bool,
+    ) -> tuple[tuple[int, int], bool, tuple[int, int, int, int] | None]:
         if "_control" in self.__dict__:
             control = self._control(params)
             anchor = getattr(params, "anchor", None)
             if anchor is not None:
-                return self._anchored_control_point(control, anchor, hwnd), False
-            return self._control_center(control), False
+                point, bounds = self._anchored_control_point_with_bounds(control, anchor, hwnd)
+            else:
+                point, bounds = self._control_center_with_bounds(control)
+            return point, False, bounds
         data = params.model_dump(mode="python", exclude_none=True)
-        return self._resolve_locator_point(
+        return self._resolve_locator_point_with_bounds(
             data["locator"],
             anchor=getattr(params, "anchor", None),
             hwnd=hwnd,
@@ -2488,6 +2763,22 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         hwnd: int | None,
         validate_center: bool,
     ) -> tuple[tuple[int, int], bool]:
+        point, retried, _bounds = self._resolve_locator_point_with_bounds(
+            locator,
+            anchor=anchor,
+            hwnd=hwnd,
+            validate_center=validate_center,
+        )
+        return point, retried
+
+    def _resolve_locator_point_with_bounds(
+        self,
+        locator: dict[str, Any],
+        *,
+        anchor: WindowsAnchor | None,
+        hwnd: int | None,
+        validate_center: bool,
+    ) -> tuple[tuple[int, int], bool, tuple[int, int, int, int] | None]:
         lookup_deadline = time.monotonic() + _LOCATOR_LOOKUP_TIMEOUT_SECONDS
         geom_deadline: float | None = None
         geom_attempts = 0
@@ -2502,9 +2793,9 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             retried = retried or control_retried
             try:
                 if anchor is not None:
-                    point = self._anchored_control_point(control, anchor, hwnd)
+                    point, bounds = self._anchored_control_point_with_bounds(control, anchor, hwnd)
                 else:
-                    point = self._control_center(control, require_positive_area=validate_center)
+                    point, bounds = self._control_center_with_bounds(control, require_positive_area=validate_center)
             except Exception as exc:
                 if not _is_transient_uia_com_error(exc):
                     raise
@@ -2519,13 +2810,13 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 time.sleep(min(remaining, _UIA_TRANSIENT_RETRY_POLL_SECONDS))
             else:
                 if anchor is None and validate_center and hwnd is not None:
-                    # Validate center against bound window when bounds are readable.
+                    # Validate center against bound window (or authorized popup) when bounds are readable.
                     rect = self._win32_window_rect(hwnd)
                     if rect is not None:
                         left, top, right, bottom = rect
-                        if right > left and bottom > top and not (left <= point[0] < right and top <= point[1] < bottom):
+                        if right > left and bottom > top and not (left <= point[0] < right and top <= point[1] < bottom) and not self._point_in_authorized_popup(point[0], point[1], hwnd):
                             raise LookupError(f"Windows pointer coordinate ({point[0]}, {point[1]}) is outside the bound window bounds ({left}, {top}, {right}, {bottom}).")
-                return point, retried
+                return point, retried, bounds
 
     def _visible_control_from_locator(self, scope: Any, locator: dict[str, Any], *, exact_control_titles: bool = False) -> Any:
         parent_kwargs = self._parent_locator_kwargs(locator)
@@ -2566,7 +2857,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         return window.child_window(**kwargs)
 
     def _parent_locator_kwargs(self, locator: dict[str, Any]) -> dict[str, Any]:
-        return {key: value for key in ("title", "control_type", "automation_id") if isinstance(value := locator.get(f"parent_{key}"), str) and value.strip()}
+        return {key: value for key in ("title", "title_re", "control_type", "automation_id") if isinstance(value := locator.get(f"parent_{key}"), str) and value.strip()}
 
     def _target_locator_kwargs(self, locator: dict[str, Any]) -> dict[str, Any]:
         return {key: value for key in ("title", "title_re", "control_type", "automation_id", "class_name") if isinstance(value := locator.get(key), str) and value.strip()}

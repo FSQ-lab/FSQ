@@ -768,11 +768,19 @@ def _missing_captures(step: RunnerStepResult) -> list[dict[str, object]]:
         if enabled:
             required.extend({"phase": phase, "kind": kind} for kind in policy.get("artifact_kinds", []))
     entered_invoke = any(item.phase in {"invoke", "settle", "finalize"} for item in step.phase_reports)
-    prepare_aborted = not entered_invoke and any(item.phase == "prepare" and item.status != "passed" for item in step.phase_reports)
+    prepare_phases = [item for item in step.phase_reports if item.phase == "prepare"]
+    prepare_aborted = not entered_invoke and any(item.status != "passed" for item in prepare_phases)
+    prepare_pre_capture_aborted = (
+        prepare_aborted
+        and (step.failure_category == "configuration_error" or any(item.failure_category == "configuration_error" for item in prepare_phases))
+        and not step.evidence_errors
+        and not any(ref.availability == "failed" for item in prepare_phases for ref in item.artifact_refs)
+    )
     return [
         {"step_id": step.step_id, "phase": item["phase"], "kind": item["kind"], "reason": "required_capture_missing"}
         for item in required
         if not (item["phase"] == "finalize" and prepare_aborted)
+        and not (item["phase"] == "prepare" and prepare_pre_capture_aborted)
         and not any(
             (ref.step_execution_id or ref.step_id) == (step.step_execution_id or step.step_id)
             and (ref.kind == item["kind"] or ref.metadata.get("requested_kind") == item["kind"] or ref.metadata.get("requested_artifact_kind") == item["kind"])

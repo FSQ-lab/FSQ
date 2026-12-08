@@ -6,7 +6,7 @@ import json
 import pytest
 
 from fsq_agent.agent import CodingAgentPolicy
-from fsq_agent.models import AgentFinalOutput, AgentPromptConfig, StepResult, Task
+from fsq_agent.models import AgentFinalOutput, AgentPromptConfig, KnowledgeBundle, StepResult, Task
 
 
 def _task_envelope(prompt):
@@ -82,3 +82,30 @@ def test_fallback_preserves_reference_description_and_explicit_constraints():
     assert task.planning_reference_text in goal
     assert task.acceptance_criteria[0] in goal
     assert envelope["key_actions"] == []
+
+
+def test_execution_instructions_include_stable_browser_locator_and_url_assertion_guidance():
+    policy = CodingAgentPolicy()
+    rendered = policy.build_agent_prompt(AgentPromptConfig(), KnowledgeBundle(), [])
+
+    assert "TabItem" in rendered
+    assert "RootWebArea" in rendered
+    assert "contains" in rendered
+    assert "?zx=" in rendered
+    assert "title_re" in rendered
+    assert "parent_title_re" in rendered
+
+
+def test_pre_plan_and_verification_include_semantic_url_and_empty_state_equivalence():
+    policy = CodingAgentPolicy()
+    pre_plan_text = policy.pre_plan_instructions
+    verifier_text = policy.verification_instructions
+    bundle = json.loads(policy.build_verification_input(Task(id="url-empty", description="Verify bing.com and empty search."), []))
+    bundle_instructions = "\n".join(bundle["instructions"])
+
+    for text in (pre_plan_text, verifier_text, bundle_instructions):
+        assert "bing.com" in text
+        assert "No results found" in text
+        assert "echoed query suffix" in text
+        assert "standalone exact-string equality" in text
+        assert "exact" in text.lower()

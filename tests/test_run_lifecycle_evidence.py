@@ -132,6 +132,228 @@ def test_freeze_skips_finalize_required_capture_when_step_aborted_in_prepare(tmp
     assert "required_evidence_incomplete" not in report.run["gate"]["reasons"]
 
 
+def test_explore_prepare_pre_capture_configuration_error_does_not_block_success_or_report(tmp_path: Path) -> None:
+    metadata = allocate_run(workspace=tmp_path, workspace_name="demo", platform="windows", source_id="goal", mode="explore", source=RunSource(kind="goal", goal_summary="Verify order"))
+    run_dir = tmp_path / ".fsq/runs/windows" / metadata.run_id
+    store = ArtifactStore(run_dir)
+    recorder = EvidenceRecorder(run_id=metadata.run_id, output_dir=run_dir)
+
+    bad_step = recorder.allocate_step_identity(ExecutableStep(step_id="step-1", source_step_id="order-check", invocation_path=("root", "order"), action_name="assert_elements_order", kind="assertion"))
+    recorder.record_event(
+        RunnerEvent(event_type="step_start", run_id=metadata.run_id, **bad_step.model_dump(include={"step_id", "source_step_id", "step_execution_id", "invocation_path", "attempt_index"}))
+    )
+    recorder.record_step_result(
+        RunnerStepResult(
+            step_id=bad_step.step_id,
+            source_step_id=bad_step.source_step_id,
+            step_execution_id=bad_step.step_execution_id,
+            invocation_path=bad_step.invocation_path,
+            action_name=bad_step.action_name,
+            kind="assertion",
+            status="failed",
+            failure_category="configuration_error",
+            error_message="Missing required parameter: elements",
+            phase_reports=[
+                StepPhaseReport(
+                    step_id=bad_step.step_id,
+                    phase="prepare",
+                    status="failed",
+                    failure_category="configuration_error",
+                    error_message="Missing required parameter: elements",
+                )
+            ],
+            metadata={"evidence_policy": {"capture_before": True, "capture_after": False, "artifact_kinds": ["screenshot"]}},
+        )
+    )
+
+    ok_step = recorder.allocate_step_identity(
+        ExecutableStep(step_id="step-2", source_step_id="order-check-2", invocation_path=("root", "order-2"), action_name="assert_elements_order", kind="assertion")
+    )
+    recorder.record_event(
+        RunnerEvent(event_type="step_start", run_id=metadata.run_id, **ok_step.model_dump(include={"step_id", "source_step_id", "step_execution_id", "invocation_path", "attempt_index"}))
+    )
+    before_ref = store.write_bytes(
+        kind="screenshot",
+        step_id=ok_step.step_id,
+        phase="prepare",
+        name="before-assert",
+        data=b"\x89PNG\r\n\x1a\nfake",
+    ).model_copy(update={"step_execution_id": ok_step.step_execution_id})
+    recorder.record_event(
+        RunnerEvent(
+            event_type="artifact_captured",
+            run_id=metadata.run_id,
+            **ok_step.model_dump(include={"step_id", "source_step_id", "step_execution_id", "invocation_path", "attempt_index"}),
+            phase="prepare",
+            payload={"artifact": before_ref.model_dump(mode="json")},
+        )
+    )
+    recorder.record_step_result(
+        RunnerStepResult(
+            step_id=ok_step.step_id,
+            source_step_id=ok_step.source_step_id,
+            step_execution_id=ok_step.step_execution_id,
+            invocation_path=ok_step.invocation_path,
+            action_name=ok_step.action_name,
+            kind="assertion",
+            action_status="passed",
+            status="passed",
+            phase_reports=[
+                StepPhaseReport(step_id=ok_step.step_id, phase="prepare", status="passed", artifact_refs=[before_ref]),
+                StepPhaseReport(step_id=ok_step.step_id, phase="invoke", status="passed"),
+                StepPhaseReport(step_id=ok_step.step_id, phase="finalize", status="passed"),
+            ],
+            evidence_refs=[before_ref.artifact_id],
+            metadata={"evidence_policy": {"capture_before": True, "capture_after": False, "artifact_kinds": ["screenshot"]}},
+        )
+    )
+    recorder.write_manifest()
+    bundle = EvidenceRecorder.recover_bundle(run_dir)
+    assert bundle.completeness == "complete"
+
+    service = RunLifecycleService()
+    frozen = service.freeze(
+        run_dir,
+        metadata,
+        bundle=bundle,
+        verification=VerificationResult(status="success", summary="Element order verified."),
+    )
+    final_metadata = service.finalize(run_dir, metadata, execution_result=frozen)
+    assert frozen.outcome == "success"
+    assert frozen.evidence["status"] == "complete"
+    assert not any(err.get("phase") == "prepare" and err.get("reason") == "required_capture_missing" for err in frozen.evidence["errors"])
+    assert frozen.evidence["errors"] == []
+
+    report = RunReportService().project(run_dir, final_metadata.model_dump(mode="json"), bundle)
+    assert report.evidence["status"] == "complete"
+    assert report.evidence["required_missing"] == []
+    assert report.run["gate"]["status"] == "passed"
+    assert "required_evidence_incomplete" not in report.run["gate"]["reasons"]
+
+
+def test_strict_prepare_pre_capture_configuration_error_fails_without_missing_capture(tmp_path: Path) -> None:
+    run_dir, metadata = _run(tmp_path)
+    recorder = EvidenceRecorder(run_id=metadata.run_id, output_dir=run_dir)
+    step = recorder.allocate_step_identity(ExecutableStep(step_id="step-1", action_name="assert_elements_order", kind="assertion"))
+    recorder.record_event(
+        RunnerEvent(event_type="step_start", run_id=metadata.run_id, **step.model_dump(include={"step_id", "source_step_id", "step_execution_id", "invocation_path", "attempt_index"}))
+    )
+    recorder.record_step_result(
+        RunnerStepResult(
+            step_id=step.step_id,
+            source_step_id=step.source_step_id,
+            step_execution_id=step.step_execution_id,
+            invocation_path=step.invocation_path,
+            action_name=step.action_name,
+            kind="assertion",
+            status="failed",
+            failure_category="configuration_error",
+            error_message="Missing required parameter: elements",
+            phase_reports=[
+                StepPhaseReport(
+                    step_id=step.step_id,
+                    phase="prepare",
+                    status="failed",
+                    failure_category="configuration_error",
+                    error_message="Missing required parameter: elements",
+                )
+            ],
+            metadata={"evidence_policy": {"capture_before": True, "capture_after": False, "artifact_kinds": ["screenshot"]}},
+        )
+    )
+    recorder.write_manifest()
+    bundle = EvidenceRecorder.recover_bundle(run_dir)
+    assert bundle.completeness == "complete"
+
+    service = RunLifecycleService()
+    frozen = service.freeze(run_dir, metadata, bundle=bundle)
+    final_metadata = service.finalize(run_dir, metadata, execution_result=frozen)
+    assert frozen.outcome == "failed"
+    assert frozen.evidence["status"] == "complete"
+    assert frozen.evidence["errors"] == []
+    assert not any(err.get("phase") == "prepare" and err.get("reason") == "required_capture_missing" for err in frozen.evidence["errors"])
+
+    report = RunReportService().project(run_dir, final_metadata.model_dump(mode="json"), bundle)
+    assert report.evidence["status"] == "complete"
+    assert report.evidence["required_missing"] == []
+    assert "required_evidence_incomplete" not in report.run["gate"]["reasons"]
+
+
+@pytest.mark.parametrize("mode", ["explore", "strict"])
+def test_prepare_artifact_error_still_fails_closed_as_evidence_error(tmp_path: Path, mode: str) -> None:
+    source = RunSource(kind="goal", goal_summary="Verify order") if mode == "explore" else RunSource(kind="case", case_id="order")
+    metadata = allocate_run(workspace=tmp_path, workspace_name="demo", platform="windows", source_id="order", mode=mode, source=source)
+    run_dir = tmp_path / ".fsq/runs/windows" / metadata.run_id
+    store = ArtifactStore(run_dir)
+    recorder = EvidenceRecorder(run_id=metadata.run_id, output_dir=run_dir)
+    step = recorder.allocate_step_identity(ExecutableStep(step_id="step-1", action_name="assert_elements_order", kind="assertion"))
+    recorder.record_event(
+        RunnerEvent(event_type="step_start", run_id=metadata.run_id, **step.model_dump(include={"step_id", "source_step_id", "step_execution_id", "invocation_path", "attempt_index"}))
+    )
+    failed_ref = store.capture_failure(
+        kind="screenshot",
+        step_id=step.step_id,
+        phase="prepare",
+        name="before-assert",
+        error=RuntimeError("screenshot capture failed"),
+    ).model_copy(update={"step_execution_id": step.step_execution_id})
+    recorder.record_event(
+        RunnerEvent(
+            event_type="artifact_failed",
+            run_id=metadata.run_id,
+            **step.model_dump(include={"step_id", "source_step_id", "step_execution_id", "invocation_path", "attempt_index"}),
+            phase="prepare",
+            payload={"artifact": failed_ref.model_dump(mode="json")},
+        )
+    )
+    recorder.record_step_result(
+        RunnerStepResult(
+            step_id=step.step_id,
+            source_step_id=step.source_step_id,
+            step_execution_id=step.step_execution_id,
+            invocation_path=step.invocation_path,
+            action_name=step.action_name,
+            kind="assertion",
+            status="failed",
+            failure_category="artifact_error",
+            error_message="screenshot capture failed",
+            phase_reports=[
+                StepPhaseReport(
+                    step_id=step.step_id,
+                    phase="prepare",
+                    status="failed",
+                    failure_category="artifact_error",
+                    error_message="screenshot capture failed",
+                    artifact_refs=[failed_ref],
+                )
+            ],
+            evidence_refs=[failed_ref.artifact_id],
+            evidence_errors=[{"phase": "prepare", "kind": "screenshot", "message": "screenshot capture failed"}],
+            metadata={"evidence_policy": {"capture_before": True, "capture_after": False, "artifact_kinds": ["screenshot"]}},
+        )
+    )
+    recorder.write_manifest()
+    bundle = EvidenceRecorder.recover_bundle(run_dir)
+    assert bundle.completeness == "partial"
+
+    service = RunLifecycleService()
+    frozen = service.freeze(
+        run_dir,
+        metadata,
+        bundle=bundle,
+        verification=VerificationResult(status="success", summary="Model claimed success.") if mode == "explore" else None,
+    )
+    final_metadata = service.finalize(run_dir, metadata, execution_result=frozen)
+    assert frozen.outcome == "error"
+    assert frozen.evidence["status"] == "partial"
+    assert any(err.get("phase") == "prepare" and err.get("reason") == "required_capture_missing" for err in frozen.evidence["errors"])
+
+    report = RunReportService().project(run_dir, final_metadata.model_dump(mode="json"), bundle)
+    assert report.evidence["status"] == "partial"
+    assert any(item.get("phase") == "prepare" and item.get("kind") == "screenshot" for item in report.evidence["required_missing"])
+    assert report.run["gate"]["status"] == "error"
+
+
 @pytest.mark.parametrize("variant", ["matched_retry", "waiting", "different_occurrence", "not_a_retry", "missing_retry_capture", "session_error", "session_artifact"])
 def test_explore_recovery_requires_complete_matching_retry_and_no_session_errors(tmp_path: Path, variant: str) -> None:
     metadata = allocate_run(workspace=tmp_path, workspace_name="demo", platform="windows", source_id="goal", mode="explore", source=RunSource(kind="goal", goal_summary="Open Notepad"))

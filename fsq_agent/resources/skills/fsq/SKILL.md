@@ -238,6 +238,55 @@ Validate the `case.test` terminal suite result, per-Case Run IDs and statuses, a
 process exit. Missing completion stays unknown; never automatically retry or
 author, reconstruct, repair, or copy YAML to make a run pass.
 
+## Project knowledge and failure drift triage
+
+Project-specific UI knowledge lives under `<project-root>/fsq-tests/knowledge/`
+alongside `<project-root>/fsq-tests/<platform>/` Cases:
+
+- `project.md`: cross-platform app launch assumptions, test data/account prerequisites,
+  common dialogs, and global gotchas (keep concise, ~100 lines).
+- `<platform>/index.md`: minimal route index with an embedded `page_knowledge_index_v1`
+  JSON block (`page_id`, relative `file` such as `pages/<module>.md`, module/name, intents).
+- `<platform>/pages/<page_id>.md`: single-page or single-module high-signal notes
+  with four fixed sections (~150-200 lines, under the 32 KiB per-file limit):
+  1. Entry Navigation (User POV: menu paths, shortcuts, URLs)
+  2. Stable Locators (verified `title_re`, `parent_title_re`, `automation_id`, `anchor`)
+  3. Operations & Verification Surfaces (how to confirm persistence in a second view)
+  4. Known Gotchas (timing, focus, dialogs, non-clickable centers)
+
+Runtime boundary:
+
+- `case create` (Explore) discovers `fsq-tests/knowledge/` automatically with zero
+  configuration (including isolated read-only staging in Windows Sandbox) and loads
+  only `project.md`, `<platform>/index.md`, and on-demand `pages/*.md` nodes.
+- `case test` (Strict Replay) never reads, binds, or stages `fsq-tests/knowledge/`.
+
+Bootstrap and incremental distillation:
+
+- Do not rewrite project knowledge after every Explore run. Distill verified locators,
+  navigation paths, and gotchas only after a new or updated `.fsq.yaml` passes cold
+  Strict Replay (`case test`), or in the same PR as a legitimate product UI change.
+- Merge updates incrementally without deleting untouched entries. Keep all knowledge
+  edits in the Git working tree for normal PR / `git diff` review; never commit silently.
+- Because product code, Cases, and knowledge live in the same Git repository, use
+  Git history (`git log`) rather than manually maintained version/commit metadata.
+
+Three-way failure drift triage (on `case test` FAIL or INCONCLUSIVE):
+
+Inspect the Run's persisted facts (`runs show` / `run.json`), failed step error and
+locator query, before/after screenshots, corresponding `pages/<module>.md`, and recent
+product `git diff`, then classify strictly into one category:
+
+1. `Knowledge drift`: screenshots confirm the product works, but navigation/labels/controls
+   changed legitimately. Update `fsq-tests/knowledge/<platform>/pages/<module>.md`,
+   then update or re-record the Case and verify with `case test`.
+2. `Harness gap`: the UI and locator are reasonable, but an FSQ driver, wait, or capture
+   limitation caused the failure. Report or fix the FSQ harness; do not pollute project
+   knowledge with workarounds.
+3. `Product bug`: evidence proves the product violated expected behavior. Preserve the
+   hard failure and unmodified Run evidence; never edit project knowledge or weaken
+   assertions to make a product defect pass.
+
 ## Provider-free Web troubleshooting fallback
 
 Only explicit troubleshooting selection uses `assets/getting-started.web.fsq.yaml`

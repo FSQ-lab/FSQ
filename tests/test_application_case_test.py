@@ -601,3 +601,82 @@ def test_web_strict_explicit_denying_resolver_is_strictly_honored(tmp_path, monk
     assert result.status == "inconclusive"
     assert not [entry for entry in driver.calls if entry[0] == "screenshot"]
     assert "privacy_blocked" in (run / "core-report.md").read_text()
+
+
+def test_suggest_preserves_execution_result_steps_and_loads_module_knowledge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    case_dir = tmp_path / "fsq-tests" / "web" / "settings"
+    case_dir.mkdir(parents=True)
+    case_path = case_dir / "open_settings.fsq.yaml"
+    case_path.write_text("schemaVersion: fsq.ai-test/v1\nname: Open Settings\nplatform: web\n", encoding="utf-8")
+
+    knowledge_dir = tmp_path / "fsq-tests" / "knowledge"
+    (knowledge_dir / "web" / "pages").mkdir(parents=True)
+    (knowledge_dir / "project.md").write_text("# Global\nAlways wait for shell ready.\n", encoding="utf-8")
+    (knowledge_dir / "web" / "pages" / "settings.md").write_text("## Stable Locators\nUse role=button name='Settings'.\n", encoding="utf-8")
+
+    run_dir = tmp_path / "quick-test/.fsq/runs/web/run-exec"
+    run_dir.mkdir(parents=True)
+    exec_result_path = run_dir / "execution-result.json"
+    exec_result_path.write_text(
+        json.dumps(
+            {
+                "run_id": "run-exec",
+                "outcome": "failed",
+                "summary": "Step 2 failed: locator not found.",
+                "failed_step": "step_2",
+                "counts": {"total": 2, "passed": 1, "failed": 1},
+                "primary_failure": {"category": "element_not_found", "message": "Settings button missing"},
+                "verification": {"status": "not_requested"},
+                "steps": [
+                    {"step_id": "step_1", "action": "navigate", "status": "passed"},
+                    {"step_id": "step_2", "action": "click", "status": "failed", "error": "Element not found"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(replay_module, "_resolve_web_channel_and_executable", lambda _: ("chrome", tmp_path / "chrome"))
+    monkeypatch.setattr(
+        replay_module,
+        "execute_strict_replay_core",
+        lambda **kwargs: SimpleNamespace(
+            run_id="run-exec",
+            run_dir=run_dir,
+            status="failed",
+            summary="Step 2 failed: locator not found.",
+            artifact=SimpleNamespace(path=exec_result_path),
+            report_html_path=None,
+            execution_result_path=exec_result_path,
+            evidence_manifest_path=None,
+            duration_ms=42,
+            warnings=[],
+        ),
+    )
+
+    class CapturingAnalyzer:
+        def analyze(self, *, parsed_case, execution_report, knowledge_context=None):
+            captured["execution_report"] = execution_report
+            captured["knowledge_context"] = knowledge_context
+            return CaseSuggestionAnalysis(
+                summary="Locator drifted",
+                suggestions=({"kind": "knowledge_drift", "message": "Use role=button name='Settings'"},),
+            )
+
+    monkeypatch.setattr(case_test_module, "build_case_suggestion_analyzer", lambda _: CapturingAnalyzer())
+    request = QuickTestSuiteReplayRequest(current_directory=tmp_path, platform="web", case_paths=[case_path], suggest=True, user_config_root=tmp_path)
+    suite = run_case_test(request)
+    assert suite.status == "failed"
+    report_arg = captured["execution_report"]
+    assert isinstance(report_arg, dict)
+    assert report_arg["summary"]["failed_step"] == "step_2"
+    assert report_arg["summary"]["primary_failure"]["category"] == "element_not_found"
+    assert len(report_arg["steps"]) == 2
+    assert report_arg["steps"][1]["error"] == "Element not found"
+
+    knowledge_arg = captured["knowledge_context"]
+    assert isinstance(knowledge_arg, dict)
+    assert knowledge_arg["module"] == "settings"
+    assert "Always wait for shell ready." in knowledge_arg["items"]["project.md"]
+    assert "Use role=button name='Settings'." in knowledge_arg["items"]["web/pages/settings.md"]

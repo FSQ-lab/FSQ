@@ -4,6 +4,12 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-08
+
+- Add `fsq providers configure github_copilot --gh [--model MODEL]` to reuse local `gh auth login` (`github.com`) credentials with direct-bearer persistence in `~/.fsq/auth/`, automatic host-side token-diff sync with keep-or-fallback GPT-5+ model selection, one-time reactive `401` refresh in saved-model discovery and connection testing, and Windows Sandbox host pre-snapshot sync (#171).
+- Add static zero-LLM `fsq knowledge check [PATH] [--json]` validation and inject bounded `project.md` / module-matched page knowledge plus structured execution step facts into `fsq case test --suggest` analysis (#170).
+- Bound `ArtifactStore` slug lengths to prevent Windows `MAX_PATH` errors during evidence persistence (#169).
+
 ## [0.5.0] - 2026-12-08
 
 - Add cross-platform `RelativeAnchor` pointer targeting across Web (`clickOn`, `hoverOn`) and macOS, Android, and iOS (#160, #161), and bump `appium-connect-agent` to `0.1.8` (#162).
@@ -263,7 +269,8 @@ Release preparation; this entry does not establish a published package, tag, or 
 
 - This is an alpha release. Public APIs and Case authoring details may evolve before 1.0.
 
-[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/FSQ-lab/FSQ/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/FSQ-lab/FSQ/compare/v0.4.9...v0.5.0
 [0.4.9]: https://github.com/FSQ-lab/FSQ/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/FSQ-lab/FSQ/compare/v0.4.7...v0.4.8

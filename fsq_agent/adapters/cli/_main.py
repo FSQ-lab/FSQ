@@ -39,6 +39,7 @@ from fsq_agent.application import (
     complete_github_configuration,
     configure_azure_openai,
     configure_deepseek,
+    configure_github_copilot_from_gh,
     configure_google_gemini,
     configure_kimi,
     configure_openai,
@@ -929,39 +930,55 @@ def providers() -> None:
 @click.option("--model", default=None, help="Model or deployment name to activate.")
 @click.option("--api-key", default=None, help="API key for the selected Provider.")
 @click.option("--region", type=click.Choice(["cn", "global"]), default=None, help="Kimi API region (kimi only).")
+@click.option("--gh", "use_gh", is_flag=True, default=False, help="Reuse local GitHub CLI (gh auth login) credentials (github_copilot only).")
 @click.pass_context
-def providers_configure(context: click.Context, name: str, base_url: str | None, model: str | None, api_key: str | None, region: str | None) -> None:
+def providers_configure(
+    context: click.Context,
+    name: str,
+    base_url: str | None,
+    model: str | None,
+    api_key: str | None,
+    region: str | None,
+    use_gh: bool,
+) -> None:
     """Configure and activate a user-level AI Provider."""
     machine = context.obj["output"] != "human"
+    if use_gh and name != "github_copilot":
+        raise click.UsageError("--gh applies only to github_copilot")
     if name == "github_copilot":
         if base_url is not None or api_key is not None or region is not None:
             raise click.UsageError("--base-url, --api-key, and --region do not apply to github_copilot")
-        if machine or context.obj["non_interactive"]:
-            raise click.UsageError("GitHub Copilot configuration requires Human interactive mode")
-        device = request_github_device_code()
-        click.echo(f"Open: {device.verification_uri}")
-        click.echo(f"Code: {device.user_code}")
-        if _valid_native_timing(device.native_expires_at):
-            try:
-                expires_at = datetime.fromtimestamp(device.native_expires_at, UTC)
-            except (OverflowError, OSError, ValueError):
-                pass
-            else:
-                click.echo(f"Expires at: {expires_at.isoformat()} UTC")
-        if _valid_native_timing(device.native_poll_interval_seconds):
-            click.echo(f"Polling interval: {device.native_poll_interval_seconds} seconds")
+        if use_gh:
+            if model is not None and not model.strip():
+                raise click.UsageError("--model must not be empty")
+            result = configure_github_copilot_from_gh(model=model)
+        else:
+            if machine or context.obj["non_interactive"]:
+                raise click.UsageError("GitHub Copilot Device Flow configuration requires Human interactive mode (or pass --gh to reuse GitHub CLI credentials)")
+            device = request_github_device_code()
+            click.echo(f"Open: {device.verification_uri}")
+            click.echo(f"Code: {device.user_code}")
+            if _valid_native_timing(device.native_expires_at):
+                try:
+                    expires_at = datetime.fromtimestamp(device.native_expires_at, UTC)
+                except (OverflowError, OSError, ValueError):
+                    pass
+                else:
+                    click.echo(f"Expires at: {expires_at.isoformat()} UTC")
+            if _valid_native_timing(device.native_poll_interval_seconds):
+                click.echo(f"Polling interval: {device.native_poll_interval_seconds} seconds")
 
-        def select_model(models):
-            if not models:
-                raise click.UsageError("GitHub Copilot returned no eligible models")
-            if len(models) == 1:
-                return models[0].id
-            choices = {str(index): item.id for index, item in enumerate(models, start=1)}
-            for index, item in enumerate(models, start=1):
-                click.echo(f"{index}. {item.name} ({item.id})")
-            return choices[click.prompt("Select model", type=click.Choice(list(choices)))]
+            def select_model(models):
+                if not models:
+                    raise click.UsageError("GitHub Copilot returned no eligible models")
+                if len(models) == 1:
+                    return models[0].id
+                choices = {str(index): item.id for index, item in enumerate(models, start=1)}
+                for index, item in enumerate(models, start=1):
+                    click.echo(f"{index}. {item.name} ({item.id})")
+                return choices[click.prompt("Select model", type=click.Choice(list(choices)))]
 
-        result = complete_github_configuration(device, model=model, select_model=select_model, cancel_requested=lambda: False)
+            result = complete_github_configuration(device, model=model, select_model=select_model, cancel_requested=lambda: False)
     elif name == "kimi":
         if base_url is not None:
             raise click.UsageError("--base-url applies only to azure_openai; Kimi uses fixed official regional endpoints")

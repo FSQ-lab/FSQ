@@ -901,6 +901,343 @@ def test_model_discovery_does_not_gain_runtime_retries(tmp_path, auth_transport)
     assert waits == []
 
 
+def _models_response(*entries: dict[str, object]) -> httpx.Response:
+    return httpx.Response(200, json={"data": list(entries)})
+
+
+def test_read_gh_cli_token_validates_subprocess_env_and_failures(monkeypatch) -> None:
+    import subprocess
+
+    monkeypatch.setenv("GH_TOKEN", "ghp_shadow_1")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_shadow_2")
+    captured_call: dict[str, object] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured_call["cmd"] = cmd
+        captured_call["kwargs"] = kwargs
+        return subprocess.CompletedProcess(cmd, 0, stdout="gho_valid_token\n", stderr="")
+
+    monkeypatch.setattr(copilot.subprocess, "run", fake_run)
+    assert copilot._read_gh_cli_token() == "gho_valid_token"
+    assert captured_call["cmd"] == ["gh", "auth", "token", "--hostname", "github.com"]
+    assert captured_call["kwargs"]["shell"] is False
+    assert captured_call["kwargs"]["encoding"] == "utf-8"
+    assert captured_call["kwargs"]["errors"] == "replace"
+    assert captured_call["kwargs"]["stdin"] == subprocess.DEVNULL
+    assert captured_call["kwargs"]["timeout"] == 5.0
+    child_env = captured_call["kwargs"]["env"]
+    assert all(key.upper() not in {"GH_TOKEN", "GITHUB_TOKEN"} for key in child_env)
+
+    def raise_missing(*_args, **_kwargs):
+        raise FileNotFoundError("gh")
+
+    monkeypatch.setattr(copilot.subprocess, "run", raise_missing)
+    with pytest.raises(ConfigurationError) as missing_exc:
+        copilot._read_gh_cli_token()
+    assert missing_exc.value.context == {"provider": "github_copilot", "auth_source": "gh_cli", "reason": "gh_unavailable"}
+
+    def raise_timeout(cmd, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd, 5.0, output="CANARY_TIMEOUT_OUT", stderr="CANARY_TIMEOUT_ERR")
+
+    monkeypatch.setattr(copilot.subprocess, "run", raise_timeout)
+    with pytest.raises(ConfigurationError) as timeout_exc:
+        copilot._read_gh_cli_token()
+    assert timeout_exc.value.context == {"provider": "github_copilot", "auth_source": "gh_cli", "reason": "timeout"}
+    assert "CANARY_" not in str(timeout_exc.value)
+
+    for rc, stdout in [(1, "CANARY_SECRET"), (0, "   \n"), (0, "ghp_CANARY_CLASSIC_PAT\n")]:
+        monkeypatch.setattr(copilot.subprocess, "run", lambda cmd, _rc=rc, _out=stdout, **_kw: subprocess.CompletedProcess(cmd, _rc, stdout=_out, stderr="CANARY_STDERR"))
+        with pytest.raises(ConfigurationError) as auth_exc:
+            copilot._read_gh_cli_token()
+        assert auth_exc.value.context == {"provider": "github_copilot", "auth_source": "gh_cli", "reason": "authentication"}
+        assert "CANARY_" not in str(auth_exc.value)
+        assert "CANARY_" not in repr(auth_exc.value.context)
+
+
+def test_select_default_github_copilot_model_ranks_enterprise_public_and_tiebreakers() -> None:
+    enterprise = tuple(
+        (copilot.GitHubCopilotModel(id=mid, name=mid), False) for mid in ("gpt-5.6-luna", "gpt-5.6-sol-fast", "gpt-5.6-sol", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol")
+    )
+    assert copilot._select_default_github_copilot_model(enterprise).id == "gpt-6.2-sol"
+
+    public = tuple((copilot.GitHubCopilotModel(id=mid, name=mid), False) for mid in ("gpt-5", "gpt-5.1", "gpt-5.2", "gpt-5.2-pro", "gpt-5.4"))
+    assert copilot._select_default_github_copilot_model(public).id == "gpt-5.4"
+
+    tiebreakers = (
+        (copilot.GitHubCopilotModel(id="gpt-6.5", name="GPT-6.5 Preview"), True),
+        (copilot.GitHubCopilotModel(id="gpt-6.0-pro", name="GPT-6.0 Pro"), False),
+        (copilot.GitHubCopilotModel(id="gpt-6.0", name="GPT-6.0 (Internal Only)"), False),
+        (copilot.GitHubCopilotModel(id="gpt-5.4-turbo", name="GPT-5.4 Turbo"), False),
+        (copilot.GitHubCopilotModel(id="gpt-5.4", name="GPT-5.4"), False),
+    )
+    assert copilot._select_default_github_copilot_model(tiebreakers).id == "gpt-5.4"
+
+
+def test_activate_github_copilot_from_gh_cli_persists_direct_bearer_and_validates_candidates(tmp_path, auth_transport, monkeypatch) -> None:
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_active_token")
+    requests, _ = auth_transport(
+        [
+            _plan_response(),
+            _models_response({"id": "gpt-5.2", "name": "GPT-5.2"}, {"id": "gpt-5.4", "name": "GPT-5.4"}, {"id": "claude-3.5-sonnet", "name": "Claude"}),
+        ]
+    )
+
+    saved = copilot.activate_github_copilot_from_gh_cli(user_config_root=tmp_path)
+
+    assert saved.provider is not None
+    assert saved.provider.type == "github_copilot"
+    assert saved.provider.model == "gpt-5.4"
+    assert [str(req.url) for req in requests] == [copilot.COPILOT_USER_URL, f"{copilot.COPILOT_BASE_URLS['enterprise']}/models"]
+    assert requests[1].headers["authorization"] == "Bearer gho_active_token"
+    assert json.loads((tmp_path / "auth" / "github-copilot-token.json").read_text(encoding="utf-8")) == {"access_token": "gho_active_token", "auth_source": "gh_cli"}
+    assert json.loads((tmp_path / "auth" / "github-copilot-provider-token.json").read_text(encoding="utf-8")) == {
+        "token": "gho_active_token",
+        "plan": "enterprise",
+        "auth_mode": "direct_bearer",
+        "auth_source": "gh_cli",
+    }
+
+    auth_transport([_plan_response(), _models_response({"id": "gpt-5.2", "name": "GPT-5.2"}, {"id": "gpt-5.4", "name": "GPT-5.4"})])
+    explicit = copilot.activate_github_copilot_from_gh_cli(model="gpt-5.2", user_config_root=tmp_path)
+    assert explicit.provider is not None
+    assert explicit.provider.model == "gpt-5.2"
+
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    with pytest.raises(ConfigurationError) as blank_exc:
+        copilot.activate_github_copilot_from_gh_cli(model="   ", user_config_root=tmp_path)
+    assert blank_exc.value.context["reason"] == "invalid_candidate"
+
+    auth_transport([_plan_response(), _models_response({"id": "claude-3.5-sonnet", "name": "Claude"})])
+    with pytest.raises(ConfigurationError) as empty_exc:
+        copilot.activate_github_copilot_from_gh_cli(user_config_root=tmp_path)
+    assert empty_exc.value.context == {"provider": "github_copilot", "auth_source": "gh_cli", "reason": "no_eligible_models"}
+
+    auth_transport([_plan_response(), _models_response({"id": "gpt-5.4", "name": "GPT-5.4"})])
+    with pytest.raises(ConfigurationError) as missing_model_exc:
+        copilot.activate_github_copilot_from_gh_cli(model="gpt-5.2", user_config_root=tmp_path)
+    assert missing_model_exc.value.context == {"provider": "github_copilot", "auth_source": "gh_cli", "reason": "model_not_offered"}
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+
+
+def test_gh_cli_session_preparation_reuses_unchanged_token_and_respects_sandbox_snapshot(tmp_path, auth_transport, monkeypatch) -> None:
+    requests, waits = auth_transport([])
+    provider_token = {"token": "gho_same", "plan": "enterprise", "auth_mode": "direct_bearer", "auth_source": "gh_cli"}
+    activate_github_copilot_provider(
+        model="gpt-5.4",
+        github_token={"access_token": "gho_same", "auth_source": "gh_cli"},
+        provider_token=provider_token,
+        user_config_root=tmp_path,
+    )
+    settings = _github_settings(tmp_path, github_token={"access_token": "gho_same", "auth_source": "gh_cli"}, provider_token=provider_token)
+    settings.agent_runtime.model = "gpt-5.4"
+    before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in tmp_path.rglob("*") if path.is_file()}
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_same")
+
+    session = prepare_model_provider_session(settings)
+    assert session.client_config.api_key == "gho_same"
+    assert session.metadata["auth_source"] == "gh_cli"
+    assert "sandbox_snapshot" not in session.metadata
+    assert requests == []
+    assert waits == []
+    assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in tmp_path.rglob("*") if path.is_file()} == before
+
+    snapshot_settings = _github_settings(
+        tmp_path,
+        github_token={"access_token": "gho_same", "auth_source": "gh_cli"},
+        provider_token={**provider_token, "sandbox_snapshot": True},
+    )
+    snapshot_settings.agent_runtime.model = "gpt-5.4"
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: pytest.fail("sandbox_snapshot must not invoke gh"))
+    snapshot_session = prepare_model_provider_session(snapshot_settings)
+    assert snapshot_session.client_config.api_key == "gho_same"
+    assert snapshot_session.metadata["sandbox_snapshot"] is True
+
+
+def test_gh_cli_session_preparation_syncs_rotated_token_with_fallback_retry_and_readiness(tmp_path, auth_transport, monkeypatch) -> None:
+    from fsq_agent.providers import check_provider_readiness
+
+    activate_github_copilot_provider(
+        model="gpt-6.2-sol",
+        github_token={"access_token": "gho_old", "auth_source": "gh_cli"},
+        provider_token={"token": "gho_old", "plan": "enterprise", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
+        user_config_root=tmp_path,
+    )
+    settings = _github_settings(
+        tmp_path,
+        github_token={"access_token": "gho_old", "auth_source": "gh_cli"},
+        provider_token={"token": "gho_old", "plan": "enterprise", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
+    )
+    settings.agent_runtime.model = "gpt-6.2-sol"
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_new_account")
+    requests, waits = auth_transport(
+        [
+            httpx.Response(200, json={"copilot_plan": "individual"}),
+            httpx.Response(503),
+            _models_response({"id": "gpt-5.2", "name": "GPT-5.2"}, {"id": "gpt-5.4", "name": "GPT-5.4"}),
+        ]
+    )
+
+    session = prepare_model_provider_session(settings)
+
+    assert session.client_config.api_key == "gho_new_account"
+    assert session.client_config.base_url == copilot.COPILOT_BASE_URLS["individual"]
+    assert session.model == "gpt-5.4"
+    assert settings.agent_runtime.model == "gpt-5.4"
+    assert [str(req.url) for req in requests] == [
+        copilot.COPILOT_USER_URL,
+        f"{copilot.COPILOT_BASE_URLS['individual']}/models",
+        f"{copilot.COPILOT_BASE_URLS['individual']}/models",
+    ]
+    assert waits == [1.0]
+
+    # Keep-branch: saved model is preserved on rotation when still offered even if a higher-ranked default exists.
+    settings.agent_runtime.model = "gpt-5.2"
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_keep_account")
+    keep_requests, keep_waits = auth_transport(
+        [
+            httpx.Response(200, json={"copilot_plan": "enterprise"}),
+            _models_response({"id": "gpt-5.2", "name": "GPT-5.2"}, {"id": "gpt-5.4", "name": "GPT-5.4"}),
+        ]
+    )
+    kept = prepare_model_provider_session(settings)
+    assert kept.model == "gpt-5.2"
+    assert settings.agent_runtime.model == "gpt-5.2"
+    assert len(keep_requests) == 2
+    assert keep_waits == []
+
+    # 0-retry immediate failure on HTTP 401/403 during retry=True host sync.
+    for status, expected_reason in [(401, "authentication"), (403, "access_denied")]:
+        monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda _s=status: f"gho_reject_{_s}")
+        err_requests, err_waits = auth_transport([httpx.Response(status)])
+        with pytest.raises(ConfigurationError) as sync_err:
+            prepare_model_provider_session(settings)
+        assert sync_err.value.context == {"provider": "github_copilot", "auth_source": "gh_cli", "reason": expected_reason, "status_code": status}
+        assert len(err_requests) == 1
+        assert err_waits == []
+
+    for reason in ("authentication", "gh_unavailable"):
+        monkeypatch.setattr(
+            copilot,
+            "_read_gh_cli_token",
+            lambda _r=reason: (_ for _ in ()).throw(ConfigurationError("gh error", context={"provider": "github_copilot", "auth_source": "gh_cli", "reason": _r})),
+        )
+        readiness = check_provider_readiness(settings)
+        assert readiness.ready is False
+        assert readiness.session_status == "sign_in_required"
+        assert "gh auth login --web --git-protocol https" in readiness.action
+
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_denied_403")
+    auth_transport([httpx.Response(403)])
+    readiness_denied = check_provider_readiness(settings)
+    assert readiness_denied.ready is False
+    assert readiness_denied.session_status == "temporarily_unavailable"
+    assert "gh auth switch" in readiness_denied.action
+
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_no_models")
+    auth_transport([httpx.Response(200, json={"copilot_plan": "individual"}), _models_response({"id": "claude-3.5", "name": "Claude"})])
+    readiness_empty = check_provider_readiness(settings)
+    assert readiness_empty.ready is False
+    assert readiness_empty.session_status == "temporarily_unavailable"
+    assert "gh auth switch" in readiness_empty.action
+
+
+def test_list_saved_gh_cli_models_handles_reactive_401_once(tmp_path, auth_transport, monkeypatch) -> None:
+    activate_github_copilot_provider(
+        model="gpt-5.4",
+        github_token={"access_token": "gho_cached", "auth_source": "gh_cli"},
+        provider_token={"token": "gho_cached", "plan": "enterprise", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
+        user_config_root=tmp_path,
+    )
+    tokens = iter(["gho_cached", "gho_cached"])
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: next(tokens))
+    requests, _ = auth_transport([httpx.Response(401)])
+    with pytest.raises(ConfigurationError) as same_exc:
+        copilot.list_saved_github_copilot_models(user_config_root=tmp_path)
+    assert same_exc.value.context["reason"] == "authentication"
+    assert len(requests) == 1
+
+    tokens_rotated = iter(["gho_cached", "gho_refreshed"])
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: next(tokens_rotated))
+    requests2, _ = auth_transport(
+        [
+            httpx.Response(401),
+            httpx.Response(200, json={"copilot_plan": "business"}),
+            _models_response({"id": "gpt-5.4", "name": "GPT-5.4"}, {"id": "gpt-5.5", "name": "GPT-5.5"}),
+        ]
+    )
+    models = copilot.list_saved_github_copilot_models(user_config_root=tmp_path)
+    assert [m.id for m in models] == ["gpt-5.4", "gpt-5.5"]
+    assert [str(req.url) for req in requests2] == [
+        f"{copilot.COPILOT_BASE_URLS['enterprise']}/models",
+        copilot.COPILOT_USER_URL,
+        f"{copilot.COPILOT_BASE_URLS['business']}/models",
+    ]
+
+    # Application list_saved_github_copilot_models maps gh_unavailable -> reason="authentication" (HTTP 401),
+    # while configure_github_copilot_from_gh retains reason="gh_unavailable".
+    from fsq_agent.adapters.control_plane._config import map_config_exception
+    from fsq_agent.application import ApplicationError, configure_github_copilot_from_gh, list_saved_github_copilot_models
+
+    monkeypatch.setattr(
+        copilot,
+        "_read_gh_cli_token",
+        lambda: (_ for _ in ()).throw(ConfigurationError("gh missing", context={"provider": "github_copilot", "auth_source": "gh_cli", "reason": "gh_unavailable"})),
+    )
+    with pytest.raises(ApplicationError) as list_unavail:
+        list_saved_github_copilot_models(user_config_root=tmp_path)
+    assert list_unavail.value.details == {"provider": "github_copilot", "auth_source": "gh_cli", "reason": "authentication"}
+    assert "gh auth login --web --git-protocol https" in (list_unavail.value.action or "")
+    mapped = map_config_exception(list_unavail.value)
+    assert (mapped.status, mapped.code) == (401, "provider_sign_in_required")
+
+    with pytest.raises(ApplicationError) as cfg_unavail:
+        configure_github_copilot_from_gh(user_config_root=tmp_path)
+    assert cfg_unavail.value.details["reason"] == "gh_unavailable"
+
+
+def test_connection_test_retries_once_on_401_for_gh_cli_session(tmp_path, auth_transport, monkeypatch) -> None:
+    from fsq_agent.agent_engine import EngineError, ModelResult
+    from fsq_agent.providers import test_model_provider_connection
+
+    activate_github_copilot_provider(
+        model="gpt-5.4",
+        github_token={"access_token": "gho_stale", "auth_source": "gh_cli"},
+        provider_token={"token": "gho_stale", "plan": "enterprise", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
+        user_config_root=tmp_path,
+    )
+    token_reads = iter(["gho_stale", "gho_fresh", "gho_fresh"])
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: next(token_reads))
+    auth_transport([_plan_response(), _models_response({"id": "gpt-5.4", "name": "GPT-5.4"})])
+
+    seen_tokens: list[str] = []
+
+    def fake_complete_sync(self, _request, **_kwargs):
+        seen_tokens.append(self.client_config.api_key)
+        if self.client_config.api_key == "gho_stale":
+            raise EngineError("authentication", "unauthorized", status_code=401)
+        return ModelResult(text="FSQ_OK")
+
+    monkeypatch.setattr("fsq_agent.providers._session.ModelProviderSession.complete_sync", fake_complete_sync)
+    result = test_model_provider_connection(user_config_root=tmp_path)
+    assert result.provider == "github_copilot"
+    assert result.model == "gpt-5.4"
+    assert seen_tokens == ["gho_stale", "gho_fresh"]
+
+    # Unchanged rejected token must fail immediately with primary 401 without retrying.
+    seen_tokens.clear()
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_fresh")
+
+    def fake_always_401(self, _request, **_kwargs):
+        seen_tokens.append(self.client_config.api_key)
+        raise EngineError("authentication", "unauthorized", status_code=401)
+
+    monkeypatch.setattr("fsq_agent.providers._session.ModelProviderSession.complete_sync", fake_always_401)
+    with pytest.raises(ConfigurationError) as auth_fail:
+        test_model_provider_connection(user_config_root=tmp_path)
+    assert auth_fail.value.context["status_code"] == 401
+    assert seen_tokens == ["gho_fresh"]
+
+
 @pytest.mark.parametrize("stage", ["device_code", "oauth_poll", "copilot_plan", "copilot_token", "model_discovery"])
 def test_initial_auth_http_failure_reports_safe_stage_without_retry(monkeypatch, stage):
     requests = []

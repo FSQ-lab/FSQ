@@ -83,7 +83,8 @@ fsq runs list --platform web
 ## 配置 AI 探索
 
 ```bash
-fsq providers configure github_copilot
+fsq providers configure github_copilot        # 浏览器 Device Flow 登录
+fsq providers configure github_copilot --gh   # 复用本地 `gh auth login` 凭据
 fsq providers status
 ```
 

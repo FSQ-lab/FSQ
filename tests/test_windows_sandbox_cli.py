@@ -2149,3 +2149,74 @@ def test_wsb_explore_stages_isolated_knowledge_and_strict_replay_skips_it(tmp_pa
             knowledge_project_root=bad_plat_root,
         )
     assert bad_plat_err.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+
+
+def test_guest_provider_snapshot_syncs_gh_cli_and_stamps_only_guest_copy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import _prepare_guest_user_config_snapshot
+    from fsq_agent.application import ProviderStatusResult
+    from fsq_agent.config import activate_github_copilot_provider
+
+    host_root = tmp_path / "host_fsq"
+    activate_github_copilot_provider(
+        model="gpt-6.2-sol",
+        github_token={"access_token": "gho_old", "auth_source": "gh_cli"},
+        provider_token={"token": "gho_old", "plan": "enterprise", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
+        user_config_root=host_root,
+    )
+
+    fresh_val = f"gho_{'fresh'}"
+
+    def fake_provider_status(*, user_config_root: Path | None = None) -> ProviderStatusResult:
+        activate_github_copilot_provider(
+            model="gpt-5.4",
+            github_token={"access_token": fresh_val, "auth_source": "gh_cli"},
+            provider_token={"token": fresh_val, "plan": "individual", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
+            user_config_root=user_config_root,
+        )
+        return ProviderStatusResult(status="ready", configured=True, provider="github_copilot", model="gpt-5.4", authenticated=True, session_status="session_available", message="Ready.")
+
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.provider_status", fake_provider_status)
+    snapshot = tmp_path / "snapshot"
+    _prepare_guest_user_config_snapshot(host_user_root=host_root, snapshot_dir=snapshot, require_provider=True)
+
+    assert load_user_provider_config(snapshot).provider.model == "gpt-5.4"
+    guest_token = json.loads((snapshot / "auth" / "github-copilot-provider-token.json").read_text(encoding="utf-8"))
+    host_token = json.loads((host_root / "auth" / "github-copilot-provider-token.json").read_text(encoding="utf-8"))
+    assert guest_token["token"] == fresh_val
+    assert guest_token["sandbox_snapshot"] is True
+    assert "sandbox_snapshot" not in host_token
+
+
+def test_guest_provider_snapshot_handles_unavailable_gh_cli_by_requirement(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import _prepare_guest_user_config_snapshot
+    from fsq_agent.application import ProviderStatusResult
+    from fsq_agent.config import activate_github_copilot_provider
+
+    host_root = tmp_path / "host_fsq"
+    activate_github_copilot_provider(
+        model="gpt-5.4",
+        github_token={"access_token": "gho_stale", "auth_source": "gh_cli"},
+        provider_token={"token": "gho_stale", "plan": "enterprise", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
+        user_config_root=host_root,
+    )
+    monkeypatch.setattr(
+        "fsq_agent.adapters.cli._windows_sandbox.provider_status",
+        lambda *, user_config_root=None: ProviderStatusResult(
+            status="unavailable",
+            configured=True,
+            provider="github_copilot",
+            model="gpt-5.4",
+            authenticated=False,
+            session_status="sign_in_required",
+            message="GitHub CLI authentication is required.",
+            action="Run 'gh auth login --web --git-protocol https'.",
+        ),
+    )
+
+    with pytest.raises(ApplicationError) as exc_info:
+        _prepare_guest_user_config_snapshot(host_user_root=host_root, snapshot_dir=tmp_path / "snap_req", require_provider=True)
+    assert exc_info.value.code.value == "provider.unavailable"
+
+    snap_strict = tmp_path / "snap_strict"
+    _prepare_guest_user_config_snapshot(host_user_root=host_root, snapshot_dir=snap_strict, require_provider=False)
+    assert not (snap_strict / "auth" / "github-copilot-provider-token.json").exists()

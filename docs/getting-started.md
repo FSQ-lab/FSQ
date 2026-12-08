@@ -86,7 +86,8 @@ The Case launches the selected browser, adds two TodoMVC tasks, completes one, v
 ## Configure AI exploration
 
 ```bash
-fsq providers configure github_copilot
+fsq providers configure github_copilot        # browser Device Flow
+fsq providers configure github_copilot --gh   # reuse local `gh auth login` credentials
 fsq providers status
 ```
 

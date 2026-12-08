@@ -406,8 +406,9 @@ def test_production_inspection_retains_unknown_dispatch_and_settles_before_escap
 
     session = _production_session(lambda **kwargs: Provider())
     expected_error = EngineError if control == "deadline" else type(interruption)
+    timeout_seconds = 0.1 if control == "deadline" else 5.0
     with pytest.raises(expected_error) as caught:
-        AIAssertionEvaluator(session).inspect(_request(timeout_seconds=0.1), cancellation_check=check_cancellation)
+        AIAssertionEvaluator(session).inspect(_request(timeout_seconds=timeout_seconds), cancellation_check=check_cancellation)
     assert calls == ["model", "request", "settled", "cleanup"]
     assert caught.value.fsq_provider_provenance == {"provider_upload_occurred": None, "request_state": "response_unknown"}
     if control == "deadline":

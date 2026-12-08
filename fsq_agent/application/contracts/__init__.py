@@ -24,6 +24,7 @@ from fsq_agent.application.contracts.doctor import (
     SandboxBackend,
 )
 from fsq_agent.application.contracts.environments import EnvironmentSummary
+from fsq_agent.application.contracts.knowledge import KnowledgeCheckDiagnostic, KnowledgeCheckRequest, KnowledgeCheckResult
 from fsq_agent.application.contracts.providers import ProviderConfigurationResult, ProviderStatusResult
 from fsq_agent.application.contracts.quick_test import (
     QuickTestCheck,
@@ -102,6 +103,9 @@ __all__ = [
     "GenerateRunHtmlResult",
     "GetRunReportRequest",
     "GetRunReportResult",
+    "KnowledgeCheckDiagnostic",
+    "KnowledgeCheckRequest",
+    "KnowledgeCheckResult",
     "ListRunsRequest",
     "ListRunsResult",
     "PlatformDiagnosticContext",

@@ -6,7 +6,7 @@ Coordinate the shared transport-neutral Case, Quick Test, Run, Doctor, Provider,
 
 ## Dependencies
 
-Application may consume public APIs from `models`, `config`, `providers`, `ai_services`, `agent`, `execution`, `case_dsl`, `environments`, `core`, and `report`. It must not import adapters, SDK objects, frontend code, Click, HTTP/SSE frameworks, terminal rendering, or concrete UI types. Lower-level modules must not import `application`.
+Application may consume public APIs from `models`, `config`, `providers`, `ai_services`, `agent`, `execution`, `case_dsl`, `environments`, `core`, `knowledge`, and `report`. It must not import adapters, SDK objects, frontend code, Click, HTTP/SSE frameworks, terminal rendering, or concrete UI types. Lower-level modules must not import `application`.
 
 ## Public Interface
 
@@ -264,3 +264,9 @@ Directory `CaseFormatBatchResult` includes `root_path`, `mode`, `total`, `valid_
 `save_recorded_case`, `CaseSaveRequest`, and `CaseSaveResult` coordinate the supplied frozen candidate/destination/platform/name through Execution's public contained publication boundary. Control Plane owns terminal-run authorization and frozen input selection; Application and Execution own saving semantics.
 
 Suggestion candidates pass shared static validation and canonical serialization before persistence, preserve the parsed source identity and description, and never gain Run provenance in their YAML. Invalid candidates remain unavailable with safe diagnostics; the completed execution result and source bytes are preserved.
+
+Post-execution `--suggest` analysis (`suggest_case`) preserves structured step and failure facts (`steps`, `failed_step`, `counts`, `primary_failure`, `verification`) when reading `execution-result.json` (as well as legacy report JSON) within existing size bounds. When the source Case belongs to `<project-root>/fsq-tests/<platform>/<module>/*.fsq.yaml` (or a project root with `fsq-tests/knowledge/`), `suggest_case` also performs read-only bounded loading (32 KiB per file, containment and anti-symlink-escape checked) of optional `project.md` and module-matched `<platform>/pages/<module>.md` (or the page mapped by `page_id == module` in `<platform>/index.md`) and forwards it as advisory `knowledge_context` to `CaseSuggestionAnalyzer.analyze`. Missing, empty, or unsafe knowledge files are skipped without failing suggestion analysis or altering execution truth.
+
+## Static Project Knowledge Checking
+
+`check_knowledge`, `KnowledgeCheckRequest`, `KnowledgeCheckDiagnostic`, and `KnowledgeCheckResult` are public Application contracts exported through `application.knowledge`, `application.contracts.knowledge`, and `application.__init__`. `check_knowledge` performs read-only, zero-LLM static validation of `<project-root>/fsq-tests/knowledge/` (or an explicit knowledge root path): root existence and containment, anti-symlink-escape and circular-symlink detection, UTF-8 decoding and the `MAX_KNOWLEDGE_FILE_BYTES` (32 KiB) per-file byte limit, `PageKnowledgeIndex` (`page_knowledge_index_v1`) schema and platform-match validation for `<platform>/index.md`, dead-link detection for indexed `pages/*.md` targets, and non-blocking warnings for unindexed page files or unknown subdirectories. Missing or non-directory roots fail with `ApplicationErrorCode.CONFIGURATION_INVALID` (`request_validation` / `configuration` as applicable) or structured diagnostics as documented by CLI.

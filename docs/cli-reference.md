@@ -123,13 +123,15 @@ fsq providers configure azure_openai [--base-url URL] [--model DEPLOYMENT] [--ap
 fsq providers configure deepseek [--model MODEL] [--api-key KEY]
 fsq providers configure google_gemini [--model MODEL] [--api-key KEY]
 fsq providers configure kimi [--region cn|global] [--model MODEL] [--api-key KEY]
-fsq providers configure github_copilot [--model MODEL]
+fsq providers configure github_copilot [--gh] [--model MODEL]
 fsq providers status
 ```
 
 OpenAI uses the official API only and rejects `--base-url`. Human interactive mode hides omitted API-key input and requires explicit selection from authenticated, filtered GPT-5-or-later general models. An explicit `--model` must also be offered to that key. Saving re-fetches model metadata before activation and never sends inference. An empty eligible list cannot be saved.
 
-OpenAI non-interactive/JSON/JSONL modes require both `--model` and `--api-key`. Avoid putting real keys in shared command history; use the hidden interactive prompt for local setup. Missing/inapplicable options exit 2; rejected candidates/models or confirmed local storage failures exit 3; supplier unavailability exits 4; unexpected/unconfirmed failures exit 5. No output includes the key. GitHub retains its Human-only device authorization flow; Azure retains endpoint/deployment/key configuration.
+OpenAI non-interactive/JSON/JSONL modes require both `--model` and `--api-key`. Avoid putting real keys in shared command history; use the hidden interactive prompt for local setup. Missing/inapplicable options exit 2; rejected candidates/models or confirmed local storage failures exit 3; supplier unavailability exits 4; unexpected/unconfirmed failures exit 5. No output includes the key. GitHub retains its Human-only device authorization flow unless `--gh` is passed; Azure retains endpoint/deployment/key configuration.
+
+With `--gh`, `fsq providers configure github_copilot --gh [--model MODEL]` reuses an existing `gh auth login` (`github.com`) OAuth credential non-interactively across Human, `--output json`, `--output jsonl`, and `--non-interactive` modes. Omitting `--model` automatically selects the deterministic default eligible GPT-5+ model; subsequent sessions automatically synchronize local `gh` re-authentication or account switches (preserving the saved model when still offered or falling back to the account's default eligible GPT model). Classic PATs (`ghp_`) are not supported.
 
 GitHub Copilot Human sign-in shows the verification URL and user code, plus the native expiration in UTC and polling interval when valid. Failures report safe diagnostic fields on stderr, including the authorization stage, error code, and available HTTP status, elapsed/remaining time, poll count, and last OAuth code. Local expiration is distinct from GitHub-reported expiration; unknown supplier error text is not printed. These diagnostics do not enable machine-mode login, change saved-session cache/refresh retries, or authorize automatic re-submission after an uncertain activation outcome.
 

@@ -254,3 +254,93 @@ def test_copilot_cli_preserves_unknown_plan_classification(monkeypatch):
     assert "stage: copilot_plan" in result.stderr
     assert "error_code: unknown_plan" in result.stderr
     assert "PRIVATE_" not in result.output
+
+
+@pytest.mark.parametrize("global_args", [[], ["--output", "json"], ["--output", "jsonl"], ["--non-interactive"]])
+def test_copilot_gh_cli_configures_across_human_and_machine_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, global_args: list[str]) -> None:
+    import httpx
+
+    from fsq_agent.providers import _github_copilot as copilot
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_CLI_SECRET_TOKEN")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == copilot.COPILOT_USER_URL:
+            return httpx.Response(200, json={"copilot_plan": "enterprise"})
+        return httpx.Response(200, json={"data": [{"id": "gpt-5.2", "name": "GPT-5.2"}, {"id": "gpt-5.4", "name": "GPT-5.4"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(copilot.httpx, "get", client.get)
+        result = CliRunner().invoke(main, [*global_args, "providers", "configure", "github_copilot", "--gh"])
+
+    assert result.exit_code == 0, result.output
+    assert "gho_CLI_SECRET_TOKEN" not in result.output
+    saved = load_user_provider_config(tmp_path / ".fsq")
+    assert saved.provider is not None
+    assert saved.provider.type == "github_copilot"
+    assert saved.provider.model == "gpt-5.4"
+    assert saved.provider_token is not None
+    assert saved.provider_token["auth_source"] == "gh_cli"
+    assert saved.provider_token["auth_mode"] == "direct_bearer"
+
+
+def test_copilot_gh_cli_option_validation_and_error_mapping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.models import ConfigurationError
+    from fsq_agent.providers import _github_copilot as copilot
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    configure_azure_openai(base_url="https://sample.openai.azure.com", model="old-model", api_key="old-secret", user_config_root=tmp_path / ".fsq")
+
+    for bad_args in (
+        ["providers", "configure", "openai", "--gh"],
+        ["providers", "configure", "github_copilot", "--gh", "--api-key", "secret"],
+        ["providers", "configure", "github_copilot", "--gh", "--model", "   "],
+    ):
+        res = CliRunner().invoke(main, bad_args)
+        assert res.exit_code == 2
+
+    monkeypatch.setattr(
+        copilot,
+        "_read_gh_cli_token",
+        lambda: (_ for _ in ()).throw(ConfigurationError("gh missing", context={"provider": "github_copilot", "auth_source": "gh_cli", "reason": "gh_unavailable"})),
+    )
+    unavail = CliRunner().invoke(main, ["--output", "json", "providers", "configure", "github_copilot", "--gh"])
+    assert unavail.exit_code == 4
+    assert load_user_provider_config(tmp_path / ".fsq").provider.type == "azure_openai"
+
+
+def test_provider_status_reflects_gh_cli_fallback_model_and_logout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    from fsq_agent.models import ConfigurationError
+    from fsq_agent.providers import _github_copilot as copilot
+
+    activate_github_copilot_provider(
+        model="gpt-6.2-sol",
+        github_token={"access_token": "gho_old", "auth_source": "gh_cli"},
+        provider_token={"token": "gho_old", "plan": "enterprise", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
+        user_config_root=tmp_path,
+    )
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_switched")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == copilot.COPILOT_USER_URL:
+            return httpx.Response(200, json={"copilot_plan": "individual"})
+        return httpx.Response(200, json={"data": [{"id": "gpt-5.4", "name": "GPT-5.4"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(copilot.httpx, "get", client.get)
+        status = provider_status(user_config_root=tmp_path)
+
+    assert status.status == "ready"
+    assert status.model == "gpt-5.4"
+
+    monkeypatch.setattr(
+        copilot,
+        "_read_gh_cli_token",
+        lambda: (_ for _ in ()).throw(ConfigurationError("logged out", context={"provider": "github_copilot", "auth_source": "gh_cli", "reason": "authentication"})),
+    )
+    logged_out = provider_status(user_config_root=tmp_path)
+    assert logged_out.status == "unavailable"
+    assert logged_out.session_status == "sign_in_required"

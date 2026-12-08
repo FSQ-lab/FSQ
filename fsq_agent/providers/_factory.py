@@ -68,7 +68,25 @@ def check_provider_readiness(settings: Settings) -> ProviderReadiness:
         session = prepare_model_provider_session(settings)
     except ConfigurationError as exc:
         reason = exc.context.get("reason")
+        auth_source = exc.context.get("auth_source")
         message = str(exc).casefold()
+        if auth_source == "gh_cli":
+            if reason in {"authentication", "gh_unavailable"}:
+                return ProviderReadiness(
+                    ready=False,
+                    session_status="sign_in_required",
+                    code="provider_sign_in_required",
+                    message="GitHub CLI authentication is required for GitHub Copilot.",
+                    action="Run 'gh auth login --web --git-protocol https' and retry, or reconfigure Provider in Control Plane Settings.",
+                )
+            if reason in {"access_denied", "no_eligible_models"}:
+                return ProviderReadiness(
+                    ready=False,
+                    session_status="temporarily_unavailable",
+                    code="provider_temporarily_unavailable",
+                    message="The active GitHub CLI account does not have usable GitHub Copilot GPT model access.",
+                    action="Confirm Copilot access for the active gh account, run 'gh auth switch', or reconfigure Provider.",
+                )
         sign_in = reason == "authentication" or "authentication is not configured" in message
         if sign_in:
             return ProviderReadiness(

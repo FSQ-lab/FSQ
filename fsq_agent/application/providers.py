@@ -28,6 +28,7 @@ from fsq_agent.providers import (
     KimiModel,
     OpenAIModel,
     activate_github_copilot_authorization,
+    activate_github_copilot_from_gh_cli,
     check_provider_readiness,
     complete_github_copilot_device_flow,
     list_github_copilot_models,
@@ -378,6 +379,96 @@ def _github_error(reason: object) -> ApplicationError:
     )
 
 
+_GITHUB_GH_FAILURES = {
+    "gh_unavailable": (
+        "GitHub CLI (`gh`) is not available on this host.",
+        "Install GitHub CLI (`gh`) and run 'gh auth login --web --git-protocol https', or run 'fsq providers configure github_copilot' for Device Flow.",
+    ),
+    "authentication": (
+        "GitHub CLI is not authenticated with a usable github.com OAuth token.",
+        "Run 'gh auth login --web --git-protocol https' and retry, or run 'fsq providers configure github_copilot' for Device Flow.",
+    ),
+    "access_denied": (
+        "The active GitHub CLI account does not have GitHub Copilot access.",
+        "Confirm Copilot access for the active gh account or switch accounts via 'gh auth switch'.",
+    ),
+    "no_eligible_models": (
+        "No eligible GitHub Copilot GPT models are available for the active GitHub CLI account.",
+        "Confirm Copilot GPT-5+ model access for the active gh account or use another Provider.",
+    ),
+    "model_not_offered": (
+        "The selected GitHub Copilot model is not available.",
+        "Select an eligible GitHub Copilot GPT model ID or omit --model.",
+    ),
+    "invalid_candidate": (
+        "GitHub Copilot model name is invalid.",
+        "Provide a non-empty model ID or omit --model.",
+    ),
+    "rate_limited": (
+        "GitHub Copilot model discovery was rate limited.",
+        "Wait and retry configuring GitHub Copilot.",
+    ),
+    "timeout": (
+        "GitHub CLI or GitHub Copilot verification timed out.",
+        "Check 'gh auth status' and network access, then retry.",
+    ),
+    "network": (
+        "GitHub Copilot verification is temporarily unavailable.",
+        "Check network access and retry.",
+    ),
+    "malformed_response": (
+        "GitHub Copilot returned an invalid response.",
+        "Retry configuring GitHub Copilot later.",
+    ),
+    "storage": (
+        "GitHub Copilot configuration could not be stored.",
+        "Check local configuration permissions and retry.",
+    ),
+    "internal": (
+        "GitHub Copilot configuration could not be completed.",
+        "Reload the current configuration before retrying.",
+    ),
+}
+
+
+def _github_gh_error(reason: object) -> ApplicationError:
+    normalized = reason if isinstance(reason, str) and reason in _GITHUB_GH_FAILURES else "internal"
+    message, action = _GITHUB_GH_FAILURES[normalized]
+    if normalized in {"invalid_candidate", "model_not_offered", "storage"}:
+        code, category = ApplicationErrorCode.CONFIGURATION_INVALID, ApplicationErrorCategory.CONFIGURATION
+    elif normalized == "internal":
+        code, category = ApplicationErrorCode.INTERNAL_ERROR, ApplicationErrorCategory.INTERNAL
+    else:
+        code, category = ApplicationErrorCode.PROVIDER_UNAVAILABLE, ApplicationErrorCategory.UNAVAILABLE
+    return ApplicationError(
+        code=code,
+        category=category,
+        message=message,
+        action=action,
+        details={"provider": "github_copilot", "auth_source": "gh_cli", "reason": normalized},
+    )
+
+
+def configure_github_copilot_from_gh(
+    *,
+    model: str | None = None,
+    user_config_root: str | Path | None = None,
+) -> ProviderConfigurationResult:
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise _github_gh_error("invalid_candidate")
+    try:
+        saved = activate_github_copilot_from_gh_cli(model=model, user_config_root=user_config_root)
+    except ConfigurationError as error:
+        reason = error.context.get("reason") if error.context.get("provider") == "github_copilot" else None
+        raise _github_gh_error(reason) from None
+    except Exception as error:
+        if isinstance(error, ApplicationError):
+            raise
+        raise _github_gh_error("internal") from None
+    selected_model = saved.provider.model if saved.provider is not None else (model.strip() if isinstance(model, str) else "")
+    return ProviderConfigurationResult(provider="github_copilot", model=selected_model)
+
+
 def list_saved_github_copilot_models(
     *,
     user_config_root: str | Path | None = None,
@@ -385,6 +476,18 @@ def list_saved_github_copilot_models(
     try:
         return _discover_saved_github_copilot_models(user_config_root=user_config_root)
     except ConfigurationError as error:
+        if error.context.get("auth_source") == "gh_cli":
+            reason = error.context.get("reason")
+            if reason == "gh_unavailable":
+                message, action = _GITHUB_GH_FAILURES["gh_unavailable"]
+                raise ApplicationError(
+                    code=ApplicationErrorCode.PROVIDER_UNAVAILABLE,
+                    category=ApplicationErrorCategory.UNAVAILABLE,
+                    message=message,
+                    action=action,
+                    details={"provider": "github_copilot", "auth_source": "gh_cli", "reason": "authentication"},
+                ) from None
+            raise _github_gh_error(reason) from None
         raise _github_error(error.context.get("reason")) from None
     except Exception as error:
         if isinstance(error, ApplicationError):
@@ -422,12 +525,13 @@ def provider_status(*, user_config_root: str | Path | None = None) -> ProviderSt
                 message="No model Provider is configured.",
                 action="Run fsq providers configure.",
             )
-        readiness = check_provider_readiness(refresh_provider_settings(Settings(), user_config_root))
+        settings = refresh_provider_settings(Settings(), user_config_root)
+        readiness = check_provider_readiness(settings)
         return ProviderStatusResult(
             status="ready" if readiness.ready else "unavailable",
             configured=True,
             provider=configured.provider.type,
-            model=configured.provider.model,
+            model=settings.agent_runtime.model or configured.provider.model,
             region=getattr(configured.provider, "region", None),
             authenticated=readiness.ready,
             session_status=readiness.session_status,
@@ -456,6 +560,7 @@ __all__ = [
     "complete_github_configuration",
     "configure_azure_openai",
     "configure_deepseek",
+    "configure_github_copilot_from_gh",
     "configure_google_gemini",
     "configure_kimi",
     "configure_openai",

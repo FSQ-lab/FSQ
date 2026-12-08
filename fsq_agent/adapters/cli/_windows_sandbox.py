@@ -34,6 +34,7 @@ from fsq_agent.application import (
     QuickTestSandboxMount,
     QuickTestSandboxSpec,
     SandboxBackend,
+    provider_status,
 )
 from fsq_agent.config import (
     load_user_provider_config,
@@ -563,7 +564,11 @@ def _execute_in_locked_sandbox(
         mirror.mkdir()
         record_artifacts(staging_root, mirror, host_mount_root, path_rebases=path_rebases)
         artifacts_recorded = True
-        _prepare_guest_user_config_snapshot(host_user_root=host_user_root, snapshot_dir=snapshot_fsq_dir)
+        _prepare_guest_user_config_snapshot(
+            host_user_root=host_user_root,
+            snapshot_dir=snapshot_fsq_dir,
+            require_provider=spec.kind in {"case_create", "quick_test_run"} or spec.suggest,
+        )
         _stage_sandbox_files(
             staging_dir=staging_dir,
             guest_cwd=_GUEST_OUT_DIR,
@@ -821,7 +826,11 @@ def _execute_attached(
         _ensure_warm_runtime(lease, runtime)
         python_base, site_dirs, package_root = runtime
         staging_dir.mkdir()
-        _prepare_guest_user_config_snapshot(host_user_root=host_user_root, snapshot_dir=snapshot)
+        _prepare_guest_user_config_snapshot(
+            host_user_root=host_user_root,
+            snapshot_dir=snapshot,
+            require_provider=spec.kind in {"case_create", "quick_test_run"} or spec.suggest,
+        )
         external_cases, cli_args = _build_guest_cli_args(spec, guest_app=guest_app)
         external_cases = [(path.replace(_GUEST_OUT_DIR, guest_out_dir, 1), host) for path, host in external_cases]
         cli_args = [arg.replace(_GUEST_OUT_DIR, guest_out_dir, 1) if arg.startswith(_GUEST_OUT_DIR + "\\") else arg for arg in cli_args]
@@ -1347,10 +1356,24 @@ def _project_suite_exports(rebased: dict[str, object], suite_result: dict[str, o
             rebased[key] = None
 
 
+_GITHUB_PROVIDER_AUTH_FILENAME = "github-copilot-provider-token.json"
+
+
+def _is_gh_cli_user_config(user_cfg: object | None) -> bool:
+    if user_cfg is None or getattr(user_cfg, "provider", None) is None:
+        return False
+    if user_cfg.provider.type != "github_copilot":
+        return False
+    github_token = getattr(user_cfg, "github_token", None)
+    provider_token = getattr(user_cfg, "provider_token", None)
+    return (isinstance(provider_token, dict) and provider_token.get("auth_source") == "gh_cli") or (isinstance(github_token, dict) and github_token.get("auth_source") == "gh_cli")
+
+
 def _prepare_guest_user_config_snapshot(
     *,
     host_user_root: Path,
     snapshot_dir: Path,
+    require_provider: bool = False,
 ) -> None:
     snapshot_dir.mkdir(parents=True, exist_ok=True)
     host_cfg_path = host_user_root / "config.yaml"
@@ -1367,6 +1390,25 @@ def _prepare_guest_user_config_snapshot(
                 action="Repair ~/.fsq/config.yaml or reconfigure your Provider before retrying.",
             ) from exc
         user_cfg = None
+
+    stamp_gh_sandbox_snapshot = False
+    omit_gh_provider_token = False
+    if _is_gh_cli_user_config(user_cfg):
+        status = provider_status(user_config_root=host_user_root)
+        if status.status == "ready":
+            user_cfg = load_user_provider_config(host_user_root)
+            stamp_gh_sandbox_snapshot = True
+        elif require_provider:
+            raise ApplicationError(
+                code=ApplicationErrorCode.PROVIDER_UNAVAILABLE,
+                category=ApplicationErrorCategory.UNAVAILABLE,
+                message=status.message or "GitHub Copilot Provider is unavailable on the host.",
+                action=status.action or "Run 'gh auth login --web --git-protocol https' and retry.",
+                details={"provider": "github_copilot", "auth_source": "gh_cli", "session_status": status.session_status},
+            )
+        else:
+            omit_gh_provider_token = True
+
     provider_dump = user_cfg.model_dump(mode="json").get("provider") if user_cfg is not None else None
     guest_doc = {
         "version": 3,
@@ -1379,8 +1421,17 @@ def _prepare_guest_user_config_snapshot(
         dst_auth = snapshot_dir / "auth"
         dst_auth.mkdir(parents=True, exist_ok=True)
         for item in host_auth.iterdir():
-            if item.is_file() and not item.is_symlink():
-                shutil.copy2(item, dst_auth / item.name)
+            if not item.is_file() or item.is_symlink():
+                continue
+            if omit_gh_provider_token and item.name == _GITHUB_PROVIDER_AUTH_FILENAME:
+                continue
+            if stamp_gh_sandbox_snapshot and item.name == _GITHUB_PROVIDER_AUTH_FILENAME:
+                payload = json.loads(item.read_text(encoding="utf-8"))
+                if isinstance(payload, dict):
+                    payload["sandbox_snapshot"] = True
+                    (dst_auth / item.name).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                    continue
+            shutil.copy2(item, dst_auth / item.name)
 
 
 def _stage_runtime_dlls(

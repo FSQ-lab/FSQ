@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import math
+import os
 import re
+import subprocess
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -31,7 +33,9 @@ GITHUB_API_VERSION = "2022-11-28"
 COPILOT_TOKEN_URL = "https://api.github.com/copilot_internal/v2/token"  # noqa: S105
 COPILOT_USER_URL = "https://api.github.com/copilot_internal/user"
 COPILOT_AUTH_TIMEOUT_SECONDS = 20.0
+_GH_CLI_TIMEOUT_SECONDS = 5.0
 _COPILOT_REFRESH_RETRY_DELAYS = (1.0, 2.0, 4.0)
+_GPT_VERSION_RE = re.compile(r"^gpt-(\d+)(?:\.(\d+))?(?=-|$)", flags=re.IGNORECASE)
 
 COPILOT_BASE_URLS: dict[str, str] = {
     "individual": "https://api.githubcopilot.com",
@@ -184,15 +188,291 @@ class GitHubCopilotModel:
     name: str
 
 
+@dataclass(frozen=True)
+class _GhCliSyncResult:
+    config: UserProviderConfig
+    plan: str
+    model: str
+    models: tuple[GitHubCopilotModel, ...]
+    github_token: dict[str, object]
+    provider_token: dict[str, object]
+
+
+def _is_gh_cli_auth(
+    github_payload: dict[str, object] | None,
+    provider_payload: dict[str, object] | None,
+) -> bool:
+    return (isinstance(provider_payload, dict) and provider_payload.get("auth_source") == "gh_cli") or (isinstance(github_payload, dict) and github_payload.get("auth_source") == "gh_cli")
+
+
+def _is_sandbox_snapshot(provider_payload: dict[str, object] | None) -> bool:
+    return isinstance(provider_payload, dict) and provider_payload.get("sandbox_snapshot") is True
+
+
+def _with_gh_auth_source(exc: ConfigurationError) -> ConfigurationError:
+    if exc.context.get("auth_source") == "gh_cli":
+        return exc
+    context = dict(exc.context)
+    context.setdefault("provider", "github_copilot")
+    context["auth_source"] = "gh_cli"
+    wrapped = ConfigurationError(str(exc), context=context)
+    wrapped.__cause__ = exc.__cause__
+    return wrapped
+
+
+def _read_gh_cli_token() -> str:
+    sanitized_env = {key: value for key, value in os.environ.items() if key.upper() not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    try:
+        completed = subprocess.run(
+            ["gh", "auth", "token", "--hostname", "github.com"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=_GH_CLI_TIMEOUT_SECONDS,
+            shell=False,
+            env=sanitized_env,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise _copilot_error(
+            "GitHub CLI (`gh`) is not installed or not on PATH.",
+            "gh_unavailable",
+            auth_source="gh_cli",
+        ) from None
+    except subprocess.TimeoutExpired:
+        raise _copilot_error(
+            "GitHub CLI token lookup timed out.",
+            "timeout",
+            auth_source="gh_cli",
+        ) from None
+    except OSError:
+        raise _copilot_error(
+            "GitHub CLI (`gh`) could not be executed.",
+            "gh_unavailable",
+            auth_source="gh_cli",
+        ) from None
+    token = (completed.stdout or "").strip() if completed.returncode == 0 else ""
+    if not token or any(ch.isspace() for ch in token):
+        raise _copilot_error(
+            "GitHub CLI is not authenticated for github.com.",
+            "authentication",
+            auth_source="gh_cli",
+        )
+    if token.startswith("ghp_"):
+        raise _copilot_error(
+            "Classic Personal Access Tokens (ghp_) are not supported for GitHub Copilot.",
+            "authentication",
+            auth_source="gh_cli",
+        )
+    return token
+
+
+def _select_default_github_copilot_model(candidates: tuple[tuple[GitHubCopilotModel, bool], ...]) -> GitHubCopilotModel:
+    def sort_key(item: tuple[int, tuple[GitHubCopilotModel, bool]]) -> tuple[int, int, int, int, int, int]:
+        index, (model, is_preview) = item
+        version = _GPT_VERSION_RE.match(model.id)
+        major = int(version.group(1)) if version is not None else 0
+        minor = int(version.group(2) or 0) if version is not None else 0
+        suffix_free = version is not None and version.end() == len(model.id)
+        tokens = set(re.findall(r"[a-z0-9]+", f"{model.id} {model.name}".casefold()))
+        specialized = "pro" in tokens or "(internal only)" in model.name.casefold()
+        return (
+            1 if is_preview else 0,
+            1 if specialized else 0,
+            -major,
+            -minor,
+            0 if suffix_free else 1,
+            index,
+        )
+
+    _, (selected, _) = min(enumerate(candidates), key=sort_key)
+    return selected
+
+
+def _sync_gh_cli_session(
+    fresh_token: str,
+    *,
+    saved_model: str | None,
+    explicit_model: str | None,
+    user_config_root: str | Path | None,
+    retry: bool,
+) -> _GhCliSyncResult:
+    plan: str | None = None
+    retries = 0
+    while True:
+        try:
+            if plan is None:
+                plan = _get_copilot_plan(fresh_token)
+            candidates = _fetch_copilot_models(plan, fresh_token)
+            break
+        except ConfigurationError as exc:
+            if not retry or retries == len(_COPILOT_REFRESH_RETRY_DELAYS):
+                raise _with_gh_auth_source(exc) from exc.__cause__
+            delay = _copilot_retry_delay(exc.__cause__, retries)
+            if delay is None:
+                raise _with_gh_auth_source(exc) from exc.__cause__
+            time.sleep(delay)
+            retries += 1
+
+    if not candidates:
+        raise _copilot_error(
+            "No eligible GitHub Copilot GPT models are available for the active GitHub CLI account.",
+            "no_eligible_models",
+            auth_source="gh_cli",
+        )
+
+    eligible_models = tuple(model for model, _ in candidates)
+    eligible_ids = {model.id for model in eligible_models}
+    if explicit_model is not None:
+        if explicit_model not in eligible_ids:
+            raise _copilot_error(
+                "The selected GitHub Copilot model is not available.",
+                "model_not_offered",
+                auth_source="gh_cli",
+            )
+        effective_model = explicit_model
+    elif isinstance(saved_model, str) and saved_model.strip() in eligible_ids:
+        effective_model = saved_model.strip()
+    else:
+        effective_model = _select_default_github_copilot_model(candidates).id
+
+    github_payload: dict[str, object] = {"access_token": fresh_token, "auth_source": "gh_cli"}
+    provider_payload: dict[str, object] = {
+        "token": fresh_token,
+        "plan": plan,
+        "auth_mode": "direct_bearer",
+        "auth_source": "gh_cli",
+    }
+    try:
+        saved = activate_github_copilot_provider(
+            model=effective_model,
+            github_token=github_payload,
+            provider_token=provider_payload,
+            user_config_root=user_config_root,
+        )
+    except (ConfigurationError, OSError) as exc:
+        reason = "internal" if isinstance(exc, ConfigurationError) and exc.context.get("reason") == "internal" else "storage"
+        raise _copilot_error(
+            "GitHub Copilot credentials could not be saved.",
+            reason,
+            cause=exc,
+            auth_source="gh_cli",
+        ) from exc
+
+    return _GhCliSyncResult(
+        config=saved,
+        plan=plan,
+        model=effective_model,
+        models=eligible_models,
+        github_token=github_payload,
+        provider_token=provider_payload,
+    )
+
+
+def activate_github_copilot_from_gh_cli(
+    *,
+    model: str | None = None,
+    user_config_root: str | Path | None = None,
+) -> UserProviderConfig:
+    normalized_model: str | None = None
+    if model is not None:
+        if not isinstance(model, str) or not model.strip():
+            raise _copilot_error(
+                "GitHub Copilot model name is required.",
+                "invalid_candidate",
+                auth_source="gh_cli",
+            )
+        normalized_model = model.strip()
+    fresh_token = _read_gh_cli_token()
+    synced = _sync_gh_cli_session(
+        fresh_token,
+        saved_model=None,
+        explicit_model=normalized_model,
+        user_config_root=user_config_root,
+        retry=False,
+    )
+    return synced.config
+
+
+def try_refresh_rejected_gh_copilot_session(
+    *,
+    user_config_root: str | Path | None,
+    rejected_token: str,
+) -> bool:
+    try:
+        configured = load_user_provider_config(user_config_root)
+    except ConfigurationError:
+        return False
+    if configured.provider is None or configured.provider.type != "github_copilot":
+        return False
+    if not _is_gh_cli_auth(configured.github_token, configured.provider_token):
+        return False
+    if _is_sandbox_snapshot(configured.provider_token):
+        return False
+    try:
+        fresh_token = _read_gh_cli_token()
+    except ConfigurationError:
+        return False
+    if fresh_token == rejected_token:
+        return False
+    try:
+        _sync_gh_cli_session(
+            fresh_token,
+            saved_model=configured.provider.model,
+            explicit_model=None,
+            user_config_root=user_config_root,
+            retry=False,
+        )
+    except ConfigurationError:
+        return False
+    return True
+
+
 def build_github_copilot_client_config(settings: Settings) -> ProviderClientConfig:
     return refresh_github_copilot_client_config(settings)
 
 
 def refresh_github_copilot_client_config(settings: Settings) -> ProviderClientConfig:
-    cached_provider_token = _load_provider_token(settings.agent_runtime.provider_token)
+    github_payload = settings.agent_runtime.github_token
+    provider_payload = settings.agent_runtime.provider_token
+    cached_provider_token = _load_provider_token(provider_payload)
+    if _is_gh_cli_auth(github_payload, provider_payload):
+        if _is_sandbox_snapshot(provider_payload):
+            if cached_provider_token is not None:
+                return _client_config_from_cached_provider_token(settings, cached_provider_token)
+            raise _copilot_error(
+                "GitHub Copilot authentication is not configured.",
+                "authentication",
+                auth_source="gh_cli",
+            )
+        fresh_token = _read_gh_cli_token()
+        if cached_provider_token is not None and fresh_token == cached_provider_token.token:
+            return _client_config_from_cached_provider_token(settings, cached_provider_token)
+        user_config_root = settings.agent_runtime.user_config_root
+        if user_config_root is None:
+            raise _copilot_error(
+                "GitHub Copilot user configuration root is unavailable.",
+                "internal",
+                auth_source="gh_cli",
+            )
+        synced = _sync_gh_cli_session(
+            fresh_token,
+            saved_model=settings.agent_runtime.model,
+            explicit_model=None,
+            user_config_root=user_config_root,
+            retry=True,
+        )
+        settings.agent_runtime.model = synced.model
+        settings.agent_runtime.github_token = synced.github_token
+        settings.agent_runtime.provider_token = synced.provider_token
+        return _client_config_from_cached_provider_token(
+            settings,
+            CachedCopilotProviderToken(token=fresh_token, expires_at=math.inf, plan=synced.plan),
+        )
     if cached_provider_token is not None:
         return _client_config_from_cached_provider_token(settings, cached_provider_token)
-    github_payload = settings.agent_runtime.github_token
     github_token = _load_github_token(github_payload)
     if github_token is None:
         raise _copilot_error("GitHub Copilot authentication is not configured. Authenticate in Control Plane Config.", "authentication")
@@ -246,13 +526,18 @@ def _client_config_from_cached_provider_token(
     model = settings.agent_runtime.model.strip()
     if not model:
         raise _copilot_error("GitHub Copilot model name is required.", "invalid_candidate")
+    metadata: dict[str, object] = {"endpoint_family": "github_copilot", "copilot_plan": provider_token.plan}
+    if _is_gh_cli_auth(settings.agent_runtime.github_token, settings.agent_runtime.provider_token):
+        metadata["auth_source"] = "gh_cli"
+        if _is_sandbox_snapshot(settings.agent_runtime.provider_token):
+            metadata["sandbox_snapshot"] = True
     return ProviderClientConfig(
         provider="github_copilot",
         model=model,
         api_key=provider_token.token,
         base_url=COPILOT_BASE_URLS[provider_token.plan],
         default_headers=COPILOT_MODEL_HEADERS,
-        metadata={"endpoint_family": "github_copilot", "copilot_plan": provider_token.plan},
+        metadata=metadata,
     )
 
 
@@ -269,12 +554,14 @@ def _load_github_token(data: dict[str, object] | None) -> str | None:
 def _load_provider_token(data: dict[str, object] | None) -> CachedCopilotProviderToken | None:
     if data is None:
         return None
-    expires_at = data.get("expires_at")
-    if not _is_finite_expiry(expires_at) or time.time() >= expires_at - 60:
-        return None
     token = data.get("token")
     plan = data.get("plan")
     if not isinstance(token, str) or not token.strip() or not isinstance(plan, str) or plan not in COPILOT_BASE_URLS:
+        return None
+    if data.get("auth_mode") == "direct_bearer":
+        return CachedCopilotProviderToken(token=token, expires_at=math.inf, plan=plan)
+    expires_at = data.get("expires_at")
+    if not _is_finite_expiry(expires_at) or time.time() >= expires_at - 60:
         return None
     return CachedCopilotProviderToken(token=token, expires_at=expires_at, plan=plan)
 
@@ -283,8 +570,17 @@ def _is_finite_expiry(value: object) -> bool:
     return (isinstance(value, int) and not isinstance(value, bool)) or (isinstance(value, float) and math.isfinite(value))
 
 
-def _copilot_error(message: str, reason: str, *, cause: BaseException | None = None, status_code: int | None = None) -> ConfigurationError:
+def _copilot_error(
+    message: str,
+    reason: str,
+    *,
+    cause: BaseException | None = None,
+    status_code: int | None = None,
+    auth_source: str | None = None,
+) -> ConfigurationError:
     context: dict[str, object] = {"provider": "github_copilot", "reason": reason}
+    if auth_source is not None:
+        context["auth_source"] = auth_source
     if isinstance(status_code, int) and not isinstance(status_code, bool) and 100 <= status_code <= 599:
         context["status_code"] = status_code
     seen: set[int] = set()
@@ -455,51 +751,102 @@ def list_github_copilot_models(authorization: GitHubCopilotAuthorization) -> tup
         return _discover_copilot_models(authorization)
 
 
-def _discover_copilot_models(authorization: GitHubCopilotAuthorization) -> tuple[GitHubCopilotModel, ...]:
+def _fetch_copilot_models(plan: str, bearer_token: str) -> tuple[tuple[GitHubCopilotModel, bool], ...]:
     try:
         response = httpx.get(
-            f"{COPILOT_BASE_URLS[authorization.plan]}/models",
-            headers={"authorization": f"Bearer {authorization.copilot_token}", **COPILOT_MODEL_HEADERS},
+            f"{COPILOT_BASE_URLS[plan]}/models",
+            headers={"authorization": f"Bearer {bearer_token}", **COPILOT_MODEL_HEADERS},
             timeout=COPILOT_AUTH_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
         reason = _http_failure_reason(exc.response.status_code)
-        raise ConfigurationError(
+        raise _copilot_error(
             "GitHub Copilot model discovery failed.",
-            context={"provider": "github_copilot", "reason": reason, "status_code": exc.response.status_code},
+            reason,
+            cause=exc,
+            status_code=exc.response.status_code,
         ) from exc
     except httpx.TimeoutException as exc:
-        raise ConfigurationError(
+        raise _copilot_error(
             "GitHub Copilot model discovery timed out.",
-            context={"provider": "github_copilot", "reason": "timeout"},
+            "timeout",
+            cause=exc,
         ) from exc
     except httpx.HTTPError as exc:
-        raise ConfigurationError(
+        raise _copilot_error(
             "GitHub Copilot model discovery failed.",
-            context={"provider": "github_copilot", "reason": "network"},
+            "network",
+            cause=exc,
         ) from exc
     try:
         data = response.json()
     except (TypeError, ValueError) as exc:
-        raise ConfigurationError(
+        raise _copilot_error(
             "GitHub Copilot model response was invalid.",
-            context={"provider": "github_copilot", "reason": "malformed_response"},
+            "malformed_response",
+            cause=exc,
         ) from exc
     if not isinstance(data, dict) or not isinstance(data.get("data"), list):
-        raise ConfigurationError(
+        raise _copilot_error(
             "GitHub Copilot model response was invalid.",
-            context={"provider": "github_copilot", "reason": "malformed_response"},
+            "malformed_response",
         )
-    models: list[GitHubCopilotModel] = []
+    models: list[tuple[GitHubCopilotModel, bool]] = []
     seen: set[str] = set()
     for candidate in data["data"]:
         model = _parse_github_copilot_model(candidate)
         if model is None or model.id.casefold() in seen:
             continue
         seen.add(model.id.casefold())
-        models.append(model)
+        is_preview = isinstance(candidate, dict) and candidate.get("preview") is True
+        models.append((model, is_preview))
     return tuple(models)
+
+
+def _discover_copilot_models(authorization: GitHubCopilotAuthorization) -> tuple[GitHubCopilotModel, ...]:
+    return tuple(model for model, _ in _fetch_copilot_models(authorization.plan, authorization.copilot_token))
+
+
+def _list_saved_gh_cli_models(
+    configured: UserProviderConfig,
+    user_config_root: str | Path | None,
+) -> tuple[GitHubCopilotModel, ...]:
+    cached = _load_provider_token(configured.provider_token)
+    if _is_sandbox_snapshot(configured.provider_token):
+        if cached is None:
+            raise _copilot_error("GitHub Copilot sign-in is required.", "authentication", auth_source="gh_cli")
+        try:
+            return tuple(model for model, _ in _fetch_copilot_models(cached.plan, cached.token))
+        except ConfigurationError as exc:
+            raise _with_gh_auth_source(exc) from exc.__cause__
+    fresh_token = _read_gh_cli_token()
+    saved_model = configured.provider.model if configured.provider is not None else None
+    if cached is None or fresh_token != cached.token:
+        synced = _sync_gh_cli_session(
+            fresh_token,
+            saved_model=saved_model,
+            explicit_model=None,
+            user_config_root=user_config_root,
+            retry=False,
+        )
+        return synced.models
+    try:
+        return tuple(model for model, _ in _fetch_copilot_models(cached.plan, cached.token))
+    except ConfigurationError as exc:
+        if exc.context.get("reason") != "authentication":
+            raise _with_gh_auth_source(exc) from exc.__cause__
+        retry_token = _read_gh_cli_token()
+        if retry_token == cached.token:
+            raise _with_gh_auth_source(exc) from exc.__cause__
+        synced = _sync_gh_cli_session(
+            retry_token,
+            saved_model=saved_model,
+            explicit_model=None,
+            user_config_root=user_config_root,
+            retry=False,
+        )
+        return synced.models
 
 
 def list_saved_github_copilot_models(
@@ -512,6 +859,9 @@ def list_saved_github_copilot_models(
         raise _saved_session_error("authentication") from exc
     if configured.provider is None or configured.provider.type != "github_copilot":
         raise _saved_session_error("authentication")
+
+    if _is_gh_cli_auth(configured.github_token, configured.provider_token):
+        return _list_saved_gh_cli_models(configured, user_config_root)
 
     authorization = _saved_authorization(configured)
     if authorization is None:
@@ -626,7 +976,7 @@ def _parse_github_copilot_model(candidate: object) -> GitHubCopilotModel | None:
     if not isinstance(model_id, str) or not model_id.strip():
         return None
     model_id = model_id.strip()
-    version = re.match(r"^gpt-(\d+)(?:\.(\d+))?(?=-|$)", model_id, flags=re.IGNORECASE)
+    version = _GPT_VERSION_RE.match(model_id)
     if version is None or int(version.group(1)) < 5:
         return None
     name_value = candidate.get("name")

@@ -28,6 +28,7 @@ STEP_ACTION_CONFIDENCE_THRESHOLD = 0.70
 TARGET_CONFIDENCE_THRESHOLD = 0.80
 STALL_UNCHANGED_LIMIT = 2
 DECISION_TIMEOUT_SECONDS = 10.0
+WALL_CLOCK_BUDGET_SECONDS = 60.0
 SNAPSHOT_RETRY_DELAY_SECONDS = 0.3
 SCROLL_WHEEL_DIST = 5
 DEFAULT_WAIT_MS = 500
@@ -63,6 +64,7 @@ def build_decision_subgoal_tool(
     cancellation_check: Callable[[], None] | None = None,
     on_decision_event: Callable[[dict[str, Any]], Any] | None = None,
     snapshot_retry_delay_seconds: float = SNAPSHOT_RETRY_DELAY_SECONDS,
+    wall_clock_budget_seconds: float = WALL_CLOCK_BUDGET_SECONDS,
 ) -> ToolBinding:
     """Build the dynamic-only run_ui_subgoal AgentTool for Windows Explore runs."""
     params_schema: dict[str, Any] = {
@@ -102,8 +104,14 @@ def build_decision_subgoal_tool(
                     "additionalProperties": False,
                 },
             },
+            "capture_final_snapshot": {
+                "type": ["boolean", "null"],
+                "description": (
+                    "Optional (default false): set true only when you need a fresh full ui_snapshot XML immediately after all steps succeed. Early blocked/stalled exits always return ui_snapshot."
+                ),
+            },
         },
-        "required": ["steps"],
+        "required": ["steps", "capture_final_snapshot"],
         "additionalProperties": False,
     }
 
@@ -188,11 +196,24 @@ def build_decision_subgoal_tool(
                 return False, step_result.error_message or f"{action_name} returned status={step_result.status}"
             return True, None
 
+        capture_final_snapshot = bool(args.get("capture_final_snapshot") is True)
+        invocation_started = time.perf_counter()
+
+        def _budget_exceeded() -> bool:
+            return wall_clock_budget_seconds >= 0 and (time.perf_counter() - invocation_started) >= wall_clock_budget_seconds
+
         for step_idx, step_spec in enumerate(parsed_steps):
             _check_cancel()
+            if _budget_exceeded():
+                latest = current_xml if current_xml is not None else await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds)
+                return _done(
+                    "blocked",
+                    "time_budget_exceeded",
+                    failed_step_index=step_idx,
+                    xml=latest,
+                    hint=f"Wall-clock budget ({wall_clock_budget_seconds:.0f}s) exceeded before step {step_idx}. Inspect ui_snapshot and continue.",
+                )
             action_kind = step_spec["action"]
-
-            # Direct zero-Decision-RTT steps: press_key and wait
             if action_kind == "press_key":
                 key_chord = step_spec["key"]
                 ok, err = _dispatch("press_key", {"key": key_chord})
@@ -249,6 +270,15 @@ def build_decision_subgoal_tool(
 
             for attempt in range(MAX_RETRIES_PER_STEP + 1):
                 _check_cancel()
+                if _budget_exceeded():
+                    latest = current_xml if current_xml is not None else await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds)
+                    return _done(
+                        "blocked",
+                        "time_budget_exceeded",
+                        failed_step_index=step_idx,
+                        xml=latest,
+                        hint=f"Wall-clock budget ({wall_clock_budget_seconds:.0f}s) exceeded at step {step_idx}. Inspect ui_snapshot and continue.",
+                    )
                 if current_xml is None:
                     current_xml = await _peek_or_capture_snapshot(harness, snapshot_retry_delay_seconds)
                 if not isinstance(current_xml, str) or not current_xml.strip():
@@ -620,23 +650,28 @@ def build_decision_subgoal_tool(
                     hint=f"Step {step_idx} ('{step_goal}') did not find target after {MAX_RETRIES_PER_STEP} retries. Inspect ui_snapshot.",
                 )
 
-        # All ordered steps completed — capture terminal snapshot for immediate assertions.
-        final_xml = current_xml if current_xml is not None else await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds)
+        # All ordered steps completed — skip redundant terminal UIA snapshot unless caller requested it.
+        final_xml: str | None = None
+        if capture_final_snapshot:
+            final_xml = current_xml if current_xml is not None else await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds)
         return _done(
             "done",
             "subgoal_completed",
             failed_step_index=None,
             xml=final_xml,
-            hint="All steps completed. Use the returned ui_snapshot for deterministic assertions or next actions.",
+            hint=(
+                "All steps completed. Use the returned ui_snapshot for deterministic assertions or next actions."
+                if capture_final_snapshot
+                else "All steps completed. Proceed with assertions or next steps (call ui_snapshot if fresh XML is needed)."
+            ),
         )
 
     return ToolBinding(
         name=DECISION_SUBGOAL_TOOL_NAME,
         description=(
-            "Execute an ordered sequence of 1..15 atomic Windows UI steps (click, type_text, press_key, wait) "
-            "using the fast decision model for single-step control grounding. Each step runs only after the "
-            "previous step succeeds and records standard deterministic platform steps. Returns executed steps "
-            "and the latest full ui_snapshot XML for immediate assertions."
+            "Execute an ordered sequence of 2..15 consecutive atomic Windows UI steps (click, type_text, press_key, wait) "
+            "using the fast decision model for single-step control grounding. Prefer direct single-step tools for 1-step "
+            "actions. Each step runs only after the previous step succeeds and records standard deterministic platform steps."
         ),
         parameters_schema=params_schema,
         invoke=invoke,

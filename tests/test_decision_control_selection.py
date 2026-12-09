@@ -698,7 +698,7 @@ async def test_run_ui_subgoal_ordered_steps_queue_reuses_cache_and_zero_rtt_for_
     ext3 = extract_candidates(xml_step3)
     profiles_idx = str(next(c.idx for c in ext3.candidates if c.title == "Profiles"))
 
-    # Lazy snapshots: step 0 reuses cached xml_step1; press_key & wait skip redundant snapshots; step 3 captures xml_step3; terminal captures xml_step4
+    # Lazy snapshots: step 0 reuses cached xml_step1; press_key & wait skip redundant snapshots; step 3 captures xml_step3; default capture_final_snapshot=False skips terminal snapshot!
     harness = _FakeWindowsHarness(xml_sequence=[xml_step3, xml_step4], cached_xml=xml_step1)
     dm = _FakeDecisionModel(
         [
@@ -748,8 +748,8 @@ async def test_run_ui_subgoal_ordered_steps_queue_reuses_cache_and_zero_rtt_for_
     assert out["reason"] == "subgoal_completed"
     assert out["failed_step_index"] is None
     assert [s["action_name"] for s in out["steps_executed"]] == ["type_text", "press_key", "wait_ms", "click_on"]
-    assert out["ui_snapshot"] == xml_step4
-    assert harness.capture_calls == 2
+    assert out["ui_snapshot"] is None
+    assert harness.capture_calls == 1
     assert all("<Window" not in req.state for req in dm.requests)
     assert [s.action_name for s in harness.invoked_steps] == ["type_text", "press_key", "wait_ms", "click_on"]
     assert harness.invoked_steps[0].params["text"] == "edge://settings"
@@ -868,13 +868,42 @@ async def test_run_ui_subgoal_wait_scroll_retry_blocked_cancel_validation_and_sn
     assert res_blk["reason"] == "model_blocked"
     assert res_blk["failed_step_index"] == 0
 
-    # Transient snapshot failure recovers on 300ms retry!
+    # Transient snapshot failure recovers on 300ms retry when capture_final_snapshot=True!
     harness_retry = _FakeWindowsHarness(xml_sequence=[None, _SAMPLE_XML])
     tool_retry = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness_retry, run_id="r-retry", platform="windows"), decision_model=_FakeDecisionModel([]))
-    res_retry = json.loads(await tool_retry.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"steps": [{"action": "press_key", "key": "{ENTER}"}]}, call_id="c-retry")))
+    res_retry = json.loads(
+        await tool_retry.invoke(
+            ToolCall(
+                name=DECISION_SUBGOAL_TOOL_NAME,
+                arguments={"steps": [{"action": "press_key", "key": "{ENTER}"}], "capture_final_snapshot": True},
+                call_id="c-retry",
+            )
+        )
+    )
     assert res_retry["status"] == "done"
     assert res_retry["ui_snapshot"] == _SAMPLE_XML
     assert harness_retry.capture_calls == 2
+
+    # Wall-clock budget exceeded exits cleanly with blocked / time_budget_exceeded and latest ui_snapshot
+    harness_to = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML])
+    tool_to = build_decision_subgoal_tool(
+        harness_adapter=HarnessToolAdapter(harness_to, run_id="r-to", platform="windows"),
+        decision_model=_FakeDecisionModel([]),
+        wall_clock_budget_seconds=0.0,
+    )
+    res_to = json.loads(
+        await tool_to.invoke(
+            ToolCall(
+                name=DECISION_SUBGOAL_TOOL_NAME,
+                arguments={"steps": [{"action": "click", "goal": "Click Save"}]},
+                call_id="c-to",
+            )
+        )
+    )
+    assert res_to["status"] == "blocked"
+    assert res_to["reason"] == "time_budget_exceeded"
+    assert res_to["failed_step_index"] == 0
+    assert res_to["ui_snapshot"] == _SAMPLE_XML
 
     # Input validation: empty steps, missing text, missing key rejected
     for bad_args in (

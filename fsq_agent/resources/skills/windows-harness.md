@@ -5,6 +5,7 @@ Use when `harness.platform` is Windows. This skill contains Windows-specific sta
 ## Snapshot-First Rules
 
 - Call `ui_snapshot` after launch and after state-changing actions when the next target is not already unambiguous. It returns a compact XML envelope (`format: "xml"`, `xml: "<Window ...>..."`, 160-character text clipping, and `offscreen_nodes_omitted` / `layout_nodes_removed` compaction metadata) whose XML tags (`control_type`) and attributes (`automation_id`, `title`, `class_name`, `value`, `bounds`) map directly to `WindowsLocator` fields.
+- When the active tool schema exposes `control_description` (Windows decision control selection), prefer passing a concise `control_description` naming the target control itself (for example, `'Save button in Save As dialog'` or `'Nine button on keypad'`, not an abstract goal) directly on `click_on`, `double_click_on`, `right_click_on`, `type_text`, `hover_on`, or `scroll_on` without calling `ui_snapshot` first. Only call `ui_snapshot` when `control_description` returns `not_resolved` or when inspecting full UI state / preparing assertions.
 - Prefer stable control locators (`automation_id`, then `title` + `control_type`) over `index` or visual guessing.
 - Use `index` (1-based) only to disambiguate when multiple controls share the same locator fields.
 - Do not infer that the window changed from a screenshot path alone. Use a fresh `ui_snapshot` or assertion after the action.

@@ -108,7 +108,9 @@ most two concise root queries per unchanged scope, then switch if authorized, ne
 If a default segment has no match, check relevant permitted adjacent tabs before declaring absence. When snapshot text
 is duplicated, use a unique structured locator from current evidence on the first attempt.
 Reuse unambiguous locators for same-view actions; refresh ui_snapshot at navigation, modal/sheet changes, or dynamic
-results. On definitive locator failure, use a unique correction supported by current evidence, or refresh the relevant
+results. On Windows when interactive tools expose control_description, plan direct interactive actions without requiring
+a preceding ui_snapshot; reserve ui_snapshot for unresolved targets, state inspection, or deterministic assertions.
+On definitive locator failure, use a unique correction supported by current evidence, or refresh the relevant
 scope once before a changed attempt. Reserve assertions for goal-required checkpoints and final verification.
 Use result.to_page_id values from page element operations when describing navigation between pages.
 If optional project or page knowledge is incomplete or absent, still return the best concise contiguous plan and add

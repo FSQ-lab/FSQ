@@ -26,6 +26,11 @@ DEFAULT_MAX_STEPS = 10
 MAX_ALLOWED_STEPS = 15
 OPERATION_CONFIDENCE_THRESHOLD = 0.70
 TARGET_CONFIDENCE_THRESHOLD = 0.80
+INTERACTIVE_SPLIT_OPERATIONS = frozenset({"CLICK", "TYPE_TEXT", "PRESS_KEY"})
+SPLIT_VOTE_OPERATION_MIN_CONFIDENCE = 0.45
+SPLIT_VOTE_TOP2_COMBINED_THRESHOLD = 0.75
+SPLIT_VOTE_TERMINAL_MAX_PROBABILITY = 0.25
+SPLIT_VOTE_TARGET_CONFIDENCE_THRESHOLD = 0.85
 STALL_UNCHANGED_LIMIT = 2
 DECISION_TIMEOUT_SECONDS = 10.0
 DEFAULT_KEYS: tuple[str, ...] = ("{ENTER}", "{ESC}", "{TAB}")
@@ -408,27 +413,32 @@ def build_decision_subgoal_tool(
                     hint="Decision model reported BLOCKED. Inspect the returned ui_snapshot and handle the remaining steps directly.",
                 )
 
+            required_target_threshold = TARGET_CONFIDENCE_THRESHOLD
             if op_conf < OPERATION_CONFIDENCE_THRESHOLD:
-                await _emit(
-                    {
-                        "decision_model": model_name,
-                        "decision_latency_ms": step_latency,
-                        "operation": operation,
-                        "confidence": round(op_conf, 4),
-                        "target_confidence": None,
-                        "status": "blocked",
-                        "reason": "low_confidence",
-                        "input_tokens": step_tokens,
-                    }
-                )
-                return _done(
-                    "blocked",
-                    "low_confidence",
-                    xml=xml,
-                    hint=f"Low operation confidence ({op_conf:.2f} < {OPERATION_CONFIDENCE_THRESHOLD}). Inspect ui_snapshot and act directly.",
-                )
+                op_probs = decision.choice_probabilities.get("operation") or {}
+                if _is_valid_interactive_split_vote(operation, op_conf, op_probs):
+                    required_target_threshold = SPLIT_VOTE_TARGET_CONFIDENCE_THRESHOLD
+                else:
+                    await _emit(
+                        {
+                            "decision_model": model_name,
+                            "decision_latency_ms": step_latency,
+                            "operation": operation,
+                            "confidence": round(op_conf, 4),
+                            "target_confidence": None,
+                            "status": "blocked",
+                            "reason": "low_confidence",
+                            "input_tokens": step_tokens,
+                        }
+                    )
+                    return _done(
+                        "blocked",
+                        "low_confidence",
+                        xml=xml,
+                        hint=f"Low operation confidence ({op_conf:.2f} < {OPERATION_CONFIDENCE_THRESHOLD}). Inspect ui_snapshot and act directly.",
+                    )
 
-            # Resolve target / auxiliary choice heads and enforce TARGET_CONFIDENCE_THRESHOLD.
+            # Resolve target / auxiliary choice heads and enforce required_target_threshold.
             action_name: str
             action_params: dict[str, Any]
             target_desc: str
@@ -437,7 +447,7 @@ def build_decision_subgoal_tool(
 
             if operation == "CLICK":
                 chosen_key, target_conf = _pick_choice(decision, "click_target", click_targets)
-                if chosen_key is None or target_conf < TARGET_CONFIDENCE_THRESHOLD:
+                if chosen_key is None or target_conf < required_target_threshold:
                     await _emit(
                         {
                             "decision_model": model_name,
@@ -488,7 +498,7 @@ def build_decision_subgoal_tool(
                     target_conf if target_conf is not None else 0.0,
                     text_conf if text_conf is not None else 0.0,
                 )
-                if chosen_key is None or text_key is None or min_aux_conf < TARGET_CONFIDENCE_THRESHOLD:
+                if chosen_key is None or text_key is None or min_aux_conf < required_target_threshold:
                     await _emit(
                         {
                             "decision_model": model_name,
@@ -536,7 +546,7 @@ def build_decision_subgoal_tool(
 
             elif operation == "PRESS_KEY":
                 key_idx, target_conf = _pick_choice(decision, "key_choice", {str(i): val for i, val in enumerate(merged_keys)})
-                if key_idx is None or target_conf < TARGET_CONFIDENCE_THRESHOLD:
+                if key_idx is None or target_conf < required_target_threshold:
                     await _emit(
                         {
                             "decision_model": model_name,
@@ -740,6 +750,21 @@ def build_decision_subgoal_tool(
         invoke=invoke,
         on_invalid_input=_invalid_input,
     )
+
+
+def _is_valid_interactive_split_vote(operation: str, op_conf: float, op_probs: dict[str, float]) -> bool:
+    if operation not in INTERACTIVE_SPLIT_OPERATIONS or op_conf < SPLIT_VOTE_OPERATION_MIN_CONFIDENCE or not op_probs:
+        return False
+    if float(op_probs.get("DONE", 0.0)) >= SPLIT_VOTE_TERMINAL_MAX_PROBABILITY:
+        return False
+    if float(op_probs.get("BLOCKED", 0.0)) >= SPLIT_VOTE_TERMINAL_MAX_PROBABILITY:
+        return False
+    ranked = sorted(((str(k), float(v)) for k, v in op_probs.items()), key=lambda item: item[1], reverse=True)
+    if len(ranked) < 2:
+        return False
+    top1_op, top1_prob = ranked[0]
+    top2_op, top2_prob = ranked[1]
+    return top1_op == operation and top2_op in INTERACTIVE_SPLIT_OPERATIONS and (top1_prob + top2_prob) >= SPLIT_VOTE_TOP2_COMBINED_THRESHOLD
 
 
 def _pick_choice(decision: Any, head_name: str, choices: dict[str, str]) -> tuple[str | None, float]:

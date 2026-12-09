@@ -17,8 +17,10 @@ DEFAULT_MAX_CANDIDATES = 200
 
 _LAYOUT_CONTAINER_TYPES = frozenset({"Pane", "Group", "Custom", "Window"})
 _EDITABLE_CONTROL_TYPES = frozenset({"Edit", "ComboBox", "Document", "RichEdit", "TextBox"})
+_PRIMARY_INTERACTIVE_TYPES = frozenset({"Button", "MenuItem", "TabItem", "Hyperlink", "CheckBox", "RadioButton", "ListItem", "TreeItem", "SplitButton"})
 _SCROLLABLE_CONTROL_TYPES = frozenset({"Document", "Pane", "List", "Tree", "DataGrid", "Table", "Window"})
 _NON_CLICKABLE_TYPES = frozenset({"ScrollBar", "Separator", "Thumb", "TitleBar", "ToolTip"})
+_DECORATIVE_TYPES = frozenset({"Text", "Image", "ScrollBar", "Separator", "Thumb", "TitleBar", "ToolTip"})
 _TRANSIENT_ID_RE = re.compile(
     r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d{6,})$",
     flags=re.IGNORECASE,
@@ -48,16 +50,35 @@ class CandidateExtractionResult:
     candidates: tuple[DecisionCandidate, ...]
     too_many_candidates: bool = False
     total_found: int = 0
+    pruned: bool = False
 
 
-def extract_candidates(xml: str, *, max_candidates: int = DEFAULT_MAX_CANDIDATES) -> CandidateExtractionResult:
+def _candidate_priority_tier(candidate: DecisionCandidate) -> int:
+    if candidate.editable:
+        return 0
+    has_identity = bool(candidate.title or candidate.automation_id)
+    if candidate.control_type in _PRIMARY_INTERACTIVE_TYPES and has_identity:
+        return 1
+    if (candidate.clickable or candidate.scrollable) and has_identity and candidate.control_type not in _DECORATIVE_TYPES:
+        return 2
+    if candidate.control_type not in _DECORATIVE_TYPES:
+        return 3
+    return 4
+
+
+def extract_candidates(
+    xml: str,
+    *,
+    max_candidates: int = DEFAULT_MAX_CANDIDATES,
+    prune_overflow: bool = True,
+) -> CandidateExtractionResult:
     """Extract interactive/named Windows UI candidates from a ui_snapshot XML string."""
     root = _parse_xml(xml)
     parent_map = _build_parent_map(root)
     eligible = _eligible_elements(root)
     total = len(eligible)
-    if max_candidates >= 0 and total > max_candidates:
-        return CandidateExtractionResult(candidates=(), too_many_candidates=True, total_found=total)
+    if max_candidates >= 0 and total > max_candidates and not prune_overflow:
+        return CandidateExtractionResult(candidates=(), too_many_candidates=True, total_found=total, pruned=False)
 
     candidates: list[DecisionCandidate] = []
     for idx, elem in enumerate(eligible):
@@ -94,7 +115,15 @@ def extract_candidates(xml: str, *, max_candidates: int = DEFAULT_MAX_CANDIDATES
                 states=tuple(states),
             )
         )
-    return CandidateExtractionResult(candidates=tuple(candidates), too_many_candidates=False, total_found=total)
+    if max_candidates >= 0 and total > max_candidates:
+        tiered = [(_candidate_priority_tier(cand), cand) for cand in candidates]
+        high_priority_count = sum(1 for tier, _ in tiered if tier <= 1)
+        if high_priority_count > max_candidates * 2:
+            return CandidateExtractionResult(candidates=(), too_many_candidates=True, total_found=total, pruned=False)
+        tiered.sort(key=lambda pair: (pair[0], pair[1].idx))
+        retained = sorted((cand for _, cand in tiered[:max_candidates]), key=lambda cand: cand.idx)
+        return CandidateExtractionResult(candidates=tuple(retained), too_many_candidates=False, total_found=total, pruned=True)
+    return CandidateExtractionResult(candidates=tuple(candidates), too_many_candidates=False, total_found=total, pruned=False)
 
 
 def snapshot_fingerprint(candidates: Sequence[DecisionCandidate]) -> str:

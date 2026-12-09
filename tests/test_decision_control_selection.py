@@ -358,10 +358,35 @@ def test_extract_candidates_filters_unnamed_containers_and_enforces_limit() -> N
     assert [c.idx for c in result.candidates] == list(range(len(result.candidates)))
     assert any("in Window 'Save As'" in c.description for c in result.candidates if c.title == "Save")
 
-    limited = extract_candidates(_SAMPLE_XML, max_candidates=3)
-    assert limited.too_many_candidates is True
-    assert limited.candidates == ()
-    assert limited.total_found == len(result.candidates)
+    limited_strict = extract_candidates(_SAMPLE_XML, max_candidates=3, prune_overflow=False)
+    assert limited_strict.too_many_candidates is True
+    assert limited_strict.candidates == ()
+    assert limited_strict.total_found == len(result.candidates)
+
+    # Default prune_overflow=True deterministically retains highest-priority controls and preserves original XML idx.
+    big_xml = (
+        '<Window title="Settings">'
+        + "".join(f'<Text title="Label {i}" />' for i in range(10))
+        + '<Edit title="Search settings" automation_id="searchBox" />'
+        + '<Button title="Profiles" automation_id="profilesBtn" />'
+        + "</Window>"
+    )
+    pruned = extract_candidates(big_xml, max_candidates=3)
+    assert pruned.too_many_candidates is False
+    assert pruned.pruned is True
+    assert len(pruned.candidates) == 3
+    retained_types = [c.control_type for c in pruned.candidates]
+    assert "Edit" in retained_types
+    assert "Button" in retained_types
+    # Preserved idx still compiles cleanly against the full XML tree.
+    btn = next(c for c in pruned.candidates if c.title == "Profiles")
+    assert compile_stable_locator(big_xml, btn.idx) == {"control_type": "Button", "automation_id": "profilesBtn"}
+
+    # Hard ceiling (> 2 * max_candidates high-priority interactive controls) still reports too_many_candidates.
+    huge_interactive_xml = '<Window title="Dense">' + "".join(f'<Button title="Btn {i}" automation_id="b{i}" />' for i in range(9)) + "</Window>"
+    overflow = extract_candidates(huge_interactive_xml, max_candidates=3)
+    assert overflow.too_many_candidates is True
+    assert overflow.candidates == ()
 
 
 def test_compile_stable_locator_priorities_and_uniqueness() -> None:
@@ -945,3 +970,69 @@ async def test_model_provider_session_close_closes_decision_model_even_when_prov
         await session.close()
     assert decision_closed is True
     assert session._decision_model is None
+
+
+@pytest.mark.asyncio
+async def test_run_ui_subgoal_interactive_split_vote_gate() -> None:
+    ext = extract_candidates(_SAMPLE_XML)
+    edit_idx = str(next(c.idx for c in ext.candidates if c.control_type == "Edit"))
+    xml_after = _SAMPLE_XML.replace('title="Address and search bar"', 'title="Address and search bar" value="edge://settings"')
+
+    # 1. Legitimate split between TYPE_TEXT (0.51) and CLICK (0.45), DONE/BLOCKED < 0.25, target conf 0.99 >= 0.85 -> executes!
+    harness1 = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML, xml_after])
+    dm1 = _FakeDecisionModel(
+        [
+            DecisionResult(
+                noul_answers={},
+                choice_answers={"operation": "TYPE_TEXT", "type_text_target": edit_idx, "text_input_choice": "0"},
+                choice_confidences={"operation": 0.51, "type_text_target": 0.99, "text_input_choice": 0.99},
+                choice_probabilities={"operation": {"TYPE_TEXT": 0.51, "CLICK": 0.45, "DONE": 0.02, "BLOCKED": 0.02}},
+            ),
+            DecisionResult(noul_answers={}, choice_answers={"operation": "DONE"}, choice_confidences={"operation": 0.98}, choice_probabilities={}),
+        ]
+    )
+    tool1 = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness1, run_id="r-sv1", platform="windows"), decision_model=dm1)
+    res1 = json.loads(
+        await tool1.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Type edge://settings", "text_inputs": ["edge://settings"], "keys": None, "max_steps": 5}, call_id="c-sv1"))
+    )
+    assert res1["status"] == "done"
+    assert [s.action_name for s in harness1.invoked_steps] == ["type_text"]
+
+    # 2. Split-vote with multi-candidate click_target confidence 0.82 (< 0.85 stricter split-vote threshold) -> blocked!
+    save_idx = str(next(c.idx for c in ext.candidates if c.title == "Save"))
+    harness2 = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML])
+    dm2 = _FakeDecisionModel(
+        [
+            DecisionResult(
+                noul_answers={},
+                choice_answers={"operation": "CLICK", "click_target": save_idx},
+                choice_confidences={"operation": 0.55, "click_target": 0.82},
+                choice_probabilities={"operation": {"CLICK": 0.55, "TYPE_TEXT": 0.40, "DONE": 0.03, "BLOCKED": 0.02}},
+            )
+        ]
+    )
+    tool2 = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness2, run_id="r-sv2", platform="windows"), decision_model=dm2)
+    res2 = json.loads(await tool2.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Click Save", "text_inputs": None, "keys": None, "max_steps": 5}, call_id="c-sv2")))
+    assert res2["status"] == "blocked"
+    assert res2["reason"] == "low_confidence"
+    assert len(harness2.invoked_steps) == 0
+
+    # 3. Split with DONE >= 0.25 -> blocked (not a pure interactive split)!
+    harness3 = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML])
+    dm3 = _FakeDecisionModel(
+        [
+            DecisionResult(
+                noul_answers={},
+                choice_answers={"operation": "TYPE_TEXT", "type_text_target": edit_idx, "text_input_choice": "0"},
+                choice_confidences={"operation": 0.55, "type_text_target": 0.99, "text_input_choice": 0.99},
+                choice_probabilities={"operation": {"TYPE_TEXT": 0.55, "DONE": 0.35, "CLICK": 0.10}},
+            )
+        ]
+    )
+    tool3 = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness3, run_id="r-sv3", platform="windows"), decision_model=dm3)
+    res3 = json.loads(
+        await tool3.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Type edge://settings", "text_inputs": ["edge://settings"], "keys": None, "max_steps": 5}, call_id="c-sv3"))
+    )
+    assert res3["status"] == "blocked"
+    assert res3["reason"] == "low_confidence"
+    assert len(harness3.invoked_steps) == 0

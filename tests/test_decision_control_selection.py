@@ -59,9 +59,9 @@ async def test_systemone_decision_model_serializes_request_and_parses_response()
         return httpx.Response(
             200,
             json={
-                "model": "microsoft-decision-1-1",
+                "model": "microsoft-decision-1.1",
                 "answers": {
-                    "is_present": {"type": "noul", "probabilities": {"yes": 0.992, "no": 0.008}},
+                    "is_present": {"type": "noul", "noul": 0.992},
                     "el": {
                         "type": "choice",
                         "choice": "1",
@@ -69,7 +69,7 @@ async def test_systemone_decision_model_serializes_request_and_parses_response()
                         "probabilities": {"NONE": 0.005, "0": 0.01, "1": 0.985},
                     },
                 },
-                "usage": {"input_tokens": 312, "output_tokens": 4, "total_tokens": 316},
+                "usage": {"input_tokens": 312, "output_tokens": 4},
             },
         )
 
@@ -103,6 +103,7 @@ async def test_systemone_decision_model_serializes_request_and_parses_response()
     assert captured["body"]["model"] == "microsoft-decision-1-1"
     assert captured["body"]["questions"]["is_present"]["type"] == "noul"
     assert captured["body"]["questions"]["el"]["type"] == "choice"
+    assert captured["body"]["questions"]["el"]["criteria"] == {"NONE": "Absent", "0": "Cancel", "1": "Save"}
 
     assert result.noul_answers["is_present"] == pytest.approx(0.992)
     assert result.choice_answers["el"] == "1"

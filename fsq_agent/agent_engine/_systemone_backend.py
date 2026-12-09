@@ -136,9 +136,7 @@ class SystemOneDecisionModel:
                     if not isinstance(key, str) or not key.strip() or not isinstance(desc, str) or not desc.strip():
                         raise EngineError("invalid_request", f"Choice question '{name}' contains an invalid choice entry.", reason="invalid_request")
                     choices[key.strip()] = desc.strip()
-                spec = {"type": "choice", "instructions": question.instructions.strip(), "choices": choices}
-                if question.criteria is not None and question.criteria.strip():
-                    spec["criteria"] = question.criteria.strip()
+                spec = {"type": "choice", "instructions": question.instructions.strip(), "criteria": choices}
                 questions[name] = spec
             else:
                 raise EngineError("invalid_request", "Unsupported decision question type.", reason="invalid_request")
@@ -213,7 +211,7 @@ def _parse_noul_probability(raw: dict[str, Any], name: str) -> float:
                 prob = _as_unit_probability(probs[positive_key])
                 if prob is not None:
                     return prob
-    for key in ("probability", "prob"):
+    for key in ("noul", "probability", "prob"):
         if key in raw:
             prob = _as_unit_probability(raw[key])
             if prob is not None:
@@ -255,17 +253,13 @@ def _parse_usage(raw: object) -> DecisionUsage | None:
         return None
     input_tokens = raw.get("input_tokens")
     output_tokens = raw.get("output_tokens")
-    total_tokens = raw.get("total_tokens")
-    if (
-        isinstance(input_tokens, bool)
-        or isinstance(output_tokens, bool)
-        or isinstance(total_tokens, bool)
-        or not isinstance(input_tokens, int)
-        or not isinstance(output_tokens, int)
-        or not isinstance(total_tokens, int)
-        or input_tokens < 0
-        or output_tokens < 0
-        or total_tokens < 0
-    ):
+    if isinstance(input_tokens, bool) or isinstance(output_tokens, bool) or not isinstance(input_tokens, int) or not isinstance(output_tokens, int) or input_tokens < 0 or output_tokens < 0:
         return None
+    raw_total = raw.get("total_tokens")
+    if raw_total is None:
+        total_tokens = input_tokens + output_tokens
+    elif isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 0:
+        return None
+    else:
+        total_tokens = raw_total
     return DecisionUsage(input_tokens=input_tokens, output_tokens=output_tokens, total_tokens=total_tokens)

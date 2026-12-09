@@ -3,14 +3,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 DEFAULT_MAX_CANDIDATES = 200
 
 _LAYOUT_CONTAINER_TYPES = frozenset({"Pane", "Group", "Custom", "Window"})
+_EDITABLE_CONTROL_TYPES = frozenset({"Edit", "ComboBox", "Document", "RichEdit", "TextBox"})
+_SCROLLABLE_CONTROL_TYPES = frozenset({"Document", "Pane", "List", "Tree", "DataGrid", "Table", "Window"})
+_NON_CLICKABLE_TYPES = frozenset({"ScrollBar", "Separator", "Thumb", "TitleBar", "ToolTip"})
 _TRANSIENT_ID_RE = re.compile(
     r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d{6,})$",
     flags=re.IGNORECASE,
@@ -28,6 +36,11 @@ class DecisionCandidate:
     title: str | None
     automation_id: str | None
     description: str
+    clickable: bool = True
+    editable: bool = False
+    scrollable: bool = False
+    value: str | None = None
+    states: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -51,16 +64,84 @@ def extract_candidates(xml: str, *, max_candidates: int = DEFAULT_MAX_CANDIDATES
         title = _attr(elem, "title")
         automation_id = _attr(elem, "automation_id")
         description = _format_candidate_description(elem, parent_map)
+        is_secure = _attr(elem, "_secure") == "true"
+        raw_val = None if is_secure else _attr(elem, "value")
+        value = raw_val[:80] if raw_val else None
+        states: list[str] = []
+        if _attr(elem, "checked") == "true":
+            states.append("checked")
+        if _attr(elem, "selected") == "true":
+            states.append("selected")
+        if _attr(elem, "focused") == "true":
+            states.append("focused")
+        if _attr(elem, "enabled") == "false":
+            states.append("disabled")
+        control_type = elem.tag
+        clickable = control_type not in _NON_CLICKABLE_TYPES and "disabled" not in states
+        editable = control_type in _EDITABLE_CONTROL_TYPES and "disabled" not in states
+        scrollable = control_type in _SCROLLABLE_CONTROL_TYPES
         candidates.append(
             DecisionCandidate(
                 idx=idx,
-                control_type=elem.tag,
+                control_type=control_type,
                 title=title,
                 automation_id=automation_id,
                 description=description,
+                clickable=clickable,
+                editable=editable,
+                scrollable=scrollable,
+                value=value,
+                states=tuple(states),
             )
         )
     return CandidateExtractionResult(candidates=tuple(candidates), too_many_candidates=False, total_found=total)
+
+
+def snapshot_fingerprint(candidates: Sequence[DecisionCandidate]) -> str:
+    """Compute a deterministic SHA-256 fingerprint over normalized candidate signatures for stall detection."""
+    digest = hashlib.sha256()
+    for item in candidates:
+        sig = f"{item.control_type}|{item.title or ''}|{item.automation_id or ''}|{item.value or ''}|{','.join(item.states)}\n"
+        digest.update(sig.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def format_compact_decision_state(
+    *,
+    subgoal: str,
+    candidates: Sequence[DecisionCandidate],
+    recent_actions: Sequence[dict[str, Any]],
+    text_inputs: Sequence[str] = (),
+    keys: Sequence[str] = (),
+) -> str:
+    """Build a compact JSON state payload for /v1/systemone without raw XML."""
+    elements: list[dict[str, Any]] = []
+    for item in candidates:
+        entry: dict[str, Any] = {"idx": item.idx, "type": item.control_type}
+        if item.title:
+            entry["title"] = item.title[:80]
+        if item.value:
+            entry["value"] = item.value
+        if item.states:
+            entry["states"] = list(item.states)
+        ops: list[str] = []
+        if item.clickable:
+            ops.append("CLICK")
+        if item.editable:
+            ops.append("TYPE_TEXT")
+        if ops:
+            entry["ops"] = ops
+        elements.append(entry)
+    payload: dict[str, Any] = {
+        "subgoal": subgoal,
+        "elements": elements,
+        "recent_actions": list(recent_actions[-8:]),
+    }
+    if text_inputs:
+        payload["text_inputs"] = {str(i): val for i, val in enumerate(text_inputs)}
+    if keys:
+        payload["keys"] = {str(i): val for i, val in enumerate(keys)}
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def compile_stable_locator(xml: str, idx: int) -> dict[str, Any] | None:

@@ -68,6 +68,7 @@ class WindowsHarness:
         self._visual_assertion_provider_available = visual_assertion_provider_available
         self._visual_assertion_capture: _HostVisualAssertionCapture | None = None
         self._owned_resources = OwnedResources(driver, ai_assertion_evaluator)
+        self._latest_ui_snapshot_xml: str | None = None
         self.common_tools = CommonPlatformTools(
             platform="windows",
         )
@@ -106,6 +107,7 @@ class WindowsHarness:
 
     def invoke_action(self, step: ExecutableStep, context: HarnessContext) -> HarnessActionResult:
         if self.common_tools.common_capability_for(step.action_name) is not None:
+            self._latest_ui_snapshot_xml = None
             return self.common_tools.invoke_common_tool(step)
         capability = self._capability_for(step.action_name)
         if capability is None:
@@ -139,11 +141,17 @@ class WindowsHarness:
                     update={"metadata": {**step.metadata, "prepared_artifacts": [prepared.model_dump(mode="json")], "run_id": capture_context.metadata["capture_invocation"]["run_id"]}}
                 )
             driver_method = getattr(self.driver, driver_method_name)
+            if capability.step_kind != "observation":
+                self._latest_ui_snapshot_xml = None
             self._prepare_driver_ai_assertion_tool_invocation(step, context)
             try:
                 output = driver_method(params)
             finally:
                 self._clear_driver_ai_assertion_tool_invocation()
+            if capability.name == "ui_snapshot":
+                xml = output.get("xml") if isinstance(output, dict) else None
+                if isinstance(xml, str) and xml.strip():
+                    self._latest_ui_snapshot_xml = xml
             return self._result_from_driver_output(step.action_name, output)
         return HarnessActionResult(
             status="failed",
@@ -271,10 +279,16 @@ class WindowsHarness:
     def _capture_ui_snapshot(self, phase: StepPhase) -> dict[str, object]:
         return self.driver.ui_snapshot(WindowsUiSnapshotParams())
 
+    def peek_cached_decision_snapshot(self) -> str | None:
+        return self._latest_ui_snapshot_xml
+
     def capture_decision_snapshot(self) -> str | None:
         payload = self.driver.ui_snapshot(WindowsUiSnapshotParams())
         xml = payload.get("xml") if isinstance(payload, dict) else None
-        return xml if isinstance(xml, str) and xml.strip() else None
+        if isinstance(xml, str) and xml.strip():
+            self._latest_ui_snapshot_xml = xml
+            return xml
+        return None
 
     def extract_decision_candidates(self, xml: str, *, max_candidates: int = DEFAULT_MAX_CANDIDATES) -> CandidateExtractionResult:
         return extract_candidates(xml, max_candidates=max_candidates)

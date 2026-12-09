@@ -449,26 +449,39 @@ class DefaultCodingAgentRuntime:
                             run_id=run_id,
                             task_id=task.id,
                             type="planning_update",
-                            title="Decision control selection",
-                            message=f"Decision control selection {metrics.get('reason', 'unknown')}.",
+                            title="Decision subgoal step",
+                            message=f"Decision subgoal {metrics.get('operation') or 'step'} {metrics.get('reason', 'unknown')}.",
                             duration_ms=metrics.get("decision_latency_ms") if isinstance(metrics.get("decision_latency_ms"), int) else None,
                             payload=metrics,
                         ),
                     )
 
+                from fsq_agent.adapters.coding_agent._decision_subgoal import (
+                    DECISION_SUBGOAL_TOOL_NAME,
+                    build_decision_subgoal_tool,
+                    supports_decision_subgoal,
+                )
+
+                decision_subgoal_enabled = supports_decision_subgoal(
+                    harness,
+                    platform=self.settings.harness.platform,
+                    enabled=self.settings.agent_runtime.decision_control_selection,
+                    decision_model=decision_model,
+                )
+                reserved_names = {*self._agent_tool_names, *_RUNTIME_TOOL_NAMES}
+                if decision_subgoal_enabled:
+                    reserved_names.add(DECISION_SUBGOAL_TOOL_NAME)
+                    self._agent_tool_names = {*self._agent_tool_names, DECISION_SUBGOAL_TOOL_NAME}
                 harness_adapter = HarnessToolAdapter(
                     harness,
                     run_id=run_id,
-                    reserved_tool_names={*self._agent_tool_names, *_RUNTIME_TOOL_NAMES},
+                    reserved_tool_names=reserved_names,
                     post_action_delay_seconds=self.settings.execution.post_action_delay_seconds,
                     runtime_secret_store=self._runtime_secret_store(),
                     platform=self.settings.harness.platform,
                     evidence_sink=evidence_sink,
                     cancellation_check=cancellation_check,
                     capture_action_before=context.capture_action_before,
-                    decision_model=decision_model,
-                    decision_control_selection_enabled=self.settings.agent_runtime.decision_control_selection,
-                    on_decision_event=_emit_decision_event if decision_model is not None else None,
                 )
                 self._harness_tool_names = harness_adapter.tool_names
                 self._harness_tool_schemas = harness_adapter.schemas_by_name
@@ -478,6 +491,15 @@ class DefaultCodingAgentRuntime:
                     event_sink=None,
                     runner_invoker=harness_adapter.run_step_with_capability_result,
                 )
+                if decision_subgoal_enabled and decision_model is not None:
+                    agent_tools.append(
+                        build_decision_subgoal_tool(
+                            harness_adapter=harness_adapter,
+                            decision_model=decision_model,
+                            cancellation_check=cancellation_check,
+                            on_decision_event=_emit_decision_event,
+                        )
+                    )
                 harness_tools = harness_adapter.build_tools()
                 await self._emit(
                     event_sink,
@@ -493,14 +515,14 @@ class DefaultCodingAgentRuntime:
                 runtime_policy = [f"Effective max_turns: {self.settings.agent_runtime.max_turns}"]
                 eligible_tools = ", ".join(harness_adapter.eligible_scoped_visual_tools()) or "none"
                 runtime_policy.append(f"Scoped AI visual tools available and host-confirmed eligible for this Run: {eligible_tools}.")
-                if harness_adapter.decision_control_selection_active():
+                if decision_subgoal_enabled:
                     runtime_policy.append(
-                        "Windows decision control selection is active: for single-target interactive actions "
-                        "(click_on, double_click_on, right_click_on, type_text, hover_on, scroll_on), "
-                        "prefer passing a concise control_description naming the target control itself "
-                        "(for example, 'Address bar' or 'Save button', not an abstract goal, and avoiding invented "
-                        "container names) directly without calling ui_snapshot first; call ui_snapshot only when "
-                        "control_description returns not_resolved or when inspecting full UI state / preparing assertions."
+                        "Windows decision subgoal execution (run_ui_subgoal) is active: after launch_app, batch "
+                        "consecutive UI interactions (clicking buttons/menus/tabs, typing literal text, pressing keys, scrolling) "
+                        "into a single run_ui_subgoal(subgoal, text_inputs, keys, max_steps) call instead of taking step-by-step "
+                        "ui_snapshot turns. run_ui_subgoal records deterministic actions and returns the latest full ui_snapshot XML "
+                        "so you can immediately run assert_state/assert_visible/assert_elements_order or recover if blocked/stalled. "
+                        "Use direct single-step tools for assertions, runtimeSecret entry, relative anchor/drag gestures, or recovery."
                     )
                 request = self._build_request(
                     name=self.settings.agent.name,

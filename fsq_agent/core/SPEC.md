@@ -147,7 +147,7 @@ Windows owns public `WindowsDriverInterface`, private `WindowsHarness`, private 
 
 `click_on`, `double_click_on`, `right_click_on`, and `hover_on` act on either a located control or an explicit screen `point` (mutually exclusive), `scroll_on` scrolls at either a located control or an explicit screen `point` using non-zero `wheel_dist`, and `drag_to` supports locator or point sources and locator, point, or relative-offset destinations. `type_text`, `assert_visible`, and `assert_not_visible` require a non-empty `locator`, and `assert_not_visible` rejects `locator.index`. These actions receive default evidence through the centralized driver step-kind policy.
 
-`WindowsHarness` optionally exposes structural decision-control-selection helpers (`capture_decision_snapshot`, `extract_decision_candidates`, and `compile_decision_locator`) backed by the Windows driver's `ui_snapshot` and pure XML locator compiler; these helpers are consumed only by dynamic Explore adapters and are never invoked during Strict replay.
+`WindowsHarness` optionally exposes structural decision-loop helpers (`peek_cached_decision_snapshot`, `capture_decision_snapshot`, `extract_decision_candidates`, and `compile_decision_locator`) backed by the Windows driver's `ui_snapshot` and pure XML locator compiler. `WindowsHarness` caches the latest captured `ui_snapshot` XML across explicit `ui_snapshot` and `capture_decision_snapshot` calls and invalidates that cache immediately when any non-observation action executes; these helpers are consumed only by dynamic Explore adapters and are never invoked during Strict replay.
 
 ### macOS Platform Block
 

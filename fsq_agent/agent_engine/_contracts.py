@@ -154,3 +154,51 @@ class ModelProvider(Protocol):
 
 class AgentEngine(Protocol):
     async def run(self, model: Model, request: AgentRequest[OutputT], *, on_event: AgentEventSink | None = None) -> AgentResult[OutputT]: ...
+
+
+@dataclass(frozen=True)
+class NoulQuestion:
+    name: str
+    instructions: str
+    criteria: str | None = None
+
+
+@dataclass(frozen=True)
+class ChoiceQuestion:
+    name: str
+    instructions: str
+    choices: Mapping[str, str]
+    criteria: str | None = None
+
+
+@dataclass(frozen=True)
+class DecisionRequest:
+    state: str
+    questions: tuple[NoulQuestion | ChoiceQuestion, ...]
+    timeout_seconds: float | None = None
+
+
+@dataclass(frozen=True)
+class DecisionUsage:
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+
+
+@dataclass(frozen=True)
+class DecisionResult:
+    noul_answers: Mapping[str, float]
+    choice_answers: Mapping[str, str]
+    choice_confidences: Mapping[str, float]
+    choice_probabilities: Mapping[str, Mapping[str, float]]
+    usage: DecisionUsage | None = None
+    model: str = ""
+
+
+class DecisionModel(Protocol):
+    @property
+    def model_name(self) -> str: ...
+
+    async def decide(self, request: DecisionRequest) -> DecisionResult: ...
+
+    async def aclose(self) -> None: ...

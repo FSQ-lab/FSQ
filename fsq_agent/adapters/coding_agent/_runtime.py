@@ -448,6 +448,9 @@ class DefaultCodingAgentRuntime:
                     evidence_sink=evidence_sink,
                     cancellation_check=cancellation_check,
                     capture_action_before=context.capture_action_before,
+                    decision_model=decision_model,
+                    decision_control_selection_enabled=self.settings.agent_runtime.decision_control_selection,
+                    on_decision_event=_emit_decision_event if decision_model is not None else None,
                 )
                 self._harness_tool_names = harness_adapter.tool_names
                 self._harness_tool_schemas = harness_adapter.schemas_by_name
@@ -472,6 +475,13 @@ class DefaultCodingAgentRuntime:
                 runtime_policy = [f"Effective max_turns: {self.settings.agent_runtime.max_turns}"]
                 eligible_tools = ", ".join(harness_adapter.eligible_scoped_visual_tools()) or "none"
                 runtime_policy.append(f"Scoped AI visual tools available and host-confirmed eligible for this Run: {eligible_tools}.")
+                if harness_adapter.decision_control_selection_active():
+                    runtime_policy.append(
+                        "Windows decision control selection is active: for single-target interactive actions "
+                        "(click_on, double_click_on, right_click_on, type_text, hover_on, scroll_on), "
+                        "you may pass a concise control_description (for example, 'Save button in Save As dialog') "
+                        "instead of calling ui_snapshot first; call ui_snapshot when unresolved or when inspecting full UI state."
+                    )
                 request = self._build_request(
                     name=self.settings.agent.name,
                     instructions=self._build_instructions(knowledge, skills),

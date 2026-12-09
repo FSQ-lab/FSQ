@@ -9,6 +9,11 @@ from ._contracts import (
     AgentEventSink,
     AgentRequest,
     AgentResult,
+    ChoiceQuestion,
+    DecisionModel,
+    DecisionRequest,
+    DecisionResult,
+    DecisionUsage,
     EngineError,
     ImageContent,
     JsonValue,
@@ -17,6 +22,7 @@ from ._contracts import (
     ModelProvider,
     ModelRequest,
     ModelResult,
+    NoulQuestion,
     OutputContract,
     ReasoningEffort,
     ResponsesCompatibilityProfile,
@@ -75,12 +81,36 @@ def create_agent_engine_for_model(model: Model) -> AgentEngine:
     return model.create_engine()
 
 
+def create_systemone_decision_model(
+    *,
+    base_url: str,
+    api_key: str,
+    model: str = "microsoft-decision-1-1",
+    default_headers: Mapping[str, str] | None = None,
+    timeout_seconds: float = 10.0,
+) -> DecisionModel:
+    from ._systemone_backend import SystemOneDecisionModel
+
+    return SystemOneDecisionModel(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        default_headers=default_headers,
+        timeout_seconds=timeout_seconds,
+    )
+
+
 __all__ = [
     "AgentEngine",
     "AgentEvent",
     "AgentEventSink",
     "AgentRequest",
     "AgentResult",
+    "ChoiceQuestion",
+    "DecisionModel",
+    "DecisionRequest",
+    "DecisionResult",
+    "DecisionUsage",
     "EngineError",
     "ImageContent",
     "JsonValue",
@@ -89,6 +119,7 @@ __all__ = [
     "ModelProvider",
     "ModelRequest",
     "ModelResult",
+    "NoulQuestion",
     "OutputContract",
     "ReasoningEffort",
     "ResponsesCompatibilityProfile",
@@ -103,4 +134,5 @@ __all__ = [
     "create_agent_engine_for_model",
     "create_google_gemini_model_provider",
     "create_model_provider",
+    "create_systemone_decision_model",
 ]

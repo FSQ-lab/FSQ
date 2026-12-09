@@ -9,9 +9,20 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import Literal, TypeVar
 
-from fsq_agent.agent_engine import EngineError, Model, ModelProvider, ModelRequest, ModelResult, create_google_gemini_model_provider, create_model_provider
+from fsq_agent.agent_engine import (
+    DecisionModel,
+    EngineError,
+    Model,
+    ModelProvider,
+    ModelRequest,
+    ModelResult,
+    create_google_gemini_model_provider,
+    create_model_provider,
+    create_systemone_decision_model,
+)
 from fsq_agent.models import ConfigurationError
 from fsq_agent.providers._client_config import ProviderClientConfig
+from fsq_agent.providers._github_copilot import SYSTEMONE_DECISION_MODEL_ID, is_github_copilot_decision_model_available
 
 _OutputT = TypeVar("_OutputT")
 
@@ -24,11 +35,41 @@ class ModelProviderSession:
         self.metadata = dict(client_config.metadata)
         self._provider_factory = provider_factory or (create_google_gemini_model_provider if client_config.backend == "google_interactions" else create_model_provider)
         self._model_provider: ModelProvider | None = None
+        self._decision_model: DecisionModel | None = None
 
     def get_model(self) -> Model:
         if self._model_provider is None:
             self._model_provider = self._new_provider()
         return self._model_provider.get_model(self.model)
+
+    def get_decision_model(self) -> DecisionModel | None:
+        if self._decision_model is not None:
+            return self._decision_model
+        if self.provider != "github_copilot":
+            return None
+        if "decision_model" in self.metadata:
+            configured = self.metadata["decision_model"]
+            if not isinstance(configured, str) or not configured.strip():
+                return None
+            model_name = configured.strip()
+        else:
+            available = is_github_copilot_decision_model_available(
+                self.client_config.base_url,
+                self.client_config.api_key,
+                probe=True,
+            )
+            if not available:
+                self.metadata["decision_model"] = None
+                return None
+            model_name = SYSTEMONE_DECISION_MODEL_ID
+            self.metadata["decision_model"] = model_name
+        self._decision_model = create_systemone_decision_model(
+            base_url=self.client_config.base_url,
+            api_key=self.client_config.api_key,
+            model=model_name,
+            default_headers=self.client_config.default_headers,
+        )
+        return self._decision_model
 
     async def complete(self, request: ModelRequest[_OutputT]) -> ModelResult[_OutputT]:
         return await self.get_model().complete(request)
@@ -45,13 +86,24 @@ class ModelProviderSession:
         return _run_async_sync(self._complete_once(request, deadline_monotonic=deadline_monotonic, cancellation_check=cancellation_check, on_request_state=on_request_state))
 
     async def close(self) -> None:
+        suppress_errors = sys.exception() is not None
         provider = self._model_provider
-        if provider is not None and await _close_provider(provider, suppress_errors=sys.exception() is not None):
-            if self._model_provider is provider:
-                self._model_provider = None
+        decision_model = self._decision_model
+        provider_failed = False
+        try:
+            if provider is not None and await _close_provider(provider, suppress_errors=suppress_errors):
+                if self._model_provider is provider:
+                    self._model_provider = None
+        except Exception:
+            provider_failed = True
+            raise
+        finally:
+            if decision_model is not None and await _close_decision_model(decision_model, suppress_errors=suppress_errors or provider_failed):
+                if self._decision_model is decision_model:
+                    self._decision_model = None
 
     def close_sync(self) -> None:
-        if self._model_provider is not None:
+        if self._model_provider is not None or self._decision_model is not None:
             _run_async_sync(self.close())
 
     async def _complete_once(
@@ -128,6 +180,16 @@ async def _close_provider(provider: ModelProvider, *, suppress_errors: bool) -> 
     try:
         await provider.aclose()
     except BaseException:
+        if not suppress_errors:
+            raise
+        return False
+    return True
+
+
+async def _close_decision_model(decision_model: DecisionModel, *, suppress_errors: bool) -> bool:
+    try:
+        await decision_model.aclose()
+    except Exception:
         if not suppress_errors:
             raise
         return False

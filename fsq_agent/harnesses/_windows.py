@@ -10,6 +10,7 @@ from pydantic import BaseModel, ValidationError
 from fsq_agent.core.evidence import ArtifactStore
 from fsq_agent.core.interfaces import AIAssertionEvaluatorProtocol, WindowsDriverInterface
 from fsq_agent.drivers._capabilities import _capability_matches, _discover_driver_capability_definitions, _schema_from_capability_definition, _with_driver_metadata
+from fsq_agent.drivers.windows._decision_locator import DEFAULT_MAX_CANDIDATES, CandidateExtractionResult, compile_stable_locator, extract_candidates
 from fsq_agent.harnesses._common_tools import CommonPlatformTools
 from fsq_agent.harnesses._host_visual import _capture_host_visual, _HostVisualAssertionCapture, _HostVisualAssertionInvocation
 from fsq_agent.harnesses._resources import OwnedResources
@@ -269,6 +270,17 @@ class WindowsHarness:
 
     def _capture_ui_snapshot(self, phase: StepPhase) -> dict[str, object]:
         return self.driver.ui_snapshot(WindowsUiSnapshotParams())
+
+    def capture_decision_snapshot(self) -> str | None:
+        payload = self.driver.ui_snapshot(WindowsUiSnapshotParams())
+        xml = payload.get("xml") if isinstance(payload, dict) else None
+        return xml if isinstance(xml, str) and xml.strip() else None
+
+    def extract_decision_candidates(self, xml: str, *, max_candidates: int = DEFAULT_MAX_CANDIDATES) -> CandidateExtractionResult:
+        return extract_candidates(xml, max_candidates=max_candidates)
+
+    def compile_decision_locator(self, xml: str, idx: int) -> dict[str, object] | None:
+        return compile_stable_locator(xml, idx)
 
     def classify_error(self, error: BaseException, phase: StepPhase, step: ExecutableStep) -> FailureCategory:
         if isinstance(error, TimeoutError):

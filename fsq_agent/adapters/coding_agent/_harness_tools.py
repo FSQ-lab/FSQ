@@ -6,10 +6,11 @@ import hashlib
 import itertools
 import json
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fsq_agent._capability_bootstrap import build_capability_registry
-from fsq_agent.agent_engine import EngineError, ToolBinding, ToolCall, ToolInputFailure
+from fsq_agent.agent_engine import ChoiceQuestion, DecisionModel, DecisionRequest, EngineError, NoulQuestion, ToolBinding, ToolCall, ToolInputFailure
 from fsq_agent.core import HarnessInterface, RuntimeSecretStore, StepRunner
 from fsq_agent.core.interfaces import EvidenceJournalSink
 from fsq_agent.models import (
@@ -26,6 +27,14 @@ from fsq_agent.models import (
 
 _SCOPED_VISUAL_CAPABILITIES = frozenset({"assert_with_ai", "inspect_with_ai"})
 _RETRY_FIELD = "retry_of_step_execution_id"
+_DECISION_CONTROL_FIELD = "control_description"
+_DECISION_CAPABILITIES = frozenset({"click_on", "double_click_on", "right_click_on", "type_text", "hover_on", "scroll_on"})
+_DECISION_IS_PRESENT_THRESHOLD = 0.85
+_DECISION_CONFIDENCE_THRESHOLD = 0.90
+_DECISION_AMBIGUOUS_MARGIN = 0.15
+_DECISION_MAX_CANDIDATES = 200
+_DECISION_TIMEOUT_SECONDS = 10.0
+_DECISION_NONE_CHOICE = "NONE"
 
 
 def _validated_write_budget(value: object) -> dict[str, int] | None:
@@ -66,11 +75,18 @@ class HarnessToolAdapter:
         evidence_sink: EvidenceJournalSink | None = None,
         cancellation_check=None,
         capture_action_before: bool = False,
+        decision_model: DecisionModel | None = None,
+        decision_control_selection_enabled: bool = True,
+        on_decision_event: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> None:
         self.cancellation_check = cancellation_check
         self.harness = harness
         self.run_id = run_id
         self._capability_registry = build_capability_registry(platform=platform)
+        self._platform = platform
+        self._decision_model = decision_model
+        self._decision_control_selection_enabled = decision_control_selection_enabled
+        self._on_decision_event = on_decision_event
         self._dispatch = _DispatchTrackingHarness(harness)
         self.runner = StepRunner(
             harness=self._dispatch,
@@ -103,12 +119,15 @@ class HarnessToolAdapter:
             return ()
         return tuple(sorted(schema.name for schema in self.schemas if (name := self._capability_name(schema)) in _SCOPED_VISUAL_CAPABILITIES and name in available))
 
+    def decision_control_selection_active(self) -> bool:
+        return any(self._supports_decision_control_selection(schema) for schema in self.schemas)
+
     def build_tools(self) -> list[ToolBinding]:
         return [
             ToolBinding(
                 name=schema.name,
                 description=schema.description or f"Run platform action {schema.name} through the active harness.",
-                parameters_schema=self._retry_schema(schema),
+                parameters_schema=self._tool_schema(schema),
                 strict=True,
                 invoke=self._handler_for(schema),
                 on_invalid_input=self._invalid_input_handler_for(schema),
@@ -190,6 +209,7 @@ class HarnessToolAdapter:
 
     def _handler_for(self, schema: HarnessFunctionSchema):
         supports_retry = self._supports_capture_retry(schema)
+        supports_decision = self._supports_decision_control_selection(schema)
 
         async def invoke(call: ToolCall) -> str:
             started = time.perf_counter()
@@ -198,6 +218,12 @@ class HarnessToolAdapter:
                 if self.cancellation_check is not None:
                     self.cancellation_check()
                 params, reference = self._extract_retry(call.arguments, supported=supports_retry)
+                params, control_description = self._extract_control_description(params, supported=supports_decision)
+                if control_description is not None:
+                    resolved_locator, unresolved_payload = await self._resolve_control_description(schema, control_description)
+                    if unresolved_payload is not None:
+                        return json.dumps(unresolved_payload, ensure_ascii=False, default=str)
+                    params["locator"] = resolved_locator
                 self._validate_arguments(schema, params)
                 action_name = self._capability_name(schema)
                 previous = self._select_retry(reference, action_name, params) if reference is not None else None
@@ -450,3 +476,43 @@ class HarnessToolAdapter:
 
     def _tool_origin(self, schema: HarnessFunctionSchema) -> str:
         return "common" if schema.metadata.get("executor_kind") == "common" else "platform"
+
+
+def _nullable_property_schema(prop: dict[str, Any]) -> dict[str, Any]:
+    prop_type = prop.get("type")
+    if isinstance(prop_type, list):
+        if "null" in prop_type:
+            return prop
+        return {**prop, "type": [*prop_type, "null"]}
+    if isinstance(prop_type, str):
+        if prop_type == "null":
+            return prop
+        return {**prop, "type": [prop_type, "null"]}
+    any_of = prop.get("anyOf")
+    if isinstance(any_of, list):
+        if any(isinstance(item, dict) and item.get("type") == "null" for item in any_of):
+            return prop
+        return {**prop, "anyOf": [*any_of, {"type": "null"}]}
+    description = prop.get("description")
+    wrapped: dict[str, Any] = {"anyOf": [{k: v for k, v in prop.items() if k != "description"}, {"type": "null"}]}
+    if isinstance(description, str):
+        wrapped["description"] = description
+    return wrapped
+
+
+def _top_candidate_summaries(candidates_by_key: dict[str, Any], probs: dict[str, float], *, limit: int = 3) -> list[dict[str, Any]]:
+    ranked = sorted(
+        candidates_by_key.items(),
+        key=lambda item: probs.get(item[0], 0.0),
+        reverse=True,
+    )
+    summaries: list[dict[str, Any]] = []
+    for key, candidate in ranked[:limit]:
+        summaries.append(
+            {
+                "idx": candidate.idx,
+                "description": candidate.description,
+                "probability": round(probs.get(key, 0.0), 4),
+            }
+        )
+    return summaries

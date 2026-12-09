@@ -651,52 +651,71 @@ def test_compact_decision_state_and_snapshot_fingerprint() -> None:
     compact = format_compact_decision_state(
         subgoal="Type URL and click Save",
         candidates=ext1.candidates,
-        recent_actions=[{"step": 1, "operation": "CLICK"}],
+        recent_actions=[{"step": 1, "action": "click"}],
         text_inputs=["edge://settings"],
         keys=["{ENTER}"],
     )
     assert "<Window" not in compact
     parsed = json.loads(compact)
-    assert parsed["subgoal"] == "Type URL and click Save"
+    assert parsed["goal"] == "Type URL and click Save"
     assert parsed["text_inputs"] == {"0": "edge://settings"}
     assert len(parsed["elements"]) == len(ext1.candidates)
 
+    # Unnamed / duplicate controls include parent and class_name context (e.g. Edge OmniboxViewViews)
+    edge_xml = """
+    <Window title="New tab - Microsoft Edge">
+      <ToolBar title="App bar">
+        <Edit class_name="OmniboxViewViews" automation_id="view_1017" />
+      </ToolBar>
+      <Document title="New Tab">
+        <Edit class_name="SearchBox" />
+      </Document>
+      <Button title="Refresh" class_name="ToolbarButton" />
+    </Window>
+    """.strip()
+    edge_ext = extract_candidates(edge_xml)
+    edge_state = json.loads(format_compact_decision_state(subgoal="Type 'cat' in address bar", candidates=edge_ext.candidates, recent_actions=[]))
+    by_idx = {el["idx"]: el for el in edge_state["elements"]}
+    omnibox = next(c for c in edge_ext.candidates if c.class_name == "OmniboxViewViews")
+    refresh = next(c for c in edge_ext.candidates if c.title == "Refresh")
+    assert by_idx[omnibox.idx]["class"] == "OmniboxViewViews"
+    assert by_idx[omnibox.idx]["parent"] == "ToolBar 'App bar'"
+    assert "OmniboxViewViews" in omnibox.description
+    assert "ToolBar 'App bar'" in omnibox.description
+    # Uniquely titled Refresh stays compact without class/parent bloat
+    assert "class" not in by_idx[refresh.idx]
+    assert "parent" not in by_idx[refresh.idx]
+
 
 @pytest.mark.asyncio
-async def test_run_ui_subgoal_multi_step_fan_out_reuses_cache_and_records_standard_steps() -> None:
+async def test_run_ui_subgoal_ordered_steps_queue_reuses_cache_and_zero_rtt_for_press_key_and_wait() -> None:
     xml_step1 = _SAMPLE_XML
-    xml_step2 = _SAMPLE_XML.replace('title="Address and search bar"', 'title="Address and search bar" value="edge://settings"')
     xml_step3 = '<Window title="Settings - Microsoft Edge"><Document title="Settings"><Button title="Profiles" automation_id="profilesBtn" /></Document></Window>'
+    xml_step4 = '<Window title="Settings - Microsoft Edge"><Document title="Settings"><Button title="Profiles" automation_id="profilesBtn" selected="true" /></Document></Window>'
 
     ext1 = extract_candidates(xml_step1)
     edit_idx = str(next(c.idx for c in ext1.candidates if c.control_type == "Edit"))
-    save_idx = str(next(c.idx for c in ext1.candidates if c.title == "Save"))
+    ext3 = extract_candidates(xml_step3)
+    profiles_idx = str(next(c.idx for c in ext3.candidates if c.title == "Profiles"))
 
-    harness = _FakeWindowsHarness(xml_sequence=[xml_step2, xml_step3], cached_xml=xml_step1)
+    # Lazy snapshots: step 0 reuses cached xml_step1; press_key & wait skip redundant snapshots; step 3 captures xml_step3; terminal captures xml_step4
+    harness = _FakeWindowsHarness(xml_sequence=[xml_step3, xml_step4], cached_xml=xml_step1)
     dm = _FakeDecisionModel(
         [
             DecisionResult(
                 noul_answers={},
-                choice_answers={"operation": "TYPE_TEXT", "type_text_target": edit_idx, "text_input_choice": "0"},
-                choice_confidences={"operation": 0.96, "type_text_target": 0.99, "text_input_choice": 0.98},
+                choice_answers={"step_action": "EXECUTE", "type_text_target": edit_idx},
+                choice_confidences={"step_action": 0.96, "type_text_target": 0.99},
                 choice_probabilities={},
-                usage=DecisionUsage(input_tokens=410, output_tokens=3, total_tokens=413),
+                usage=DecisionUsage(input_tokens=410, output_tokens=2, total_tokens=412),
                 model=SYSTEMONE_DECISION_MODEL_ID,
             ),
             DecisionResult(
                 noul_answers={},
-                choice_answers={"operation": "PRESS_KEY", "key_choice": "0"},
-                choice_confidences={"operation": 0.95, "key_choice": 0.99},
+                choice_answers={"step_action": "EXECUTE", "click_target": profiles_idx},
+                choice_confidences={"step_action": 0.98, "click_target": 0.99},
                 choice_probabilities={},
-                usage=DecisionUsage(input_tokens=420, output_tokens=2, total_tokens=422),
-                model=SYSTEMONE_DECISION_MODEL_ID,
-            ),
-            DecisionResult(
-                noul_answers={},
-                choice_answers={"operation": "DONE", "click_target": save_idx},
-                choice_confidences={"operation": 0.99, "click_target": 0.50},
-                choice_probabilities={},
-                usage=DecisionUsage(input_tokens=310, output_tokens=1, total_tokens=311),
+                usage=DecisionUsage(input_tokens=310, output_tokens=2, total_tokens=312),
                 model=SYSTEMONE_DECISION_MODEL_ID,
             ),
         ]
@@ -714,10 +733,12 @@ async def test_run_ui_subgoal_multi_step_fan_out_reuses_cache_and_records_standa
         ToolCall(
             name=DECISION_SUBGOAL_TOOL_NAME,
             arguments={
-                "subgoal": "Type edge://settings in address bar and press Enter",
-                "text_inputs": ["edge://settings", "unused"],
-                "keys": None,
-                "max_steps": 5,
+                "steps": [
+                    {"action": "type_text", "goal": "Type edge://settings in address bar", "text": "edge://settings"},
+                    {"action": "press_key", "key": "{ENTER}"},
+                    {"action": "wait", "duration_ms": 200},
+                    {"action": "click", "goal": "Click Profiles button"},
+                ]
             },
             call_id="sg-1",
         )
@@ -725,18 +746,19 @@ async def test_run_ui_subgoal_multi_step_fan_out_reuses_cache_and_records_standa
     out = json.loads(raw)
     assert out["status"] == "done"
     assert out["reason"] == "subgoal_completed"
-    assert len(out["steps_executed"]) == 2
-    assert out["steps_executed"][0]["action_name"] == "type_text"
-    assert out["steps_executed"][1]["action_name"] == "press_key"
-    assert out["ui_snapshot"] == xml_step3
+    assert out["failed_step_index"] is None
+    assert [s["action_name"] for s in out["steps_executed"]] == ["type_text", "press_key", "wait_ms", "click_on"]
+    assert out["ui_snapshot"] == xml_step4
     assert harness.capture_calls == 2
     assert all("<Window" not in req.state for req in dm.requests)
-    assert [s.action_name for s in harness.invoked_steps] == ["type_text", "press_key"]
+    assert [s.action_name for s in harness.invoked_steps] == ["type_text", "press_key", "wait_ms", "click_on"]
     assert harness.invoked_steps[0].params["text"] == "edge://settings"
     assert harness.invoked_steps[1].params["key"] == "{ENTER}"
-    assert out["metrics"]["decision_calls"] == 3
-    assert out["metrics"]["decision_input_tokens"] == 410 + 420 + 310
-    assert len(metrics_seen) == 3
+    assert harness.invoked_steps[2].params == {"duration_ms": 200}
+    # Only 2 Decision calls for 4 steps (press_key & wait take 0 Decision RTTs)!
+    assert out["metrics"]["decision_calls"] == 2
+    assert out["metrics"]["decision_input_tokens"] == 410 + 310
+    assert len(metrics_seen) == 2
 
 
 @pytest.mark.asyncio
@@ -744,101 +766,128 @@ async def test_run_ui_subgoal_guardrails_low_confidence_stall_and_unavailable() 
     ext = extract_candidates(_SAMPLE_XML)
     save_idx = str(next(c.idx for c in ext.candidates if c.title == "Save"))
 
+    # Low step_action confidence
     harness1 = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML])
     dm1 = _FakeDecisionModel(
         [
             DecisionResult(
                 noul_answers={},
-                choice_answers={"operation": "CLICK", "click_target": save_idx},
-                choice_confidences={"operation": 0.65, "click_target": 0.99},
+                choice_answers={"step_action": "EXECUTE", "click_target": save_idx},
+                choice_confidences={"step_action": 0.65, "click_target": 0.99},
                 choice_probabilities={},
             )
         ]
     )
     tool1 = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness1, run_id="r1", platform="windows"), decision_model=dm1)
-    r1 = json.loads(await tool1.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Click Save", "text_inputs": None, "keys": None, "max_steps": 5}, call_id="c1")))
+    r1 = json.loads(await tool1.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"steps": [{"action": "click", "goal": "Click Save"}]}, call_id="c1")))
     assert r1["status"] == "blocked"
     assert r1["reason"] == "low_confidence"
+    assert r1["failed_step_index"] == 0
     assert r1["ui_snapshot"] == _SAMPLE_XML
     assert len(harness1.invoked_steps) == 0
 
+    # Low click_target confidence
     harness2 = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML])
     dm2 = _FakeDecisionModel(
         [
             DecisionResult(
                 noul_answers={},
-                choice_answers={"operation": "CLICK", "click_target": save_idx},
-                choice_confidences={"operation": 0.92, "click_target": 0.72},
+                choice_answers={"step_action": "EXECUTE", "click_target": save_idx},
+                choice_confidences={"step_action": 0.92, "click_target": 0.72},
                 choice_probabilities={},
             )
         ]
     )
     tool2 = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness2, run_id="r2", platform="windows"), decision_model=dm2)
-    r2 = json.loads(await tool2.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Click Save", "text_inputs": None, "keys": None, "max_steps": 5}, call_id="c2")))
+    r2 = json.loads(await tool2.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"steps": [{"action": "click", "goal": "Click Save"}]}, call_id="c2")))
     assert r2["status"] == "blocked"
     assert r2["reason"] == "low_confidence"
+    assert r2["failed_step_index"] == 0
     assert len(harness2.invoked_steps) == 0
 
-    harness3 = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML, _SAMPLE_XML, _SAMPLE_XML])
+    # Stalled on unchanged fingerprint after 2 SCROLL_DOWN retries within one step
+    scrollable_xml = '<Window title="Settings - Microsoft Edge"><Document title="Settings" automation_id="docRoot"><Button title="Save" automation_id="saveBtn" /></Document></Window>'
+    harness3 = _FakeWindowsHarness(xml_sequence=[scrollable_xml, scrollable_xml, scrollable_xml])
     dm3 = _FakeDecisionModel(
         [
-            DecisionResult(noul_answers={}, choice_answers={"operation": "CLICK", "click_target": save_idx}, choice_confidences={"operation": 0.95, "click_target": 0.95}, choice_probabilities={}),
-            DecisionResult(noul_answers={}, choice_answers={"operation": "CLICK", "click_target": save_idx}, choice_confidences={"operation": 0.95, "click_target": 0.95}, choice_probabilities={}),
+            DecisionResult(noul_answers={}, choice_answers={"step_action": "SCROLL_DOWN"}, choice_confidences={"step_action": 0.95}, choice_probabilities={}),
+            DecisionResult(noul_answers={}, choice_answers={"step_action": "SCROLL_DOWN"}, choice_confidences={"step_action": 0.95}, choice_probabilities={}),
         ]
     )
     tool3 = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness3, run_id="r3", platform="windows"), decision_model=dm3)
-    r3 = json.loads(await tool3.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Click Save", "text_inputs": None, "keys": None, "max_steps": 5}, call_id="c3")))
+    r3 = json.loads(await tool3.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"steps": [{"action": "click", "goal": "Click hidden button"}]}, call_id="c3")))
     assert r3["status"] == "stalled"
     assert r3["reason"] == "unchanged_fingerprint"
-    assert len(r3["steps_executed"]) == 2
-    assert r3["ui_snapshot"] == _SAMPLE_XML
+    assert r3["failed_step_index"] == 0
+    assert [s["action_name"] for s in r3["steps_executed"]] == ["scroll_on", "scroll_on"]
 
+    # Decision unavailable -> graceful fallback
     harness4 = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML])
     dm4 = _FakeDecisionModel([EngineError("timeout", "Decision timed out.")])
     tool4 = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness4, run_id="r4", platform="windows"), decision_model=dm4)
-    r4 = json.loads(await tool4.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Click Save", "text_inputs": None, "keys": None, "max_steps": 5}, call_id="c4")))
+    r4 = json.loads(await tool4.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"steps": [{"action": "click", "goal": "Click Save"}]}, call_id="c4")))
     assert r4["status"] == "unavailable"
     assert r4["reason"] == "decision_unavailable"
+    assert r4["failed_step_index"] == 0
     assert r4["ui_snapshot"] == _SAMPLE_XML
 
 
 @pytest.mark.asyncio
-async def test_run_ui_subgoal_wait_scroll_budget_blocked_cancel_and_validation() -> None:
+async def test_run_ui_subgoal_wait_scroll_retry_blocked_cancel_validation_and_snapshot_retry() -> None:
     scrollable_xml = '<Window title="Settings - Microsoft Edge"><Document title="Settings" automation_id="docRoot"><Button title="Save" automation_id="saveBtn" /></Document></Window>'
-    # WAIT uses duration_ms and does not advance unchanged_streak; SCROLL_DOWN dispatches scroll_on; max_steps hits step_budget_reached.
-    harness = _FakeWindowsHarness(xml_sequence=[scrollable_xml, scrollable_xml, scrollable_xml])
+    xml_after_scroll = '<Window title="Settings - Microsoft Edge"><Document title="Settings" automation_id="docRoot"><Button title="Save" automation_id="saveBtn" /><Button title="Reset" automation_id="resetBtn" /></Document></Window>'
+    ext_after = extract_candidates(xml_after_scroll)
+    reset_idx = str(next(c.idx for c in ext_after.candidates if c.title == "Reset"))
+
+    # WAIT then SCROLL_DOWN reveals target -> EXECUTE succeeds within 2 per-step retries!
+    harness = _FakeWindowsHarness(xml_sequence=[scrollable_xml, scrollable_xml, xml_after_scroll, xml_after_scroll])
     dm = _FakeDecisionModel(
         [
-            DecisionResult(noul_answers={}, choice_answers={"operation": "WAIT"}, choice_confidences={"operation": 0.91}, choice_probabilities={}),
-            DecisionResult(noul_answers={}, choice_answers={"operation": "SCROLL_DOWN"}, choice_confidences={"operation": 0.93}, choice_probabilities={}),
+            DecisionResult(noul_answers={}, choice_answers={"step_action": "WAIT"}, choice_confidences={"step_action": 0.91}, choice_probabilities={}),
+            DecisionResult(noul_answers={}, choice_answers={"step_action": "SCROLL_DOWN"}, choice_confidences={"step_action": 0.93}, choice_probabilities={}),
+            DecisionResult(
+                noul_answers={}, choice_answers={"step_action": "EXECUTE", "click_target": reset_idx}, choice_confidences={"step_action": 0.96, "click_target": 0.98}, choice_probabilities={}
+            ),
         ]
     )
     tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-wait", platform="windows"), decision_model=dm)
-    res = json.loads(await tool.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Wait then scroll", "text_inputs": None, "keys": None, "max_steps": 2}, call_id="c-wait")))
-    assert res["status"] == "max_steps"
-    assert res["reason"] == "step_budget_reached"
-    assert [s.action_name for s in harness.invoked_steps] == ["wait_ms", "scroll_on"]
+    res = json.loads(await tool.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"steps": [{"action": "click", "goal": "Click Reset"}]}, call_id="c-wait")))
+    assert res["status"] == "done"
+    assert [s.action_name for s in harness.invoked_steps] == ["wait_ms", "scroll_on", "click_on"]
     assert harness.invoked_steps[0].params == {"duration_ms": 500}
     assert harness.invoked_steps[1].params["wheel_dist"] == -5
-    # Only 1 clickable candidate -> click_target head omitted from fan-out.
+    # Only 1 clickable candidate in initial snapshot -> click_target head omitted from fan-out.
     assert "click_target" not in dm.requests[0].questions
 
     # BLOCKED by model
     harness_blk = _FakeWindowsHarness(xml_sequence=[scrollable_xml])
-    dm_blk = _FakeDecisionModel([DecisionResult(noul_answers={}, choice_answers={"operation": "BLOCKED"}, choice_confidences={"operation": 0.94}, choice_probabilities={})])
+    dm_blk = _FakeDecisionModel([DecisionResult(noul_answers={}, choice_answers={"step_action": "BLOCKED"}, choice_confidences={"step_action": 0.94}, choice_probabilities={})])
     tool_blk = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness_blk, run_id="r-blk", platform="windows"), decision_model=dm_blk)
-    res_blk = json.loads(
-        await tool_blk.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Open missing dialog", "text_inputs": None, "keys": None, "max_steps": 5}, call_id="c-blk"))
-    )
+    res_blk = json.loads(await tool_blk.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"steps": [{"action": "click", "goal": "Open missing dialog"}]}, call_id="c-blk")))
     assert res_blk["status"] == "blocked"
     assert res_blk["reason"] == "model_blocked"
+    assert res_blk["failed_step_index"] == 0
 
-    # Input validation: whitespace-only text_inputs rejected
-    res_inv = json.loads(await tool_blk.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Type", "text_inputs": ["   "], "keys": None, "max_steps": 5}, call_id="c-inv")))
-    assert res_inv["status"] == "unavailable"
-    assert res_inv["reason"] == "invalid_input"
+    # Transient snapshot failure recovers on 300ms retry!
+    harness_retry = _FakeWindowsHarness(xml_sequence=[None, _SAMPLE_XML])
+    tool_retry = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness_retry, run_id="r-retry", platform="windows"), decision_model=_FakeDecisionModel([]))
+    res_retry = json.loads(await tool_retry.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"steps": [{"action": "press_key", "key": "{ENTER}"}]}, call_id="c-retry")))
+    assert res_retry["status"] == "done"
+    assert res_retry["ui_snapshot"] == _SAMPLE_XML
+    assert harness_retry.capture_calls == 2
 
-    # Pre-loop cancellation check propagates asyncio.CancelledError before capturing snapshot
+    # Input validation: empty steps, missing text, missing key rejected
+    for bad_args in (
+        {"steps": []},
+        {"steps": [{"action": "type_text", "goal": "Type", "text": "   "}]},
+        {"steps": [{"action": "press_key", "key": ""}]},
+        {"steps": [{"action": "unknown", "goal": "Nope"}]},
+    ):
+        res_inv = json.loads(await tool_blk.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments=bad_args, call_id="c-inv")))
+        assert res_inv["status"] == "unavailable"
+        assert res_inv["reason"] == "invalid_input"
+
+    # Pre-loop cancellation check propagates asyncio.CancelledError before executing anything
     class TaskCancelledError(Exception):
         pass
 
@@ -852,7 +901,7 @@ async def test_run_ui_subgoal_wait_scroll_budget_blocked_cancel_and_validation()
         cancellation_check=_cancel,
     )
     with pytest.raises(asyncio.CancelledError):
-        await tool_can.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Click Save", "text_inputs": None, "keys": None, "max_steps": 5}, call_id="c-can"))
+        await tool_can.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"steps": [{"action": "click", "goal": "Click Save"}]}, call_id="c-can"))
     assert harness_can.capture_calls == 0
 
 
@@ -973,66 +1022,38 @@ async def test_model_provider_session_close_closes_decision_model_even_when_prov
 
 
 @pytest.mark.asyncio
-async def test_run_ui_subgoal_interactive_split_vote_gate() -> None:
+async def test_run_ui_subgoal_partial_progress_reports_failed_step_index() -> None:
+    # Step 0 (press_key) succeeds; Step 1 (click) is blocked -> failed_step_index == 1 and step 0 is preserved in steps_executed
     ext = extract_candidates(_SAMPLE_XML)
-    edit_idx = str(next(c.idx for c in ext.candidates if c.control_type == "Edit"))
-    xml_after = _SAMPLE_XML.replace('title="Address and search bar"', 'title="Address and search bar" value="edge://settings"')
-
-    # 1. Legitimate split between TYPE_TEXT (0.51) and CLICK (0.45), DONE/BLOCKED < 0.25, target conf 0.99 >= 0.85 -> executes!
-    harness1 = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML, xml_after])
-    dm1 = _FakeDecisionModel(
-        [
-            DecisionResult(
-                noul_answers={},
-                choice_answers={"operation": "TYPE_TEXT", "type_text_target": edit_idx, "text_input_choice": "0"},
-                choice_confidences={"operation": 0.51, "type_text_target": 0.99, "text_input_choice": 0.99},
-                choice_probabilities={"operation": {"TYPE_TEXT": 0.51, "CLICK": 0.45, "DONE": 0.02, "BLOCKED": 0.02}},
-            ),
-            DecisionResult(noul_answers={}, choice_answers={"operation": "DONE"}, choice_confidences={"operation": 0.98}, choice_probabilities={}),
-        ]
-    )
-    tool1 = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness1, run_id="r-sv1", platform="windows"), decision_model=dm1)
-    res1 = json.loads(
-        await tool1.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Type edge://settings", "text_inputs": ["edge://settings"], "keys": None, "max_steps": 5}, call_id="c-sv1"))
-    )
-    assert res1["status"] == "done"
-    assert [s.action_name for s in harness1.invoked_steps] == ["type_text"]
-
-    # 2. Split-vote with multi-candidate click_target confidence 0.82 (< 0.85 stricter split-vote threshold) -> blocked!
     save_idx = str(next(c.idx for c in ext.candidates if c.title == "Save"))
-    harness2 = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML])
-    dm2 = _FakeDecisionModel(
+    harness = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML])
+    dm = _FakeDecisionModel(
         [
             DecisionResult(
                 noul_answers={},
-                choice_answers={"operation": "CLICK", "click_target": save_idx},
-                choice_confidences={"operation": 0.55, "click_target": 0.82},
-                choice_probabilities={"operation": {"CLICK": 0.55, "TYPE_TEXT": 0.40, "DONE": 0.03, "BLOCKED": 0.02}},
+                choice_answers={"step_action": "EXECUTE", "click_target": save_idx},
+                choice_confidences={"step_action": 0.92, "click_target": 0.65},
+                choice_probabilities={},
             )
         ]
     )
-    tool2 = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness2, run_id="r-sv2", platform="windows"), decision_model=dm2)
-    res2 = json.loads(await tool2.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Click Save", "text_inputs": None, "keys": None, "max_steps": 5}, call_id="c-sv2")))
-    assert res2["status"] == "blocked"
-    assert res2["reason"] == "low_confidence"
-    assert len(harness2.invoked_steps) == 0
-
-    # 3. Split with DONE >= 0.25 -> blocked (not a pure interactive split)!
-    harness3 = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML])
-    dm3 = _FakeDecisionModel(
-        [
-            DecisionResult(
-                noul_answers={},
-                choice_answers={"operation": "TYPE_TEXT", "type_text_target": edit_idx, "text_input_choice": "0"},
-                choice_confidences={"operation": 0.55, "type_text_target": 0.99, "text_input_choice": 0.99},
-                choice_probabilities={"operation": {"TYPE_TEXT": 0.55, "DONE": 0.35, "CLICK": 0.10}},
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-part", platform="windows"), decision_model=dm)
+    res = json.loads(
+        await tool.invoke(
+            ToolCall(
+                name=DECISION_SUBGOAL_TOOL_NAME,
+                arguments={
+                    "steps": [
+                        {"action": "press_key", "key": "^t"},
+                        {"action": "click", "goal": "Click Save"},
+                    ]
+                },
+                call_id="c-part",
             )
-        ]
+        )
     )
-    tool3 = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness3, run_id="r-sv3", platform="windows"), decision_model=dm3)
-    res3 = json.loads(
-        await tool3.invoke(ToolCall(name=DECISION_SUBGOAL_TOOL_NAME, arguments={"subgoal": "Type edge://settings", "text_inputs": ["edge://settings"], "keys": None, "max_steps": 5}, call_id="c-sv3"))
-    )
-    assert res3["status"] == "blocked"
-    assert res3["reason"] == "low_confidence"
-    assert len(harness3.invoked_steps) == 0
+    assert res["status"] == "blocked"
+    assert res["reason"] == "low_confidence"
+    assert res["failed_step_index"] == 1
+    assert [s["action_name"] for s in res["steps_executed"]] == ["press_key"]
+    assert res["ui_snapshot"] == _SAMPLE_XML

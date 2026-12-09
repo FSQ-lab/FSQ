@@ -43,6 +43,8 @@ class DecisionCandidate:
     scrollable: bool = False
     value: str | None = None
     states: tuple[str, ...] = ()
+    class_name: str | None = None
+    parent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,8 @@ def extract_candidates(
     for idx, elem in enumerate(eligible):
         title = _attr(elem, "title")
         automation_id = _attr(elem, "automation_id")
+        class_name = _attr(elem, "class_name")
+        parent_label = _nearest_parent_label(elem, parent_map)
         description = _format_candidate_description(elem, parent_map)
         is_secure = _attr(elem, "_secure") == "true"
         raw_val = None if is_secure else _attr(elem, "value")
@@ -113,6 +117,8 @@ def extract_candidates(
                 scrollable=scrollable,
                 value=value,
                 states=tuple(states),
+                class_name=class_name,
+                parent=parent_label,
             )
         )
     if max_candidates >= 0 and total > max_candidates:
@@ -144,11 +150,21 @@ def format_compact_decision_state(
     keys: Sequence[str] = (),
 ) -> str:
     """Build a compact JSON state payload for /v1/systemone without raw XML."""
+    type_title_counts: dict[tuple[str, str | None], int] = {}
+    for item in candidates:
+        key = (item.control_type, item.title)
+        type_title_counts[key] = type_title_counts.get(key, 0) + 1
+
     elements: list[dict[str, Any]] = []
     for item in candidates:
         entry: dict[str, Any] = {"idx": item.idx, "type": item.control_type}
         if item.title:
             entry["title"] = item.title[:80]
+        needs_context = (not item.title) or type_title_counts[(item.control_type, item.title)] > 1
+        if needs_context and item.class_name:
+            entry["class"] = item.class_name[:60]
+        if needs_context and item.parent:
+            entry["parent"] = item.parent[:80]
         if item.value:
             entry["value"] = item.value
         if item.states:
@@ -162,7 +178,7 @@ def format_compact_decision_state(
             entry["ops"] = ops
         elements.append(entry)
     payload: dict[str, Any] = {
-        "subgoal": subgoal,
+        "goal": subgoal,
         "elements": elements,
         "recent_actions": list(recent_actions[-8:]),
     }
@@ -318,21 +334,33 @@ def _nearest_named_ancestor_fields(elem: ET.Element, parent_map: dict[ET.Element
     return {}
 
 
-def _format_candidate_description(elem: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> str:
-    parts: list[str] = [elem.tag]
-    title = _attr(elem, "title")
-    automation_id = _attr(elem, "automation_id")
-    if title:
-        parts.append(f"title='{_clip(title, 60)}'")
-    if automation_id:
-        parts.append(f"aid='{_clip(automation_id, 40)}'")
+def _nearest_parent_label(elem: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> str | None:
     ancestor = parent_map.get(elem)
     while ancestor is not None:
         ancestor_title = _attr(ancestor, "title")
         if ancestor_title:
-            parts.append(f"in {ancestor.tag} '{_clip(ancestor_title, 40)}'")
-            break
+            return f"{ancestor.tag} '{_clip(ancestor_title, 40)}'"
+        ancestor_aid = _attr(ancestor, "automation_id")
+        if ancestor_aid and not _TRANSIENT_ID_RE.match(ancestor_aid):
+            return f"{ancestor.tag}#{_clip(ancestor_aid, 40)}"
         ancestor = parent_map.get(ancestor)
+    return None
+
+
+def _format_candidate_description(elem: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> str:
+    parts: list[str] = [elem.tag]
+    title = _attr(elem, "title")
+    automation_id = _attr(elem, "automation_id")
+    class_name = _attr(elem, "class_name")
+    if title:
+        parts.append(f"title='{_clip(title, 60)}'")
+    elif class_name:
+        parts.append(f"class='{_clip(class_name, 40)}'")
+    if automation_id:
+        parts.append(f"aid='{_clip(automation_id, 40)}'")
+    parent_label = _nearest_parent_label(elem, parent_map)
+    if parent_label:
+        parts.append(f"in {parent_label}")
     return " ".join(parts)
 
 

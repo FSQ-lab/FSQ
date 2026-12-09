@@ -60,6 +60,7 @@ const readinessStatuses = new Set(['ready', 'unavailable', 'error']);
 const deviceFlowStatuses = new Set(['waiting', 'loading_models', 'ready', 'model_error', 'success', 'failed', 'expired', 'cancelled']);
 const providerTypes = new Set(['openai', 'azure_openai', 'deepseek', 'google_gemini', 'kimi', 'github_copilot']);
 const providerSessionStatuses = new Set(['not_configured', 'session_available', 'sign_in_required', 'temporarily_unavailable']);
+const azureAuthModes = new Set(['api_key', 'credential']);
 const kimiRegions = new Set(['cn', 'global']);
 
 export class ControlPlaneApiError extends Error {
@@ -276,8 +277,15 @@ function validateConfig(value: unknown): ConfigResponse {
       invalidResponse('config', 'Invalid Kimi Provider fields.');
     }
   } else if (provider.type === 'azure_openai') {
-    if (!hasOnlyKeys(provider, ['type', 'modelName', 'baseUrl', 'apiKey']) || !string(provider.baseUrl) || !provider.baseUrl
-      || !string(provider.apiKey) || !provider.apiKey) invalidResponse('config', 'Invalid Azure Provider fields.');
+    const authMode = provider.authMode === undefined ? 'api_key' : provider.authMode;
+    if (!hasNoUnknownKeys(provider, ['type', 'authMode', 'modelName', 'baseUrl', 'apiKey'])
+      || !string(authMode) || !azureAuthModes.has(authMode)
+      || !string(provider.baseUrl) || !provider.baseUrl
+      || !string(provider.apiKey)
+      || (authMode === 'api_key' && !provider.apiKey)
+      || (authMode === 'credential' && provider.apiKey !== '')) {
+      invalidResponse('config', 'Invalid Azure Provider fields.');
+    }
   } else if (!hasOnlyKeys(provider, ['type', 'modelName', 'sessionStatus']) || provider.sessionStatus !== 'configured') {
     invalidResponse('config', 'Invalid GitHub Provider fields.');
   }

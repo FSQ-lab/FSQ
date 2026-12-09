@@ -11,15 +11,21 @@ class ProviderConfigurationResult(BaseModel):
     provider: str
     model: str
     region: str | None = None
+    auth_mode: Literal["api_key", "credential"] | None = None
     configured: bool = True
 
     @model_validator(mode="after")
-    def _validate_region(self):
+    def _validate_provider_fields(self):
         if self.provider == "kimi":
             if self.region not in {"cn", "global"}:
                 raise ValueError("Kimi Provider results require region cn or global")
         elif self.region is not None:
             raise ValueError("Only Kimi Provider results may include a region")
+        if self.provider == "azure_openai":
+            if self.auth_mode not in {"api_key", "credential"}:
+                raise ValueError("Azure OpenAI Provider results require auth_mode api_key or credential")
+        elif self.auth_mode is not None:
+            raise ValueError("Only Azure OpenAI Provider results may include auth_mode")
         return self
 
     @model_serializer
@@ -32,6 +38,8 @@ class ProviderConfigurationResult(BaseModel):
         }
         if self.region is not None:
             result["region"] = self.region
+        if self.auth_mode is not None:
+            result["auth_mode"] = self.auth_mode
         return result
 
 
@@ -42,13 +50,14 @@ class ProviderStatusResult(BaseModel):
     provider: str | None = None
     model: str | None = None
     region: str | None = None
+    auth_mode: Literal["api_key", "credential"] | None = None
     authenticated: bool
     session_status: Literal["not_configured", "session_available", "sign_in_required", "temporarily_unavailable"] | None = None
     message: str
     action: str | None = None
 
     @model_validator(mode="after")
-    def _validate_region(self):
+    def _validate_provider_fields(self):
         expected_status = "not_configured" if not self.configured else ("session_available" if self.authenticated else "temporarily_unavailable")
         if self.session_status is None:
             object.__setattr__(self, "session_status", expected_status)
@@ -59,6 +68,11 @@ class ProviderStatusResult(BaseModel):
                 raise ValueError("Kimi Provider status requires region cn or global")
         elif self.region is not None:
             raise ValueError("Only Kimi Provider status may include a region")
+        if self.provider == "azure_openai":
+            if self.auth_mode not in {"api_key", "credential"}:
+                raise ValueError("Azure OpenAI Provider status requires auth_mode api_key or credential")
+        elif self.auth_mode is not None:
+            raise ValueError("Only Azure OpenAI Provider status may include auth_mode")
         return self
 
     @model_serializer
@@ -75,6 +89,8 @@ class ProviderStatusResult(BaseModel):
         }
         if self.region is not None:
             result["region"] = self.region
+        if self.auth_mode is not None:
+            result["auth_mode"] = self.auth_mode
         return result
 
 

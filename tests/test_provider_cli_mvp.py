@@ -114,7 +114,7 @@ def test_azure_cli_non_interactive_maps_complete_request_without_workspace(monke
 
     def configure(**kwargs):
         captured.update(kwargs)
-        return ProviderConfigurationResult(provider="azure_openai", model=kwargs["model"])
+        return ProviderConfigurationResult(provider="azure_openai", auth_mode=kwargs.get("auth_mode", "api_key"), model=kwargs["model"])
 
     monkeypatch.setattr("fsq_agent.adapters.cli._main.configure_azure_openai", configure)
     result = CliRunner().invoke(
@@ -129,7 +129,8 @@ def test_azure_cli_non_interactive_maps_complete_request_without_workspace(monke
 @pytest.mark.parametrize("output", ["json", "jsonl"])
 def test_provider_status_machine_modes_emit_one_safe_terminal_result(output: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "fsq_agent.adapters.cli._main.provider_status", lambda: ProviderStatusResult(status="ready", configured=True, provider="azure_openai", model="gpt-5", authenticated=True, message="Ready.")
+        "fsq_agent.adapters.cli._main.provider_status",
+        lambda: ProviderStatusResult(status="ready", configured=True, provider="azure_openai", auth_mode="api_key", model="gpt-5", authenticated=True, message="Ready."),
     )
 
     result = CliRunner().invoke(main, ["--output", output, "providers", "status"])
@@ -344,3 +345,87 @@ def test_provider_status_reflects_gh_cli_fallback_model_and_logout(tmp_path: Pat
     logged_out = provider_status(user_config_root=tmp_path)
     assert logged_out.status == "unavailable"
     assert logged_out.session_status == "sign_in_required"
+
+
+def test_provider_contracts_enforce_azure_auth_mode() -> None:
+    with pytest.raises(ValueError, match="auth_mode"):
+        ProviderConfigurationResult(provider="azure_openai", model="gpt-5")
+    with pytest.raises(ValueError, match="auth_mode"):
+        ProviderConfigurationResult(provider="openai", model="gpt-5", auth_mode="api_key")
+    with pytest.raises(ValueError, match="auth_mode"):
+        ProviderStatusResult(status="ready", configured=True, provider="azure_openai", model="gpt-5", authenticated=True, message="Ready.")
+    with pytest.raises(ValueError, match="auth_mode"):
+        ProviderStatusResult(status="ready", configured=True, provider="openai", model="gpt-5", auth_mode="credential", authenticated=True, message="Ready.")
+
+    azure_cfg = ProviderConfigurationResult(provider="azure_openai", auth_mode="credential", model="gpt-5")
+    assert azure_cfg.model_dump()["auth_mode"] == "credential"
+    assert "auth_mode" not in ProviderConfigurationResult(provider="openai", model="gpt-5").model_dump()
+
+
+def test_configure_azure_openai_credential_validates_before_verifying_and_preserves_existing_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.application import ApplicationError, ApplicationErrorCode
+    from fsq_agent.models import ConfigurationError
+
+    configure_azure_openai(base_url="https://sample.openai.azure.com", model="old-deploy", api_key="old-secret", user_config_root=tmp_path)
+    verify_calls: list[str] = []
+    monkeypatch.setattr("fsq_agent.application.providers.verify_azure_openai_credential", lambda *, base_url: verify_calls.append(base_url))
+
+    with pytest.raises(ApplicationError) as bad_input:
+        configure_azure_openai(base_url="not-a-url", model="new-deploy", auth_mode="credential", user_config_root=tmp_path)
+    assert bad_input.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+    assert verify_calls == []
+
+    monkeypatch.setattr(
+        "fsq_agent.application.providers.verify_azure_openai_credential",
+        lambda *, base_url: (_ for _ in ()).throw(ConfigurationError("auth failed", context={"provider": "azure_openai", "auth_mode": "credential", "reason": "authentication"})),
+    )
+    with pytest.raises(ApplicationError) as auth_err:
+        configure_azure_openai(base_url="https://sample.openai.azure.com", model="new-deploy", auth_mode="credential", user_config_root=tmp_path)
+    assert auth_err.value.code == ApplicationErrorCode.PROVIDER_UNAVAILABLE
+    assert load_user_provider_config(tmp_path).api_key == "old-secret"
+
+    monkeypatch.setattr("fsq_agent.application.providers.verify_azure_openai_credential", lambda *, base_url: None)
+    saved_result = configure_azure_openai(base_url="https://sample.openai.azure.com", model="cred-deploy", auth_mode="credential", user_config_root=tmp_path)
+    assert saved_result.auth_mode == "credential"
+    assert saved_result.model == "cred-deploy"
+    loaded = load_user_provider_config(tmp_path)
+    assert loaded.provider is not None
+    assert loaded.provider.auth_mode == "credential"
+    assert loaded.api_key == ""
+
+
+def test_azure_credential_cli_usage_prompts_and_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr("fsq_agent.application.providers.verify_azure_openai_credential", lambda *, base_url: None)
+
+    for bad_args in (
+        ["providers", "configure", "openai", "--credential"],
+        ["providers", "configure", "azure_openai", "--credential", "--api-key", "secret"],
+        ["--output", "json", "--non-interactive", "providers", "configure", "azure_openai", "--credential", "--model", "gpt-5"],
+        ["--output", "json", "--non-interactive", "providers", "configure", "azure_openai", "--credential", "--base-url", "https://sample.openai.azure.com"],
+    ):
+        res = CliRunner().invoke(main, bad_args)
+        assert res.exit_code == 2, res.output
+
+    # Human interactive prompts only for base URL and model (no API key prompt)
+    interactive = CliRunner().invoke(main, ["providers", "configure", "azure_openai", "--credential"], input="https://sample.openai.azure.com\ncred-deploy\n")
+    assert interactive.exit_code == 0, interactive.output
+    assert "API key" not in interactive.output
+
+    # Machine JSON mode
+    json_res = CliRunner().invoke(
+        main,
+        ["--output", "json", "--non-interactive", "providers", "configure", "azure_openai", "--credential", "--base-url", "https://sample.openai.azure.com", "--model", "cred-deploy"],
+    )
+    assert json_res.exit_code == 0, json_res.output
+    assert json.loads(json_res.output)["result"]["auth_mode"] == "credential"
+
+    # Human status shows Auth mode
+    monkeypatch.setattr("fsq_agent.providers._factory.verify_azure_openai_credential", lambda *, base_url: None)
+    status_human = CliRunner().invoke(main, ["providers", "status"])
+    assert status_human.exit_code == 0, status_human.output
+    assert "Auth mode: credential" in status_human.output
+
+    status_json = CliRunner().invoke(main, ["--output", "json", "providers", "status"])
+    assert status_json.exit_code == 0, status_json.output
+    assert json.loads(status_json.output)["result"]["auth_mode"] == "credential"

@@ -2220,3 +2220,63 @@ def test_guest_provider_snapshot_handles_unavailable_gh_cli_by_requirement(monke
     snap_strict = tmp_path / "snap_strict"
     _prepare_guest_user_config_snapshot(host_user_root=host_root, snapshot_dir=snap_strict, require_provider=False)
     assert not (snap_strict / "auth" / "github-copilot-provider-token.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["case_create", "case_test"])
+def test_execute_in_windows_sandbox_rejects_azure_credential_mode_before_wsb_io(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    kind: str,
+) -> None:
+    from fsq_agent.adapters.cli import _windows_sandbox as wsb_mod
+    from fsq_agent.application import ApplicationErrorCode
+    from fsq_agent.config import save_azure_openai_provider
+
+    host_root = tmp_path / "host_fsq"
+    save_azure_openai_provider(
+        base_url="https://example.openai.azure.com",
+        model="cred-deploy",
+        auth_mode="credential",
+        user_config_root=host_root,
+    )
+    monkeypatch.setattr(wsb_mod, "_require_wsb_executable", lambda: pytest.fail("Must reject Azure credential mode before locating WSB executable"))
+    monkeypatch.setattr(wsb_mod, "slot_lock", lambda: pytest.fail("Must reject Azure credential mode before acquiring WSB slot lock"))
+    monkeypatch.setattr(wsb_mod, "_prepare_guest_user_config_snapshot", lambda **_kwargs: pytest.fail("Must reject Azure credential mode before staging snapshot"))
+
+    spec = SandboxCommandSpec(
+        kind=kind,
+        current_directory=tmp_path,
+        output_format="json",
+        non_interactive=True,
+        goal="Verify heading" if kind == "case_create" else None,
+        case_paths=(tmp_path / "sample.fsq.yaml",) if kind == "case_test" else (),
+        user_config_root=host_root,
+    )
+    with pytest.raises(ApplicationError) as exc_info:
+        execute_in_windows_sandbox(spec)
+
+    assert exc_info.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+    assert exc_info.value.details == {"provider": "azure_openai", "auth_mode": "credential", "sandbox": "wsb"}
+    assert "Windows Sandbox" in exc_info.value.message
+
+
+@pytest.mark.parametrize("require_provider", [True, False])
+def test_guest_provider_snapshot_rejects_azure_credential_mode_for_explore_and_strict(tmp_path: Path, require_provider: bool) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import _prepare_guest_user_config_snapshot
+    from fsq_agent.application import ApplicationErrorCode
+    from fsq_agent.config import save_azure_openai_provider
+
+    host_root = tmp_path / "host_fsq"
+    save_azure_openai_provider(
+        base_url="https://example.openai.azure.com",
+        model="cred-deploy",
+        auth_mode="credential",
+        user_config_root=host_root,
+    )
+
+    with pytest.raises(ApplicationError) as exc_info:
+        _prepare_guest_user_config_snapshot(host_user_root=host_root, snapshot_dir=tmp_path / "snap", require_provider=require_provider)
+
+    assert exc_info.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+    assert exc_info.value.details == {"provider": "azure_openai", "auth_mode": "credential", "sandbox": "wsb"}
+    assert "Windows Sandbox" in exc_info.value.message

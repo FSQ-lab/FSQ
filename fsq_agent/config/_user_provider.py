@@ -98,6 +98,7 @@ class _AzureOpenAIProviderRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["azure_openai"]
+    auth_mode: Literal["api_key", "credential"] = "api_key"
     model: str
     base_url: str
 
@@ -318,13 +319,56 @@ def save_azure_openai_provider(
     *,
     base_url: str,
     model: str,
-    api_key: str,
+    api_key: str | None = None,
+    auth_mode: Literal["api_key", "credential"] = "api_key",
     user_config_root: str | Path | None = None,
 ) -> UserProviderConfig:
+    if auth_mode not in {"api_key", "credential"}:
+        raise ConfigurationError(
+            "Invalid Azure OpenAI authentication mode.",
+            context={"provider": "azure_openai", "reason": "invalid_candidate"},
+        )
     try:
-        provider = _AzureOpenAIProviderRecord(type="azure_openai", model=model, base_url=base_url)
+        provider = _AzureOpenAIProviderRecord(type="azure_openai", auth_mode=auth_mode, model=model, base_url=base_url)
     except ValidationError as exc:
+        if auth_mode == "credential":
+            raise ConfigurationError(
+                "Invalid Azure OpenAI Provider configuration.",
+                context={"provider": "azure_openai", "auth_mode": "credential", "reason": "invalid_candidate"},
+            ) from None
         raise ConfigurationError("Invalid Azure OpenAI Provider configuration.", context={"error": str(exc)}) from exc
+    if auth_mode == "credential":
+        if api_key is not None and (not isinstance(api_key, str) or api_key.strip()):
+            raise ConfigurationError(
+                "Azure OpenAI credential mode does not accept an API key.",
+                context={"provider": "azure_openai", "auth_mode": "credential", "reason": "invalid_candidate"},
+            )
+        root = _user_config_root(user_config_root)
+        with _user_config_lock(root, provider="azure_openai"):
+            try:
+                current, config_path, auth_dir = _load_user_document(root)
+            except ConfigurationError:
+                raise ConfigurationError(
+                    "Unable to read local Provider configuration.",
+                    context={"provider": "azure_openai", "auth_mode": "credential", "reason": "storage"},
+                ) from None
+            config = current.model_copy(update={"provider": provider})
+            _commit_replacement(
+                {config_path: _yaml_bytes(config)},
+                [
+                    auth_dir / AZURE_AUTH_FILENAME,
+                    auth_dir / OPENAI_AUTH_FILENAME,
+                    auth_dir / DEEPSEEK_AUTH_FILENAME,
+                    auth_dir / GEMINI_AUTH_FILENAME,
+                    auth_dir / KIMI_AUTH_FILENAME,
+                    auth_dir / GITHUB_AUTH_FILENAME,
+                    auth_dir / GITHUB_PROVIDER_AUTH_FILENAME,
+                ],
+                provider="azure_openai",
+            )
+            return _load_complete_user_config(root)
+    if not isinstance(api_key, str):
+        raise ConfigurationError("Azure OpenAI API key is required.")
     try:
         normalized_api_key = _required_text(api_key, "Azure OpenAI API key")
     except ValueError as exc:
@@ -434,6 +478,7 @@ def refresh_provider_settings(
     provider_settings.provider = config.provider.type if config.provider is not None else None
     provider_settings.model = config.provider.model if config.provider is not None else ""
     provider_settings.provider_region = config.provider.region if isinstance(config.provider, _KimiProviderRecord) else None
+    provider_settings.azure_auth_mode = config.provider.auth_mode if isinstance(config.provider, _AzureOpenAIProviderRecord) else "api_key"
     if isinstance(config.provider, _AzureOpenAIProviderRecord):
         provider_settings.base_url = config.provider.base_url
     elif isinstance(config.provider, _DeepSeekProviderRecord):
@@ -611,8 +656,11 @@ def _load_complete_user_config(root: Path, *, initialize_missing: bool = True) -
         raise ConfigurationError("Unsupported user Provider configuration.", context={"provider": provider})
     try:
         if provider == "azure_openai":
-            credentials = _read_json_object(auth_dir / AZURE_AUTH_FILENAME, "Azure OpenAI credentials")
-            config._api_key = _credential_text(credentials, "api_key", "Azure OpenAI API key")
+            if config.provider.auth_mode == "credential":
+                config._api_key = ""
+            else:
+                credentials = _read_json_object(auth_dir / AZURE_AUTH_FILENAME, "Azure OpenAI credentials")
+                config._api_key = _credential_text(credentials, "api_key", "Azure OpenAI API key")
         else:
             config._github_token = _read_json_object(auth_dir / GITHUB_AUTH_FILENAME, "GitHub OAuth credentials")
             config._provider_token = _read_json_object(auth_dir / GITHUB_PROVIDER_AUTH_FILENAME, "GitHub Copilot provider credentials")

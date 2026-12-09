@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { ControlPlaneApiError, type ControlPlaneClient } from '../../api/controlPlaneClient';
+import { ControlPlaneApiError, controlPlaneClient, type ControlPlaneClient } from '../../api/controlPlaneClient';
 import type { ConfigResponse, GitHubDeviceFlowResponse, OpenAIModelsResponse } from '../../api/types';
 import { ConfigPage } from './ConfigPage';
 
@@ -8,6 +8,14 @@ const unconfigured: ConfigResponse = { configured: false, provider: null };
 const azure: ConfigResponse = {
   configured: true,
   provider: { type: 'azure_openai', baseUrl: 'https://example.test/openai/v1/', modelName: 'gpt-5.4', apiKey: 'saved-key' },
+};
+const azureApiKey: ConfigResponse = {
+  configured: true,
+  provider: { type: 'azure_openai', authMode: 'api_key', baseUrl: 'https://example.test/openai/v1/', modelName: 'gpt-5.4', apiKey: 'saved-key' },
+};
+const azureCredential: ConfigResponse = {
+  configured: true,
+  provider: { type: 'azure_openai', authMode: 'credential', baseUrl: 'https://example.openai.azure.com/openai/v1/', modelName: 'gpt-5.4', apiKey: '' },
 };
 const github: ConfigResponse = {
   configured: true,
@@ -723,4 +731,132 @@ it.each([azure, github])('returns focus to the disabled-while-pending connection
   finish({success:true,provider:'github_copilot',modelName:'gpt-5.5',durationMs:125});
   await userEvent.click(await screen.findByRole('button',{name:'Done'}));
   await waitFor(()=>expect(opener).toHaveFocus());
+});
+
+it('renders a read-only Azure Credential view with live session status and retry', async () => {
+  const configStatus = vi.fn()
+    .mockResolvedValueOnce({
+      configured: true, provider: 'azure_openai', modelName: 'gpt-5.4',
+      sessionStatus: 'sign_in_required', authenticated: false,
+      message: 'Azure credential sign-in is required.', action: 'Run az login and retry.',
+    })
+    .mockRejectedValueOnce(new ControlPlaneApiError(503, {
+      code: 'provider_unavailable', message: 'Status check failed.', action: 'Retry the status check.',
+    }))
+    .mockResolvedValueOnce({
+      configured: true, provider: 'azure_openai', modelName: 'gpt-5.4',
+      sessionStatus: 'session_available', authenticated: true,
+      message: 'Model Provider is ready.',
+    });
+  const user = userEvent.setup();
+  render(<ConfigPage client={client(azureCredential, { configStatus })} />);
+
+  expect(await screen.findByRole('heading', { name: 'Azure OpenAI' })).toBeVisible();
+  expect(screen.getByText('Active provider')).toBeVisible();
+  expect(screen.getByText('Azure Credential (DefaultAzureCredential)')).toBeVisible();
+  expect(screen.getByText('https://example.openai.azure.com/openai/v1/')).toBeVisible();
+  expect(screen.getByText('gpt-5.4')).toBeVisible();
+  expect(screen.getByText(/fsq providers configure azure_openai --credential/i)).toBeVisible();
+  expect(screen.queryByLabelText('API key')).not.toBeInTheDocument();
+  expect(screen.queryByLabelText('Base URL')).not.toBeInTheDocument();
+  expect(screen.queryByLabelText('Model name')).not.toBeInTheDocument();
+
+  expect(await screen.findByText('Sign-in required')).toBeVisible();
+  expect(screen.getByText('Azure credential sign-in is required.')).toBeVisible();
+  expect(screen.getByText('Run az login and retry.')).toBeVisible();
+
+  await user.click(screen.getByRole('button', { name: 'Retry status' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Status check failed.');
+  expect(screen.getByText('Temporarily unavailable')).toBeVisible();
+
+  await user.click(screen.getByRole('button', { name: 'Retry status' }));
+  expect(await screen.findByText('Session available')).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Retry status' })).not.toBeInTheDocument();
+  expect(configStatus).toHaveBeenCalledTimes(3);
+});
+
+it('tests a saved Azure Credential connection and restores focus on close', async () => {
+  const api = client(azureCredential, {
+    testConnection: vi.fn().mockResolvedValue({ success: true, provider: 'azure_openai', modelName: 'gpt-5.4', durationMs: 84 }),
+  });
+  const user = userEvent.setup();
+  render(<ConfigPage client={api} />);
+
+  const opener = await screen.findByRole('button', { name: 'Test connection' });
+  expect(opener).toBeEnabled();
+  await user.click(opener);
+
+  const dialog = await screen.findByRole('dialog', { name: 'Connection successful' });
+  expect(dialog).toHaveTextContent('Azure OpenAI');
+  expect(dialog).toHaveTextContent('gpt-5.4');
+  expect(dialog).toHaveTextContent('84 ms');
+  await user.click(screen.getByRole('button', { name: 'Done' }));
+  await waitFor(() => expect(opener).toHaveFocus());
+});
+
+it('switches from Azure Credential via Change provider and cancels cleanly back to read-only view', async () => {
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  const user = userEvent.setup();
+  render(<ConfigPage client={client(azureCredential)} />);
+
+  await user.click(await screen.findByRole('button', { name: 'Change provider' }));
+  await user.click(screen.getByRole('button', { name: /Azure OpenAI/ }));
+  expect(screen.getByRole('heading', { name: 'Azure OpenAI configuration' })).toBeVisible();
+  expect(screen.getByText('New provider')).toBeVisible();
+  expect(screen.getByLabelText('Base URL')).toHaveValue('');
+  expect(screen.getByLabelText('Model name')).toHaveValue('');
+  expect(screen.getByLabelText('API key')).toHaveValue('');
+  expect(screen.queryByRole('button', { name: 'Test connection' })).not.toBeInTheDocument();
+
+  await user.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(await screen.findByRole('heading', { name: 'Azure OpenAI' })).toBeVisible();
+  expect(screen.getByText('Azure Credential (DefaultAzureCredential)')).toBeVisible();
+  expect(confirm).not.toHaveBeenCalled();
+
+  await user.click(screen.getByRole('button', { name: 'Change provider' }));
+  await user.click(screen.getByRole('button', { name: /^OpenAI / }));
+  await user.type(screen.getByLabelText('API key'), 'candidate-key');
+  await user.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(confirm).toHaveBeenCalledWith('Discard unsaved Provider changes?');
+  expect(await screen.findByText('Azure Credential (DefaultAzureCredential)')).toBeVisible();
+});
+
+it.each([
+  ['omitted authMode', azure],
+  ['api_key authMode', azureApiKey],
+])('keeps Azure API key form editable with %s', async (_label, config) => {
+  render(<ConfigPage client={client(config)} />);
+  expect(await screen.findByRole('heading', { name: 'Azure OpenAI configuration' })).toBeVisible();
+  expect(screen.getByLabelText('Base URL')).toHaveValue('https://example.test/openai/v1/');
+  expect(screen.getByLabelText('Model name')).toHaveValue('gpt-5.4');
+  expect(screen.getByLabelText('API key')).toHaveValue('saved-key');
+  expect(screen.getByLabelText('API key')).toHaveAttribute('type', 'password');
+  expect(screen.getByRole('button', { name: 'Test connection' })).toBeEnabled();
+});
+
+it('validates Azure authMode projections in controlPlaneClient.config', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(JSON.stringify(azureCredential)))
+    .mockResolvedValueOnce(new Response(JSON.stringify(azureApiKey)))
+    .mockResolvedValueOnce(new Response(JSON.stringify(azure)))
+    .mockResolvedValueOnce(new Response(JSON.stringify({
+      configured: true,
+      provider: { type: 'azure_openai', authMode: 'credential', baseUrl: 'https://example.test/openai/v1/', modelName: 'gpt-5.4', apiKey: 'leaked' },
+    })))
+    .mockResolvedValueOnce(new Response(JSON.stringify({
+      configured: true,
+      provider: { type: 'azure_openai', authMode: 'api_key', baseUrl: 'https://example.test/openai/v1/', modelName: 'gpt-5.4', apiKey: '' },
+    })))
+    .mockResolvedValueOnce(new Response(JSON.stringify({
+      configured: true,
+      provider: { type: 'azure_openai', authMode: 'oauth', baseUrl: 'https://example.test/openai/v1/', modelName: 'gpt-5.4', apiKey: '' },
+    })));
+
+  await expect(controlPlaneClient.config()).resolves.toEqual(azureCredential);
+  await expect(controlPlaneClient.config()).resolves.toEqual(azureApiKey);
+  await expect(controlPlaneClient.config()).resolves.toEqual(azure);
+  await expect(controlPlaneClient.config()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
+  await expect(controlPlaneClient.config()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
+  await expect(controlPlaneClient.config()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
+  expect(fetch).toHaveBeenCalledTimes(6);
 });

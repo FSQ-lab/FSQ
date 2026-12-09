@@ -931,6 +931,7 @@ def providers() -> None:
 @click.option("--api-key", default=None, help="API key for the selected Provider.")
 @click.option("--region", type=click.Choice(["cn", "global"]), default=None, help="Kimi API region (kimi only).")
 @click.option("--gh", "use_gh", is_flag=True, default=False, help="Reuse local GitHub CLI (gh auth login) credentials (github_copilot only).")
+@click.option("--credential", "use_credential", is_flag=True, default=False, help="Use Microsoft Entra ID DefaultAzureCredential (azure_openai only).")
 @click.pass_context
 def providers_configure(
     context: click.Context,
@@ -940,11 +941,16 @@ def providers_configure(
     api_key: str | None,
     region: str | None,
     use_gh: bool,
+    use_credential: bool,
 ) -> None:
     """Configure and activate a user-level AI Provider."""
     machine = context.obj["output"] != "human"
     if use_gh and name != "github_copilot":
         raise click.UsageError("--gh applies only to github_copilot")
+    if use_credential and name != "azure_openai":
+        raise click.UsageError("--credential applies only to azure_openai")
+    if use_credential and api_key is not None:
+        raise click.UsageError("--credential cannot be combined with --api-key")
     if name == "github_copilot":
         if base_url is not None or api_key is not None or region is not None:
             raise click.UsageError("--base-url, --api-key, and --region do not apply to github_copilot")
@@ -1031,19 +1037,30 @@ def providers_configure(
     else:
         if region is not None:
             raise click.UsageError("--region applies only to kimi")
-        if not base_url:
-            if machine or context.obj["non_interactive"]:
-                raise click.UsageError("--base-url, --model, and --api-key are required")
-            base_url = click.prompt("Azure OpenAI base URL")
-        if not model:
-            if machine or context.obj["non_interactive"]:
-                raise click.UsageError("--base-url, --model, and --api-key are required")
-            model = click.prompt("Azure OpenAI model")
-        if not api_key:
-            if machine or context.obj["non_interactive"]:
-                raise click.UsageError("--base-url, --model, and --api-key are required")
-            api_key = click.prompt("Azure OpenAI API key", hide_input=True)
-        result = configure_azure_openai(base_url=base_url, model=model, api_key=api_key)
+        if use_credential:
+            if not base_url:
+                if machine or context.obj["non_interactive"]:
+                    raise click.UsageError("--base-url and --model are required when --credential is set")
+                base_url = click.prompt("Azure OpenAI base URL")
+            if not model:
+                if machine or context.obj["non_interactive"]:
+                    raise click.UsageError("--base-url and --model are required when --credential is set")
+                model = click.prompt("Azure OpenAI model")
+            result = configure_azure_openai(base_url=base_url, model=model, auth_mode="credential")
+        else:
+            if not base_url:
+                if machine or context.obj["non_interactive"]:
+                    raise click.UsageError("--base-url, --model, and --api-key are required")
+                base_url = click.prompt("Azure OpenAI base URL")
+            if not model:
+                if machine or context.obj["non_interactive"]:
+                    raise click.UsageError("--base-url, --model, and --api-key are required")
+                model = click.prompt("Azure OpenAI model")
+            if not api_key:
+                if machine or context.obj["non_interactive"]:
+                    raise click.UsageError("--base-url, --model, and --api-key are required")
+                api_key = click.prompt("Azure OpenAI API key", hide_input=True)
+            result = configure_azure_openai(base_url=base_url, model=model, api_key=api_key, auth_mode="api_key")
     _emit_terminal(context, result.model_dump(mode="json"))
 
 
@@ -1057,6 +1074,8 @@ def providers_status(context: click.Context) -> None:
         click.echo(f"Provider: {result.provider or 'not configured'}")
         if result.region:
             click.echo(f"Region: {result.region}")
+        if result.provider == "azure_openai" and result.auth_mode:
+            click.echo(f"Auth mode: {result.auth_mode}")
         click.echo(f"Model: {result.model or 'not configured'}")
         click.echo(f"Status: {result.status}")
         click.echo(result.message)

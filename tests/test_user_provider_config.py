@@ -154,7 +154,7 @@ def test_provider_activation_writes_current_document_without_registry(tmp_path: 
 
     assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == {
         "version": 3,
-        "provider": {"type": "azure_openai", "model": "azure-model", "base_url": "https://example.openai.azure.com/openai/v1/"},
+        "provider": {"type": "azure_openai", "auth_mode": "api_key", "model": "azure-model", "base_url": "https://example.openai.azure.com/openai/v1/"},
     }
 
 
@@ -663,5 +663,75 @@ def test_runtime_load_ignores_provider_environment_and_refreshes_only_provider(
     assert refreshed.agent_runtime.model == "saved-model"
     assert refreshed.agent_runtime.base_url == "https://saved.example.openai.azure.com/openai/v1/"
     assert refreshed.agent_runtime.api_key == "saved-key"
+    assert refreshed.agent_runtime.azure_auth_mode == "api_key"
     assert refreshed.agent_runtime.max_turns == 40
     assert refreshed.workspace.root_dir == settings.workspace.root_dir
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_azure_legacy_config_without_auth_mode_loads_as_api_key_without_rewriting(tmp_path: Path, version: int) -> None:
+    user_root = tmp_path / "user"
+    (user_root / "auth").mkdir(parents=True)
+    config_path = user_root / "config.yaml"
+    original_yaml = f"version: {version}\nprovider:\n  type: azure_openai\n  model: legacy-deploy\n  base_url: https://legacy.openai.azure.com/openai/v1/\n"
+    config_path.write_text(original_yaml, encoding="utf-8")
+    (user_root / "auth" / "azure-openai.json").write_text(json.dumps({"api_key": "legacy-key"}), encoding="utf-8")
+
+    loaded = load_user_provider_config(user_root)
+
+    assert loaded.provider is not None
+    assert loaded.provider.type == "azure_openai"
+    assert loaded.provider.auth_mode == "api_key"
+    assert loaded.api_key == "legacy-key"
+    assert config_path.read_text(encoding="utf-8") == original_yaml
+
+
+def test_azure_credential_mode_persists_without_auth_file_and_validates(tmp_path: Path) -> None:
+    user_root = tmp_path / "user"
+    save_azure_openai_provider(
+        base_url="https://example.openai.azure.com",
+        model="old-deploy",
+        api_key="old-secret",
+        user_config_root=user_root,
+    )
+    assert (user_root / "auth" / "azure-openai.json").is_file()
+
+    with pytest.raises(ConfigurationError) as rejected:
+        save_azure_openai_provider(
+            base_url="https://example.openai.azure.com",
+            model="new-deploy",
+            api_key="unexpected-secret",
+            auth_mode="credential",
+            user_config_root=user_root,
+        )
+    assert rejected.value.context == {"provider": "azure_openai", "auth_mode": "credential", "reason": "invalid_candidate"}
+    assert load_user_provider_config(user_root).api_key == "old-secret"
+
+    saved = save_azure_openai_provider(
+        base_url="https://example.openai.azure.com",
+        model="cred-deploy",
+        auth_mode="credential",
+        user_config_root=user_root,
+    )
+    assert saved.provider is not None
+    assert saved.provider.auth_mode == "credential"
+    assert saved.api_key == ""
+    assert not (user_root / "auth" / "azure-openai.json").exists()
+    assert yaml.safe_load((user_root / "config.yaml").read_text(encoding="utf-8")) == {
+        "version": 3,
+        "provider": {
+            "type": "azure_openai",
+            "auth_mode": "credential",
+            "model": "cred-deploy",
+            "base_url": "https://example.openai.azure.com/openai/v1/",
+        },
+    }
+
+    settings = load_settings(_runtime_config(tmp_path), user_config_root=user_root)
+    assert settings.agent_runtime.azure_auth_mode == "credential"
+    assert settings.agent_runtime.api_key == ""
+    validate_provider_settings(settings)
+
+    settings.agent_runtime.azure_auth_mode = "api_key"
+    with pytest.raises(ConfigurationError, match="API key"):
+        validate_provider_settings(settings)

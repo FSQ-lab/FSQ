@@ -276,10 +276,17 @@ def _validate_model_provider_settings(settings: Settings) -> None:
             _gemini_key(api_key)
         except (ValueError, TypeError):
             raise ConfigurationError("Kimi API key is invalid.", context={"provider": "kimi", "reason": "invalid_candidate"}) from None
-    if settings.agent_runtime.provider == "azure_openai" and not api_key:
-        raise ConfigurationError("Azure OpenAI API key is not configured.")
-    if settings.agent_runtime.provider == "azure_openai" and api_key and api_key.lower().startswith("replace-with"):
-        raise ConfigurationError("Azure OpenAI API key still contains a placeholder value.")
+    if settings.agent_runtime.provider == "azure_openai":
+        if settings.agent_runtime.azure_auth_mode not in {"api_key", "credential"}:
+            raise ConfigurationError(
+                "Azure OpenAI authentication mode is invalid.",
+                context={"provider": "azure_openai", "reason": "invalid_candidate"},
+            )
+        if settings.agent_runtime.azure_auth_mode == "api_key":
+            if not api_key:
+                raise ConfigurationError("Azure OpenAI API key is not configured.")
+            if api_key.lower().startswith("replace-with"):
+                raise ConfigurationError("Azure OpenAI API key still contains a placeholder value.")
 
 
 def _validate_harness_settings(settings: Settings) -> None:

@@ -31,7 +31,10 @@ function persistedDraft(config: ConfigResponse | null): ConfigDraft | null {
   if (!config?.configured) return null;
   const provider = config.provider;
   if (provider.type === 'openai') return { type: 'openai', payload: { modelName: provider.modelName, apiKey: provider.apiKey } };
-  if (provider.type === 'azure_openai') return { type: 'azure_openai', payload: { baseUrl: provider.baseUrl, modelName: provider.modelName, apiKey: provider.apiKey } };
+  if (provider.type === 'azure_openai') {
+    if (provider.authMode === 'credential') return null;
+    return { type: 'azure_openai', payload: { baseUrl: provider.baseUrl, modelName: provider.modelName, apiKey: provider.apiKey } };
+  }
   if (provider.type === 'deepseek') return { type: 'deepseek', payload: { modelName: provider.modelName, apiKey: provider.apiKey } };
   if (provider.type === 'google_gemini') return { type: 'google_gemini', payload: { modelName: provider.modelName, apiKey: provider.apiKey } };
   if (provider.type === 'kimi') return { type: 'kimi', payload: { region: provider.region, modelName: provider.modelName, apiKey: provider.apiKey } };
@@ -73,7 +76,7 @@ export function ConfigPage({ client, onDirtyChange, onSavePendingChange, onSaveU
   const loadedProvider = provider.config.data?.configured ? provider.config.data.provider : null;
   const loadedDraft = useMemo(() => persistedDraft(provider.config.data), [provider.config.data]);
   const dirty = draft !== null && (loadedDraft?.type === draft.type ? !sameDraft(draft, loadedDraft) : draftHasValue(draft));
-  const replacementDraft = draft !== null && loadedProvider !== null && loadedProvider.type !== draft.type;
+  const replacementDraft = draft !== null && loadedProvider !== null && loadedDraft?.type !== draft.type;
   const recoveryBlocked = provider.saveRecovery === 'loading' || provider.saveRecovery === 'unavailable';
   const recoveryNotice = provider.saveRecovery !== 'none';
   const saveUncertain = recoveryBlocked;
@@ -230,6 +233,12 @@ export function ConfigPage({ client, onDirtyChange, onSavePendingChange, onSaveU
   const configured = provider.config.data?.configured === true;
   const discoveryLoading = provider.openaiModels.state === 'loading' || provider.deepseekModels.state === 'loading' || provider.geminiModels.state === 'loading' || provider.kimiModels.state === 'loading';
   const githubDiscoveryLoading = provider.githubModels.state === 'loading';
+  const isAzureCredential = loadedProvider?.type === 'azure_openai' && loadedProvider.authMode === 'credential';
+  const azureCredentialStatus = isAzureCredential
+    && provider.providerStatus.data?.configured
+    && provider.providerStatus.data.provider === 'azure_openai'
+    && provider.providerStatus.data.modelName === loadedProvider.modelName
+    ? provider.providerStatus.data : null;
   const githubStatus = loadedProvider?.type === 'github_copilot'
     && provider.providerStatus.data?.configured
     && provider.providerStatus.data.provider === 'github_copilot'
@@ -284,11 +293,34 @@ export function ConfigPage({ client, onDirtyChange, onSavePendingChange, onSaveU
       onLoadModels={() => void loadOpenAIModels()} onSave={() => void provider.saveOpenAI(draft.payload)}
       onCancel={cancelDraft} onChangeProvider={openProviderDialog} onTest={testConnection}
     /> : draft?.type === 'azure_openai' ? <AzureConfigForm
-      draft={draft.payload} configured={loadedProvider?.type === 'azure_openai'} dirty={dirty} savePending={provider.savePending} blocked={recoveryBlocked}
+      draft={draft.payload} configured={loadedDraft?.type === 'azure_openai'} dirty={dirty} savePending={provider.savePending} blocked={recoveryBlocked}
       saveError={provider.saveError} testPending={provider.testPending} canTest={canTest} onChange={payload => setDraft({ type: 'azure_openai', payload })}
       onSave={() => void provider.saveAzure(draft.payload)} onCancel={cancelDraft} onChangeProvider={openProviderDialog}
       onTest={testConnection}
-    /> : loadedProvider?.type === 'github_copilot' ? <section className="config-provider" aria-labelledby="github-provider-title">
+    /> : isAzureCredential ? <section className="config-provider" aria-labelledby="azure-credential-provider-title">
+      <div className="config-section-heading">
+        <div><p className="config-eyebrow">Active provider</p><h1 id="azure-credential-provider-title">Azure OpenAI</h1></div>
+        <button className="button" type="button" disabled={recoveryBlocked || provider.savePending || deviceBusy || discoveryLoading || provider.testPending} onClick={openProviderDialog}>Change provider</button>
+      </div>
+      <dl className="provider-details">
+        <div><dt>Provider</dt><dd>Azure OpenAI</dd></div>
+        <div><dt>Authentication</dt><dd>Azure Credential (DefaultAzureCredential)</dd></div>
+        <div><dt>Base URL</dt><dd className="mono">{loadedProvider.baseUrl}</dd></div>
+        <div><dt>Model</dt><dd className="mono">{loadedProvider.modelName}</dd></div>
+        <div><dt>Session</dt><dd>
+          {provider.providerStatus.state === 'loading' ? 'Checking session…'
+            : provider.providerStatus.state === 'error' ? 'Temporarily unavailable'
+              : azureCredentialStatus?.sessionStatus === 'session_available' ? 'Session available'
+                : azureCredentialStatus?.sessionStatus === 'sign_in_required' ? 'Sign-in required'
+                  : 'Temporarily unavailable'}
+        </dd></div>
+      </dl>
+      {provider.providerStatus.error && <div className="config-error" role="alert"><strong>{provider.providerStatus.error.message}</strong><span>{provider.providerStatus.error.action}</span><button className="button" type="button" disabled={provider.providerStatus.state === 'loading'} onClick={() => void provider.reloadProviderStatus()}>Retry status</button></div>}
+      {azureCredentialStatus && azureCredentialStatus.sessionStatus !== 'session_available' && <div className="config-error" role="status"><strong>{azureCredentialStatus.message}</strong>{azureCredentialStatus.action && <span>{azureCredentialStatus.action}</span>}<button className="button" type="button" disabled={provider.providerStatus.state === 'loading'} onClick={() => void provider.reloadProviderStatus()}>Retry status</button></div>}
+      {provider.providerStatus.state === 'ready' && !azureCredentialStatus && <div className="config-error" role="status"><strong>Session status is temporarily unavailable.</strong><span>Retry the status check without changing the saved Provider.</span><button className="button" type="button" onClick={() => void provider.reloadProviderStatus()}>Retry status</button></div>}
+      <p className="field-help">Azure Credential mode is read-only in Settings. Configure or update it from the CLI with <code className="mono">fsq providers configure azure_openai --credential</code>.</p>
+      <div className="config-test-actions"><div><strong>Connection check</strong><span>Send a fixed minimal request using only the saved configuration.</span></div><button className="button" type="button" disabled={!canTest} onClick={testConnection}>{provider.testPending ? 'Testing...' : 'Test connection'}</button></div>
+    </section> : loadedProvider?.type === 'github_copilot' ? <section className="config-provider" aria-labelledby="github-provider-title">
       <div className="config-section-heading">
         <div><p className="config-eyebrow">Active provider</p><h1 id="github-provider-title">GitHub Copilot GPT</h1></div>
         <button className="button" type="button" disabled={recoveryBlocked || provider.savePending || deviceBusy || githubDiscoveryLoading || provider.testPending} onClick={openProviderDialog}>Change provider</button>

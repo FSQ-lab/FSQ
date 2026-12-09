@@ -6,6 +6,7 @@ from math import isfinite
 from pathlib import Path
 from time import monotonic
 from typing import Literal, cast
+from urllib.parse import urlparse
 
 from fsq_agent.application.contracts import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode, ProviderConfigurationResult, ProviderStatusResult
 from fsq_agent.config import (
@@ -33,6 +34,7 @@ from fsq_agent.providers import (
     complete_github_copilot_device_flow,
     list_github_copilot_models,
     request_github_copilot_device_code,
+    verify_azure_openai_credential,
 )
 from fsq_agent.providers import list_deepseek_models as _discover_deepseek_models
 from fsq_agent.providers import list_google_gemini_models as _discover_google_gemini_models
@@ -150,12 +152,143 @@ def configure_deepseek(*, model: str, api_key: str, user_config_root: str | Path
     return ProviderConfigurationResult(provider="deepseek", model=normalized_model)
 
 
-def configure_azure_openai(*, base_url: str, model: str, api_key: str, user_config_root: str | Path | None = None) -> ProviderConfigurationResult:
+_AZURE_CREDENTIAL_FAILURES = {
+    "invalid_candidate": (
+        "Azure OpenAI base URL, model, or authentication options are invalid.",
+        "Check the Azure OpenAI base URL (/openai/v1/) and deployment name, and omit --api-key when using --credential.",
+    ),
+    "endpoint_not_found": (
+        "The configured Azure OpenAI endpoint could not be found.",
+        "Verify the Azure OpenAI resource base URL and retry.",
+    ),
+    "storage": (
+        "Azure OpenAI configuration could not be stored.",
+        "Check local configuration permissions and retry.",
+    ),
+    "authentication": (
+        "Azure credential authentication failed for Azure OpenAI.",
+        "Run 'az login' (or configure DefaultAzureCredential for this environment) and retry.",
+    ),
+    "access_denied": (
+        "The active Azure credential does not have access to this Azure OpenAI resource.",
+        "Ensure the signed-in Azure identity has the Cognitive Services OpenAI User role on this resource, then retry.",
+    ),
+    "rate_limited": (
+        "Azure OpenAI credential verification was rate limited.",
+        "Wait and retry configuring Azure OpenAI.",
+    ),
+    "timeout": (
+        "Azure OpenAI credential verification timed out.",
+        "Check network access and retry.",
+    ),
+    "network": (
+        "Azure OpenAI credential verification is unavailable.",
+        "Check network access and retry.",
+    ),
+    "malformed_response": (
+        "Azure OpenAI returned an invalid response during credential verification.",
+        "Verify the endpoint URL and retry later.",
+    ),
+    "dependency_unavailable": (
+        "Azure Identity support (azure-identity) is unavailable in this environment.",
+        "Reinstall fsq-agent with its dependencies or configure Azure OpenAI with an API key.",
+    ),
+    "internal": (
+        "Azure OpenAI configuration could not be completed.",
+        "Reload the current configuration before retrying.",
+    ),
+}
+
+
+def _normalize_azure_base_url(value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Azure OpenAI base URL is required")
+    normalized = value.strip()
+    if "/openai/responses" in normalized:
+        normalized = normalized.split("/openai/responses", 1)[0] + "/openai/v1/"
+    elif "/openai/v1" in normalized:
+        normalized = normalized.split("/openai/v1", 1)[0] + "/openai/v1/"
+    elif normalized.rstrip("/").endswith((".openai.azure.com", ".cognitiveservices.azure.com")):
+        normalized = normalized.rstrip("/") + "/openai/v1/"
+    parsed = urlparse(normalized)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not normalized.endswith("/openai/v1/"):
+        raise ValueError("Azure OpenAI base URL must use the /openai/v1/ form")
+    return normalized
+
+
+def _azure_credential_error(reason: object) -> ApplicationError:
+    normalized = reason if isinstance(reason, str) and reason in _AZURE_CREDENTIAL_FAILURES else "internal"
+    if normalized in {"invalid_candidate", "endpoint_not_found", "storage"}:
+        code, category = ApplicationErrorCode.CONFIGURATION_INVALID, ApplicationErrorCategory.CONFIGURATION
+    elif normalized == "internal":
+        code, category = ApplicationErrorCode.INTERNAL_ERROR, ApplicationErrorCategory.INTERNAL
+    else:
+        code, category = ApplicationErrorCode.PROVIDER_UNAVAILABLE, ApplicationErrorCategory.UNAVAILABLE
+    message, action = _AZURE_CREDENTIAL_FAILURES[normalized]
+    return ApplicationError(
+        code=code,
+        category=category,
+        message=message,
+        action=action,
+        details={"provider": "azure_openai", "auth_mode": "credential", "reason": normalized},
+    )
+
+
+def configure_azure_openai(
+    *,
+    base_url: str,
+    model: str,
+    api_key: str | None = None,
+    auth_mode: Literal["api_key", "credential"] = "api_key",
+    user_config_root: str | Path | None = None,
+) -> ProviderConfigurationResult:
+    if auth_mode not in {"api_key", "credential"}:
+        raise _provider_error("Azure OpenAI authentication mode is invalid.", "Use api_key or credential mode and retry.", configuration=True)
+    if auth_mode == "api_key":
+        try:
+            saved = save_azure_openai_provider(
+                base_url=base_url,
+                model=model,
+                api_key=api_key,
+                auth_mode="api_key",
+                user_config_root=user_config_root,
+            )
+        except Exception as exc:
+            raise _provider_error("Azure OpenAI configuration failed.", "Check the endpoint, model, and API key, then retry.") from exc
+        return ProviderConfigurationResult(
+            provider="azure_openai",
+            auth_mode="api_key",
+            model=saved.provider.model if saved.provider is not None else "",
+        )
+    if api_key is not None and (not isinstance(api_key, str) or api_key.strip()):
+        raise _azure_credential_error("invalid_candidate")
+    if not isinstance(model, str) or not model.strip():
+        raise _azure_credential_error("invalid_candidate")
     try:
-        saved = save_azure_openai_provider(base_url=base_url, model=model, api_key=api_key, user_config_root=user_config_root)
-    except Exception as exc:
-        raise _provider_error("Azure OpenAI configuration failed.", "Check the endpoint, model, and API key, then retry.") from exc
-    return ProviderConfigurationResult(provider="azure_openai", model=saved.provider.model if saved.provider is not None else "")
+        normalized_base_url = _normalize_azure_base_url(base_url)
+    except ValueError:
+        raise _azure_credential_error("invalid_candidate") from None
+    normalized_model = model.strip()
+    try:
+        verify_azure_openai_credential(base_url=normalized_base_url)
+        saved = save_azure_openai_provider(
+            base_url=normalized_base_url,
+            model=normalized_model,
+            auth_mode="credential",
+            user_config_root=user_config_root,
+        )
+    except ConfigurationError as error:
+        reason = error.context.get("reason") if error.context.get("provider") == "azure_openai" else None
+        raise _azure_credential_error(reason) from None
+    except Exception as error:
+        if isinstance(error, ApplicationError):
+            raise
+        raise _azure_credential_error("internal") from None
+    return ProviderConfigurationResult(
+        provider="azure_openai",
+        auth_mode="credential",
+        model=saved.provider.model if saved.provider is not None else normalized_model,
+    )
 
 
 def _gemini_error(reason: object) -> ApplicationError:
@@ -533,6 +666,7 @@ def provider_status(*, user_config_root: str | Path | None = None) -> ProviderSt
             provider=configured.provider.type,
             model=settings.agent_runtime.model or configured.provider.model,
             region=getattr(configured.provider, "region", None),
+            auth_mode=getattr(configured.provider, "auth_mode", None) if configured.provider.type == "azure_openai" else None,
             authenticated=readiness.ready,
             session_status=readiness.session_status,
             message=readiness.message,

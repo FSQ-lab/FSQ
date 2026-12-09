@@ -321,6 +321,7 @@ export interface KimiProviderConfig extends KimiConfigPayload { type: 'kimi' }
 export interface KimiModelsResponse { models: { id: string; name: string }[] }
 export interface AzureProviderConfig {
   type: 'azure_openai';
+  authMode?: 'api_key' | 'credential';
   modelName: string;
   baseUrl: string;
   apiKey: string;

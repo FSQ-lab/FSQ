@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+from fsq_agent.providers._azure_openai import verify_azure_openai_credential
 from fsq_agent.providers._connection_test import ProviderConnectionTestResult, test_model_provider_connection
 from fsq_agent.providers._deepseek import DeepSeekModel, list_deepseek_models
 from fsq_agent.providers._factory import (
@@ -54,4 +55,5 @@ __all__ = [
     "refresh_model_provider_session",
     "request_github_copilot_device_code",
     "test_model_provider_connection",
+    "verify_azure_openai_credential",
 ]

@@ -449,6 +449,7 @@ class AgentRuntimeSettings(BaseModel):
     _model: str = PrivateAttr(default="")
     _api_key: str = PrivateAttr(default="")
     _provider_region: Literal["cn", "global"] | None = PrivateAttr(default=None)
+    _azure_auth_mode: Literal["api_key", "credential"] = PrivateAttr(default="api_key")
     _github_token: dict[str, Any] | None = PrivateAttr(default=None)
     _provider_token: dict[str, Any] | None = PrivateAttr(default=None)
     _user_config_root: Path | None = PrivateAttr(default=None)
@@ -477,6 +478,14 @@ class AgentRuntimeSettings(BaseModel):
     @provider_region.setter
     def provider_region(self, value: Literal["cn", "global"] | None) -> None:
         self._provider_region = value
+
+    @property
+    def azure_auth_mode(self) -> Literal["api_key", "credential"]:
+        return self._azure_auth_mode
+
+    @azure_auth_mode.setter
+    def azure_auth_mode(self, value: Literal["api_key", "credential"]) -> None:
+        self._azure_auth_mode = value
 
     @property
     def model(self) -> str:

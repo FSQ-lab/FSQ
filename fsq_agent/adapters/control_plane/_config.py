@@ -70,6 +70,7 @@ def get_config(user_config_root: Path | None) -> dict[str, Any]:
     if provider.type == "azure_openai":
         presentation = {
             "type": "azure_openai",
+            "authMode": provider.auth_mode,
             "modelName": provider.model,
             "baseUrl": provider.base_url,
             "apiKey": config.api_key,

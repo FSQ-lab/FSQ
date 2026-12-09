@@ -506,8 +506,9 @@ def execute_in_windows_sandbox(
     cancel_check: Callable[[], bool] | None = None,
     timeout_seconds: float = 1800.0,
 ) -> SandboxExecutionOutcome:
-    wsb_executable = _require_wsb_executable()
     host_user_root = (spec.user_config_root or Path.home() / ".fsq").expanduser().absolute()
+    _reject_unsupported_wsb_provider(host_user_root)
+    wsb_executable = _require_wsb_executable()
     with slot_lock():
         if cancel_check is not None and cancel_check():
             return SandboxExecutionOutcome(130, None, "")
@@ -1393,13 +1394,34 @@ def _is_gh_cli_user_config(user_cfg: object | None) -> bool:
     return (isinstance(provider_token, dict) and provider_token.get("auth_source") == "gh_cli") or (isinstance(github_token, dict) and github_token.get("auth_source") == "gh_cli")
 
 
+def _check_unsupported_wsb_provider(user_cfg: object | None) -> None:
+    provider = getattr(user_cfg, "provider", None)
+    if provider is not None and provider.type == "azure_openai" and getattr(provider, "auth_mode", "api_key") == "credential":
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message="Azure OpenAI credential mode is not supported with Windows Sandbox (--sandbox wsb).",
+            action="Run without --sandbox wsb on the host, or configure Azure OpenAI with an API key before using --sandbox wsb.",
+            details={"provider": "azure_openai", "auth_mode": "credential", "sandbox": "wsb"},
+        )
+
+
+def _reject_unsupported_wsb_provider(host_user_root: Path) -> None:
+    if not (host_user_root / "config.yaml").is_file():
+        return
+    try:
+        user_cfg = load_user_provider_config(host_user_root)
+    except ConfigurationError:
+        return
+    _check_unsupported_wsb_provider(user_cfg)
+
+
 def _prepare_guest_user_config_snapshot(
     *,
     host_user_root: Path,
     snapshot_dir: Path,
     require_provider: bool = False,
 ) -> None:
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
     host_cfg_path = host_user_root / "config.yaml"
     try:
         user_cfg = load_user_provider_config(host_user_root)
@@ -1414,6 +1436,10 @@ def _prepare_guest_user_config_snapshot(
                 action="Repair ~/.fsq/config.yaml or reconfigure your Provider before retrying.",
             ) from exc
         user_cfg = None
+
+    _check_unsupported_wsb_provider(user_cfg)
+
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
 
     stamp_gh_sandbox_snapshot = False
     omit_gh_provider_token = False

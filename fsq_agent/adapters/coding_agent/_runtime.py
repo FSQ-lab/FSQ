@@ -498,9 +498,9 @@ class DefaultCodingAgentRuntime:
                         "Windows decision control selection is active: for single-target interactive actions "
                         "(click_on, double_click_on, right_click_on, type_text, hover_on, scroll_on), "
                         "prefer passing a concise control_description naming the target control itself "
-                        "(for example, 'Save button in Save As dialog' or 'Nine button on keypad', not an abstract goal) "
-                        "directly without calling ui_snapshot first; call ui_snapshot only when control_description "
-                        "returns not_resolved or when inspecting full UI state / preparing assertions."
+                        "(for example, 'Address bar' or 'Save button', not an abstract goal, and avoiding invented "
+                        "container names) directly without calling ui_snapshot first; call ui_snapshot only when "
+                        "control_description returns not_resolved or when inspecting full UI state / preparing assertions."
                     )
                 request = self._build_request(
                     name=self.settings.agent.name,

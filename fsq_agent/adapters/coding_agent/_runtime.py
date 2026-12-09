@@ -438,6 +438,24 @@ class DefaultCodingAgentRuntime:
                         message="Building AgentTools and platform tools for the agent runtime.",
                     ),
                 )
+                decision_model = (
+                    await asyncio.to_thread(provider_session.get_decision_model) if self.settings.harness.platform == "windows" and self.settings.agent_runtime.decision_control_selection else None
+                )
+
+                async def _emit_decision_event(metrics: dict[str, Any]) -> None:
+                    await self._emit(
+                        event_sink,
+                        RunEvent(
+                            run_id=run_id,
+                            task_id=task.id,
+                            type="planning_update",
+                            title="Decision control selection",
+                            message=f"Decision control selection {metrics.get('reason', 'unknown')}.",
+                            duration_ms=metrics.get("decision_latency_ms") if isinstance(metrics.get("decision_latency_ms"), int) else None,
+                            payload=metrics,
+                        ),
+                    )
+
                 harness_adapter = HarnessToolAdapter(
                     harness,
                     run_id=run_id,

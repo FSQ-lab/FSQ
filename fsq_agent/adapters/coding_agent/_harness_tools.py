@@ -139,6 +139,30 @@ class HarnessToolAdapter:
         capability = self._capability_for_schema(schema)
         return capability is not None and capability.executor_kind == "driver" and capability.step_kind in {"action", "setup", "teardown", "assertion"}
 
+    def _supports_decision_control_selection(self, schema: HarnessFunctionSchema) -> bool:
+        if self._platform != "windows" or not self._decision_control_selection_enabled or self._decision_model is None:
+            return False
+        if self._capability_name(schema) not in _DECISION_CAPABILITIES:
+            return False
+        return all(callable(getattr(self.harness, attr, None)) for attr in ("capture_decision_snapshot", "extract_decision_candidates", "compile_decision_locator"))
+
+    def _tool_schema(self, schema: HarnessFunctionSchema) -> dict[str, Any]:
+        params = self._retry_schema(schema)
+        if not self._supports_decision_control_selection(schema):
+            return params
+        properties = dict(params.get("properties", {}))
+        if "locator" in properties and isinstance(properties["locator"], dict):
+            properties["locator"] = _nullable_property_schema(properties["locator"])
+        properties[_DECISION_CONTROL_FIELD] = {
+            "type": ["string", "null"],
+            "description": (
+                "Optional concise description of the target Windows UI control "
+                "(for example, 'Save button in Save As dialog'). "
+                "Mutually exclusive with locator and point. Pass null when supplying locator or point."
+            ),
+        }
+        return {**params, "properties": properties}
+
     def _retry_schema(self, schema: HarnessFunctionSchema) -> dict[str, Any]:
         params = schema.params_json_schema
         if not self._supports_capture_retry(schema):
@@ -271,6 +295,216 @@ class HarnessToolAdapter:
                 return self._format_failure(schema, exc, int((time.perf_counter() - started) * 1000), step_id=self._dispatch.step_id)
 
         return invoke
+
+    @staticmethod
+    def _extract_control_description(params: dict[str, Any], *, supported: bool) -> tuple[dict[str, Any], str | None]:
+        if _DECISION_CONTROL_FIELD not in params:
+            if supported and params.get("locator") is None and params.get("point") is None:
+                raise ValueError("Provide exactly one target selector: locator, point, or control_description.")
+            return params, None
+        params = dict(params)
+        raw_description = params.pop(_DECISION_CONTROL_FIELD)
+        if raw_description is None:
+            if supported and params.get("locator") is None and params.get("point") is None:
+                raise ValueError("Provide exactly one target selector: locator, point, or control_description.")
+            return params, None
+        if not supported:
+            raise ValueError("This tool does not accept control_description.")
+        if not isinstance(raw_description, str) or not raw_description.strip():
+            raise ValueError("control_description must be a non-empty string or null.")
+        if params.get("locator") is not None or params.get("point") is not None:
+            raise ValueError("control_description is mutually exclusive with locator and point.")
+        if "locator" in params and params["locator"] is None:
+            params.pop("locator")
+        if "point" in params and params["point"] is None:
+            params.pop("point")
+        return params, raw_description.strip()
+
+    async def _emit_decision_metrics(self, metrics: dict[str, Any]) -> None:
+        if self._on_decision_event is None:
+            return
+        outcome = self._on_decision_event(metrics)
+        if outcome is not None:
+            await outcome
+
+    async def _resolve_control_description(
+        self,
+        schema: HarnessFunctionSchema,
+        control_description: str,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        started = time.perf_counter()
+        decision_model = self._decision_model
+        assert decision_model is not None  # noqa: S101 - guarded by _supports_decision_control_selection
+        model_name = decision_model.model_name
+
+        async def _unresolved(
+            reason: str,
+            *,
+            hint: str,
+            is_present: float | None = None,
+            confidence: float | None = None,
+            top_candidates: list[dict[str, Any]] | None = None,
+            input_tokens: int | None = None,
+        ) -> tuple[None, dict[str, Any]]:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            await self._emit_decision_metrics(
+                {
+                    "decision_model": model_name,
+                    "decision_latency_ms": latency_ms,
+                    "is_present": round(is_present, 4) if is_present is not None else None,
+                    "confidence": round(confidence, 4) if confidence is not None else None,
+                    "resolved": False,
+                    "reason": reason,
+                    "input_tokens": input_tokens,
+                }
+            )
+            payload: dict[str, Any] = {
+                "tool_name": schema.name,
+                "capability_name": self._capability_name(schema),
+                "status": "not_resolved",
+                "reason": reason,
+                "is_present": round(is_present, 4) if is_present is not None else None,
+                "confidence": round(confidence, 4) if confidence is not None else None,
+                "top_candidates": top_candidates or [],
+                "hint": hint,
+                "duration_ms": latency_ms,
+            }
+            return None, payload
+
+        try:
+            xml = self.harness.capture_decision_snapshot()
+        except Exception:  # noqa: BLE001 - snapshot capture failure degrades safely without UI action.
+            xml = None
+        if not isinstance(xml, str) or not xml.strip():
+            return await _unresolved(
+                "snapshot_unavailable",
+                hint="Failed to capture current Windows ui_snapshot. Call ui_snapshot explicitly or verify the target window is active.",
+            )
+
+        try:
+            extraction = self.harness.extract_decision_candidates(xml, max_candidates=_DECISION_MAX_CANDIDATES)
+        except Exception:  # noqa: BLE001 - XML parse errors degrade safely without UI action.
+            return await _unresolved(
+                "snapshot_unavailable",
+                hint="Current Windows ui_snapshot could not be parsed. Call ui_snapshot explicitly to inspect controls.",
+            )
+        if extraction.too_many_candidates:
+            return await _unresolved(
+                "too_many_candidates",
+                hint=f"Current window has {extraction.total_found} candidates (limit {_DECISION_MAX_CANDIDATES}). Call ui_snapshot and provide an explicit locator.",
+            )
+        if not extraction.candidates:
+            return await _unresolved(
+                "not_present",
+                hint="No interactive or named controls were found in the current window. Call ui_snapshot to inspect window state.",
+            )
+
+        choices: dict[str, str] = {
+            _DECISION_NONE_CHOICE: "Target control is not present in the current UI snapshot or is ambiguous.",
+        }
+        candidates_by_key: dict[str, Any] = {}
+        for candidate in extraction.candidates:
+            key = str(candidate.idx)
+            choices[key] = candidate.description
+            candidates_by_key[key] = candidate
+
+        state = f"Action: {self._capability_name(schema)}\nTarget control description: {control_description}\n\nWindows UI Snapshot XML:\n{xml}"
+        request = DecisionRequest(
+            state=state,
+            questions=(
+                NoulQuestion(
+                    name="is_present",
+                    instructions=(f"Does the current Windows UI snapshot contain a single unambiguous control matching '{control_description}'?"),
+                ),
+                ChoiceQuestion(
+                    name="el",
+                    instructions=(f"Select the single candidate index that best matches '{control_description}', or select NONE if the control is absent or ambiguous."),
+                    choices=choices,
+                ),
+            ),
+            timeout_seconds=_DECISION_TIMEOUT_SECONDS,
+        )
+        try:
+            decision = await decision_model.decide(request)
+        except (EngineError, Exception):  # noqa: BLE001 - decision failures degrade safely without aborting the task.
+            return await _unresolved(
+                "decision_unavailable",
+                hint="Decision service is temporarily unavailable. Call ui_snapshot and use an explicit locator.",
+            )
+
+        is_present = decision.noul_answers.get("is_present", 0.0)
+        chosen_key = decision.choice_answers.get("el", _DECISION_NONE_CHOICE)
+        confidence = decision.choice_confidences.get("el", 0.0)
+        probs = decision.choice_probabilities.get("el", {})
+        input_tokens = decision.usage.input_tokens if decision.usage is not None else None
+        top_candidates = _top_candidate_summaries(candidates_by_key, probs, limit=3)
+
+        if chosen_key == _DECISION_NONE_CHOICE:
+            return await _unresolved(
+                "not_present",
+                hint="Target control does not appear in the current view. Navigate/scroll/expand first, or call ui_snapshot.",
+                is_present=is_present,
+                confidence=confidence,
+                top_candidates=top_candidates,
+                input_tokens=input_tokens,
+            )
+
+        if is_present < _DECISION_IS_PRESENT_THRESHOLD or confidence < _DECISION_CONFIDENCE_THRESHOLD:
+            non_none_probs = sorted(
+                (prob for key, prob in probs.items() if key != _DECISION_NONE_CHOICE),
+                reverse=True,
+            )
+            if len(non_none_probs) >= 2 and (non_none_probs[0] - non_none_probs[1]) < _DECISION_AMBIGUOUS_MARGIN:
+                reason = "ambiguous"
+                hint = "Multiple similar controls match. Refine control_description with parent/dialog context or call ui_snapshot."
+            else:
+                reason = "low_confidence"
+                hint = "Low confidence match. Refine control_description or call ui_snapshot to choose an explicit locator."
+            return await _unresolved(
+                reason,
+                hint=hint,
+                is_present=is_present,
+                confidence=confidence,
+                top_candidates=top_candidates,
+                input_tokens=input_tokens,
+            )
+
+        try:
+            chosen_idx = int(chosen_key)
+        except ValueError:
+            return await _unresolved(
+                "locator_not_unique",
+                hint="Selected candidate index was invalid. Call ui_snapshot and provide an explicit locator.",
+                is_present=is_present,
+                confidence=confidence,
+                top_candidates=top_candidates,
+                input_tokens=input_tokens,
+            )
+
+        compiled_locator = self.harness.compile_decision_locator(xml, chosen_idx)
+        if not isinstance(compiled_locator, dict) or not compiled_locator:
+            return await _unresolved(
+                "locator_not_unique",
+                hint="Could not compile a unique stable WindowsLocator for the selected control. Call ui_snapshot and supply an explicit locator.",
+                is_present=is_present,
+                confidence=confidence,
+                top_candidates=top_candidates,
+                input_tokens=input_tokens,
+            )
+
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        await self._emit_decision_metrics(
+            {
+                "decision_model": decision.model or model_name,
+                "decision_latency_ms": latency_ms,
+                "is_present": round(is_present, 4),
+                "confidence": round(confidence, 4),
+                "resolved": True,
+                "reason": "resolved",
+                "input_tokens": input_tokens,
+            }
+        )
+        return compiled_locator, None
 
     @staticmethod
     def _validate_arguments(schema: HarnessFunctionSchema, params: dict[str, object]) -> None:

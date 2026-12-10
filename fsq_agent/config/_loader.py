@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from fsq_agent.config._paths import _user_config_root, resolve_runtime_paths
 from fsq_agent.config._settings import Settings
 from fsq_agent.config._user_provider import refresh_provider_settings
-from fsq_agent.models import ConfigurationError, web_executable_matches_channel
+from fsq_agent.models import PROVIDER_SPECS, ConfigurationError, resolve_provider_auth_mode, web_executable_matches_channel
 
 DEFAULT_CONFIG_PATHS = (Path("config.yaml"), Path("config.yml"))
 _PLATFORM_CONFIG_FILENAMES = {
@@ -224,25 +224,33 @@ def validate_strict_core_settings(settings: Settings, requires_ai_assertion: boo
 
 
 def _validate_model_provider_settings(settings: Settings) -> None:
-    if settings.agent_runtime.provider is None:
+    provider = settings.agent_runtime.provider
+    if provider is None:
         raise ConfigurationError("Model Provider is not configured. Add a Provider in Control Plane Config.")
-    if settings.agent_runtime.provider not in SUPPORTED_LLM_PROVIDERS:
+    if provider not in PROVIDER_SPECS:
         raise ConfigurationError(
             "Model provider is unsupported.",
-            context={"provider": settings.agent_runtime.provider, "supported": list(SUPPORTED_LLM_PROVIDERS)},
+            context={"provider": provider, "supported": list(SUPPORTED_LLM_PROVIDERS)},
         )
+    try:
+        auth_mode = resolve_provider_auth_mode(provider, settings.agent_runtime.auth_mode)
+    except ValueError:
+        raise ConfigurationError(
+            "Model provider authentication mode is invalid.",
+            context={"provider": provider, "reason": "invalid_candidate"},
+        ) from None
     if not settings.agent_runtime.model.strip():
         raise ConfigurationError(
             "Model deployment name is required.",
-            context={"provider": settings.agent_runtime.provider},
+            context={"provider": provider},
         )
-    if settings.agent_runtime.provider == "azure_openai" and not settings.agent_runtime.base_url.endswith("/openai/v1/"):
+    if provider == "azure_openai" and not settings.agent_runtime.base_url.endswith("/openai/v1/"):
         raise ConfigurationError(
             "Azure OpenAI base URL must use the /openai/v1/ form.",
             context={"base_url": settings.agent_runtime.base_url},
         )
     api_key = settings.agent_runtime.api_key
-    if settings.agent_runtime.provider == "deepseek":
+    if provider == "deepseek":
         from ._user_provider import _deepseek_key
 
         if settings.agent_runtime.base_url != "https://api.deepseek.com/":
@@ -251,7 +259,7 @@ def _validate_model_provider_settings(settings: Settings) -> None:
             _deepseek_key(api_key)
         except (ValueError, TypeError):
             raise ConfigurationError("DeepSeek endpoint or API key is invalid.", context={"provider": "deepseek", "reason": "invalid_candidate"}) from None
-    if settings.agent_runtime.provider == "google_gemini":
+    if provider == "google_gemini":
         from ._user_provider import _gemini_key
 
         if settings.agent_runtime.base_url != "https://generativelanguage.googleapis.com/v1beta/":
@@ -260,12 +268,12 @@ def _validate_model_provider_settings(settings: Settings) -> None:
             _gemini_key(api_key)
         except (ValueError, TypeError):
             raise ConfigurationError("Google Gemini endpoint or API key is invalid.", context={"provider": "google_gemini", "reason": "invalid_candidate"}) from None
-    if settings.agent_runtime.provider == "openai":
+    if provider == "openai":
         if settings.agent_runtime.base_url != "https://api.openai.com/v1/":
             raise ConfigurationError("OpenAI requires the official API endpoint.", context={"provider": "openai", "reason": "invalid_candidate"})
         if not api_key.strip() or api_key.strip().lower().startswith("replace-with"):
             raise ConfigurationError("OpenAI API key is missing or contains a placeholder.", context={"provider": "openai", "reason": "invalid_candidate"})
-    if settings.agent_runtime.provider == "kimi":
+    if provider == "kimi":
         from ._user_provider import _gemini_key
 
         if settings.agent_runtime.provider_region not in {"cn", "global"}:
@@ -276,13 +284,8 @@ def _validate_model_provider_settings(settings: Settings) -> None:
             _gemini_key(api_key)
         except (ValueError, TypeError):
             raise ConfigurationError("Kimi API key is invalid.", context={"provider": "kimi", "reason": "invalid_candidate"}) from None
-    if settings.agent_runtime.provider == "azure_openai":
-        if settings.agent_runtime.azure_auth_mode not in {"api_key", "credential"}:
-            raise ConfigurationError(
-                "Azure OpenAI authentication mode is invalid.",
-                context={"provider": "azure_openai", "reason": "invalid_candidate"},
-            )
-        if settings.agent_runtime.azure_auth_mode == "api_key":
+    if provider == "azure_openai":
+        if auth_mode == "api_key":
             if not api_key:
                 raise ConfigurationError("Azure OpenAI API key is not configured.")
             if api_key.lower().startswith("replace-with"):

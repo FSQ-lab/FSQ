@@ -7,7 +7,7 @@ import { ConfigPage } from './ConfigPage';
 const unconfigured: ConfigResponse = { configured: false, provider: null };
 const azure: ConfigResponse = {
   configured: true,
-  provider: { type: 'azure_openai', baseUrl: 'https://example.test/openai/v1/', modelName: 'gpt-5.4', apiKey: 'saved-key' },
+  provider: { type: 'azure_openai', authMode: 'api_key', baseUrl: 'https://example.test/openai/v1/', modelName: 'gpt-5.4', apiKey: 'saved-key' },
 };
 const azureApiKey: ConfigResponse = {
   configured: true,
@@ -19,7 +19,11 @@ const azureCredential: ConfigResponse = {
 };
 const github: ConfigResponse = {
   configured: true,
-  provider: { type: 'github_copilot', modelName: 'gpt-5.5', sessionStatus: 'configured' },
+  provider: { type: 'github_copilot', authMode: 'device_flow', modelName: 'gpt-5.5' },
+};
+const githubGhCli: ConfigResponse = {
+  configured: true,
+  provider: { type: 'github_copilot', authMode: 'gh_cli', modelName: 'gpt-5.5' },
 };
 const waiting: GitHubDeviceFlowResponse = {
   authRequestId: 'auth-1', verificationUri: 'https://github.com/login/device', userCode: 'ABCD-EFGH',
@@ -36,14 +40,7 @@ const modelError: GitHubDeviceFlowResponse = {
 function client(config: ConfigResponse = unconfigured, overrides: Partial<ControlPlaneClient> = {}) {
   return {
     config: vi.fn().mockResolvedValue(config),
-    configStatus: vi.fn().mockResolvedValue(config.configured ? {
-      configured: true, provider: config.provider.type, modelName: config.provider.modelName,
-      sessionStatus: 'session_available', authenticated: true, message: 'Model Provider is ready.',
-    } : {
-      configured: false, provider: null, modelName: null, sessionStatus: 'not_configured',
-      authenticated: false, message: 'No Provider is configured.',
-    }),
-    githubModels: vi.fn().mockResolvedValue({ modelName: 'gpt-5.5', sessionStatus: 'session_available', models: [{ id: 'gpt-5', name: 'GPT 5' }, { id: 'gpt-5.5', name: 'GPT 5.5' }] }),
+    githubModels: vi.fn().mockResolvedValue({ modelName: 'gpt-5.5', models: [{ id: 'gpt-5', name: 'GPT 5' }, { id: 'gpt-5.5', name: 'GPT 5.5' }] }),
     updateGithubModel: vi.fn().mockResolvedValue(github),
     saveAzureConfig: vi.fn().mockResolvedValue(azure),
     startGithubDeviceFlow: vi.fn().mockResolvedValue(waiting),
@@ -56,9 +53,9 @@ function client(config: ConfigResponse = unconfigured, overrides: Partial<Contro
   } as unknown as ControlPlaneClient;
 }
 
-const openai: ConfigResponse = { configured: true, provider: { type: 'openai', modelName: 'gpt-5', apiKey: 'candidate-key' } };
+const openai: ConfigResponse = { configured: true, provider: { type: 'openai', authMode: 'api_key', modelName: 'gpt-5', apiKey: 'candidate-key' } };
 const openaiModels = { models: [{ id: 'gpt-5', name: 'gpt-5' }, { id: 'gpt-5.4', name: 'gpt-5.4' }] };
-const kimi: ConfigResponse = { configured: true, provider: { type: 'kimi', region: 'cn', modelName: 'kimi-k3', apiKey: 'china-key' } };
+const kimi: ConfigResponse = { configured: true, provider: { type: 'kimi', authMode: 'api_key', region: 'cn', modelName: 'kimi-k3', apiKey: 'china-key' } };
 
 it.each([
   {
@@ -120,7 +117,7 @@ it.each([
 });
 
 it('configures Kimi only after explicit region, discovery, and model selection', async () => {
-  const saved: ConfigResponse = { configured: true, provider: { type: 'kimi', region: 'global', modelName: 'kimi-k3', apiKey: 'global-key' } };
+  const saved: ConfigResponse = { configured: true, provider: { type: 'kimi', authMode: 'api_key', region: 'global', modelName: 'kimi-k3', apiKey: 'global-key' } };
   const api = client(unconfigured, {
     kimiModels: vi.fn().mockResolvedValue({ models: [{ id: 'kimi-k3', name: 'kimi-k3' }] }),
     saveKimiConfig: vi.fn().mockResolvedValue(saved),
@@ -239,7 +236,7 @@ it('does not show a rejected Kimi save error after changing provider', async () 
 });
 
 it('configures DeepSeek through explicit discovery and tests the saved provider', async () => {
-  const saved: ConfigResponse = { configured: true, provider: { type: 'deepseek', modelName: 'deepseek-flash', apiKey: 'deepseek-key' } };
+  const saved: ConfigResponse = { configured: true, provider: { type: 'deepseek', authMode: 'api_key', modelName: 'deepseek-flash', apiKey: 'deepseek-key' } };
   const api = client(unconfigured, {
     deepseekModels: vi.fn().mockResolvedValue({ models: [{ id: 'deepseek-flash', name: 'deepseek-flash' }] }),
     saveDeepSeekConfig: vi.fn().mockResolvedValue(saved),
@@ -264,7 +261,7 @@ it('configures DeepSeek through explicit discovery and tests the saved provider'
 });
 
 it('keeps an empty DeepSeek discovery unsaveable without inventing a model', async () => {
-  const saved: ConfigResponse = { configured: true, provider: { type: 'deepseek', modelName: 'deepseek-flash', apiKey: 'deepseek-key' } };
+  const saved: ConfigResponse = { configured: true, provider: { type: 'deepseek', authMode: 'api_key', modelName: 'deepseek-flash', apiKey: 'deepseek-key' } };
   const api = client(saved, { deepseekModels: vi.fn().mockResolvedValue({ models: [] }) });
   const user = userEvent.setup();
   render(<ConfigPage client={api} />);
@@ -278,7 +275,7 @@ it('keeps an empty DeepSeek discovery unsaveable without inventing a model', asy
 });
 
 it('configures Gemini using explicit discovery and tests the saved provider', async () => {
-  const saved: ConfigResponse = { configured: true, provider: { type: 'google_gemini', modelName: 'gemini-3.8-flash', apiKey: 'google-key' } };
+  const saved: ConfigResponse = { configured: true, provider: { type: 'google_gemini', authMode: 'api_key', modelName: 'gemini-3.8-flash', apiKey: 'google-key' } };
   const api = client(unconfigured, {
     googleGeminiModels: vi.fn().mockResolvedValue({ models: [{ id: 'gemini-3.8-flash', name: 'Gemini Flash' }] }),
     saveGoogleGeminiConfig: vi.fn().mockResolvedValue(saved),
@@ -321,8 +318,8 @@ it('does not borrow an OpenAI key when changing to Gemini and invalidates discov
 });
 
 it('preserves Gemini drafts after a delayed unknown save and hydrates a later successful save', async () => {
-  const saved: ConfigResponse = { configured: true, provider: { type: 'google_gemini', modelName: 'gemini-3.8-flash', apiKey: 'old-key' } };
-  const updated: ConfigResponse = { configured: true, provider: { type: 'google_gemini', modelName: 'gemini-3.7-flash', apiKey: 'new-key' } };
+  const saved: ConfigResponse = { configured: true, provider: { type: 'google_gemini', authMode: 'api_key', modelName: 'gemini-3.8-flash', apiKey: 'old-key' } };
+  const updated: ConfigResponse = { configured: true, provider: { type: 'google_gemini', authMode: 'api_key', modelName: 'gemini-3.7-flash', apiKey: 'new-key' } };
   let fail!: (error: Error) => void;
   let readback!: (value: ConfigResponse) => void;
   const api = client(saved, {
@@ -353,7 +350,7 @@ it('preserves Gemini drafts after a delayed unknown save and hydrates a later su
 });
 
 it('keeps Gemini discovery errors unsaveable without a partial list', async () => {
-  const saved: ConfigResponse = { configured: true, provider: { type: 'google_gemini', modelName: 'gemini-3.8-flash', apiKey: 'key' } };
+  const saved: ConfigResponse = { configured: true, provider: { type: 'google_gemini', authMode: 'api_key', modelName: 'gemini-3.8-flash', apiKey: 'key' } };
   const api = client(saved, { googleGeminiModels: vi.fn().mockRejectedValue(new ControlPlaneApiError(502, { code: 'provider_response_invalid', message: 'Discovery is incomplete.', action: 'Retry models.' })) });
   const user = userEvent.setup();
   render(<ConfigPage client={api} />);
@@ -439,7 +436,7 @@ it('locks OpenAI saving and preserves the candidate after an unknown result is r
 });
 
 it('blocks Azure edits during failed reconciliation and applies a later successful normalized Azure save', async () => {
-  const normalizedAzure: ConfigResponse = { configured: true, provider: { type: 'azure_openai', baseUrl: 'https://demo.openai.azure.com/openai/v1/', modelName: 'deployment', apiKey: 'azure-key' } };
+  const normalizedAzure: ConfigResponse = { configured: true, provider: { type: 'azure_openai', authMode: 'api_key', baseUrl: 'https://demo.openai.azure.com/openai/v1/', modelName: 'deployment', apiKey: 'azure-key' } };
   const api = client(openai, {
     config: vi.fn().mockResolvedValueOnce(openai).mockResolvedValueOnce(openai).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(openai),
     openaiModels: vi.fn().mockResolvedValue(openaiModels),
@@ -633,7 +630,7 @@ it('reports a saved GitHub connection result without changing the page', async (
 it('changes a configured GitHub model through the saved session without device flow', async () => {
   const updated: ConfigResponse = {
     configured: true,
-    provider: { type: 'github_copilot', modelName: 'gpt-5', sessionStatus: 'configured' },
+    provider: { type: 'github_copilot', authMode: 'device_flow', modelName: 'gpt-5' },
   };
   const api = client(github, { updateGithubModel: vi.fn().mockResolvedValue(updated) });
   const user = userEvent.setup();
@@ -733,23 +730,8 @@ it.each([azure, github])('returns focus to the disabled-while-pending connection
   await waitFor(()=>expect(opener).toHaveFocus());
 });
 
-it('renders a read-only Azure Credential view with live session status and retry', async () => {
-  const configStatus = vi.fn()
-    .mockResolvedValueOnce({
-      configured: true, provider: 'azure_openai', modelName: 'gpt-5.4',
-      sessionStatus: 'sign_in_required', authenticated: false,
-      message: 'Azure credential sign-in is required.', action: 'Run az login and retry.',
-    })
-    .mockRejectedValueOnce(new ControlPlaneApiError(503, {
-      code: 'provider_unavailable', message: 'Status check failed.', action: 'Retry the status check.',
-    }))
-    .mockResolvedValueOnce({
-      configured: true, provider: 'azure_openai', modelName: 'gpt-5.4',
-      sessionStatus: 'session_available', authenticated: true,
-      message: 'Model Provider is ready.',
-    });
-  const user = userEvent.setup();
-  render(<ConfigPage client={client(azureCredential, { configStatus })} />);
+it('renders a read-only Azure Credential view without a Session status row', async () => {
+  render(<ConfigPage client={client(azureCredential)} />);
 
   expect(await screen.findByRole('heading', { name: 'Azure OpenAI' })).toBeVisible();
   expect(screen.getByText('Active provider')).toBeVisible();
@@ -757,22 +739,50 @@ it('renders a read-only Azure Credential view with live session status and retry
   expect(screen.getByText('https://example.openai.azure.com/openai/v1/')).toBeVisible();
   expect(screen.getByText('gpt-5.4')).toBeVisible();
   expect(screen.getByText(/fsq providers configure azure_openai --credential/i)).toBeVisible();
+  expect(screen.queryByText('Session')).not.toBeInTheDocument();
   expect(screen.queryByLabelText('API key')).not.toBeInTheDocument();
   expect(screen.queryByLabelText('Base URL')).not.toBeInTheDocument();
   expect(screen.queryByLabelText('Model name')).not.toBeInTheDocument();
+});
 
-  expect(await screen.findByText('Sign-in required')).toBeVisible();
-  expect(screen.getByText('Azure credential sign-in is required.')).toBeVisible();
-  expect(screen.getByText('Run az login and retry.')).toBeVisible();
+it('renders GitHub Copilot Authentication and hides Device Flow controls under gh_cli', async () => {
+  const signIn = new ControlPlaneApiError(401, {
+    code: 'provider_sign_in_required',
+    message: 'GitHub CLI is not authenticated.',
+    action: "Run 'gh auth login --web --git-protocol https' and retry.",
+  });
+  const api = client(githubGhCli, { githubModels: vi.fn().mockRejectedValue(signIn) });
+  const user = userEvent.setup();
+  render(<ConfigPage client={api} />);
 
-  await user.click(screen.getByRole('button', { name: 'Retry status' }));
-  expect(await screen.findByRole('alert')).toHaveTextContent('Status check failed.');
-  expect(screen.getByText('Temporarily unavailable')).toBeVisible();
+  expect(await screen.findByRole('heading', { name: 'GitHub Copilot GPT' })).toBeVisible();
+  expect(screen.getByText('Authentication')).toBeVisible();
+  expect(screen.getByText('GitHub CLI (gh)')).toBeVisible();
+  expect(screen.getByText('gpt-5.5')).toBeVisible();
+  expect(screen.queryByText('Session')).not.toBeInTheDocument();
+  expect(screen.queryByText('Configuration')).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Sign in again / Change account' })).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Change model' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: 'Change provider' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: 'Test connection' })).toBeEnabled();
+  expect(screen.getByText(/gh auth login/i)).toBeVisible();
+  expect(screen.getByText(/gh auth switch/i)).toBeVisible();
 
-  await user.click(screen.getByRole('button', { name: 'Retry status' }));
-  expect(await screen.findByText('Session available')).toBeVisible();
-  expect(screen.queryByRole('button', { name: 'Retry status' })).not.toBeInTheDocument();
-  expect(configStatus).toHaveBeenCalledTimes(3);
+  await user.click(screen.getByRole('button', { name: 'Change model' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('GitHub CLI is not authenticated.');
+  expect(screen.queryByRole('button', { name: 'Sign in with GitHub' })).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Retry models' })).toBeVisible();
+  expect(api.startGithubDeviceFlow).not.toHaveBeenCalled();
+});
+
+it('shows GitHub OAuth (Device Flow) authentication and sign-in action under device_flow', async () => {
+  render(<ConfigPage client={client(github)} />);
+
+  expect(await screen.findByRole('heading', { name: 'GitHub Copilot GPT' })).toBeVisible();
+  expect(screen.getByText('GitHub OAuth (Device Flow)')).toBeVisible();
+  expect(screen.queryByText('Session')).not.toBeInTheDocument();
+  expect(screen.queryByText('Configuration')).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Sign in again / Change account' })).toBeEnabled();
 });
 
 it('tests a saved Azure Credential connection and restores focus on close', async () => {
@@ -821,11 +831,8 @@ it('switches from Azure Credential via Change provider and cancels cleanly back 
   expect(await screen.findByText('Azure Credential (DefaultAzureCredential)')).toBeVisible();
 });
 
-it.each([
-  ['omitted authMode', azure],
-  ['api_key authMode', azureApiKey],
-])('keeps Azure API key form editable with %s', async (_label, config) => {
-  render(<ConfigPage client={client(config)} />);
+it('keeps Azure API key form editable with api_key authMode', async () => {
+  render(<ConfigPage client={client(azureApiKey)} />);
   expect(await screen.findByRole('heading', { name: 'Azure OpenAI configuration' })).toBeVisible();
   expect(screen.getByLabelText('Base URL')).toHaveValue('https://example.test/openai/v1/');
   expect(screen.getByLabelText('Model name')).toHaveValue('gpt-5.4');
@@ -838,7 +845,10 @@ it('validates Azure authMode projections in controlPlaneClient.config', async ()
   const fetch = vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(new Response(JSON.stringify(azureCredential)))
     .mockResolvedValueOnce(new Response(JSON.stringify(azureApiKey)))
-    .mockResolvedValueOnce(new Response(JSON.stringify(azure)))
+    .mockResolvedValueOnce(new Response(JSON.stringify({
+      configured: true,
+      provider: { type: 'azure_openai', baseUrl: 'https://example.test/openai/v1/', modelName: 'gpt-5.4', apiKey: 'saved-key' },
+    })))
     .mockResolvedValueOnce(new Response(JSON.stringify({
       configured: true,
       provider: { type: 'azure_openai', authMode: 'credential', baseUrl: 'https://example.test/openai/v1/', modelName: 'gpt-5.4', apiKey: 'leaked' },
@@ -854,9 +864,32 @@ it('validates Azure authMode projections in controlPlaneClient.config', async ()
 
   await expect(controlPlaneClient.config()).resolves.toEqual(azureCredential);
   await expect(controlPlaneClient.config()).resolves.toEqual(azureApiKey);
-  await expect(controlPlaneClient.config()).resolves.toEqual(azure);
+  await expect(controlPlaneClient.config()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
   await expect(controlPlaneClient.config()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
   await expect(controlPlaneClient.config()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
   await expect(controlPlaneClient.config()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
   expect(fetch).toHaveBeenCalledTimes(6);
+});
+
+it('pre-selects the saved GitHub Copilot model after Retry models recovers from an error', async () => {
+  const retryable = new ControlPlaneApiError(503, {
+    code: 'provider_temporarily_unavailable',
+    message: 'GitHub is temporarily unavailable.',
+    action: 'Retry models.',
+  });
+  const api = client(github, {
+    githubModels: vi.fn()
+      .mockRejectedValueOnce(retryable)
+      .mockResolvedValueOnce({ modelName: 'gpt-5.5', models: [{ id: 'gpt-5', name: 'GPT-5' }, { id: 'gpt-5.5', name: 'GPT-5.5' }] }),
+  });
+  const user = userEvent.setup();
+  render(<ConfigPage client={api} />);
+
+  await user.click(await screen.findByRole('button', { name: 'Change model' }));
+  expect(await screen.findByRole('button', { name: 'Retry models' })).toBeVisible();
+  await user.click(screen.getByRole('button', { name: 'Retry models' }));
+
+  const select = await screen.findByRole('combobox', { name: 'Model' });
+  expect(select).toHaveValue('gpt-5.5');
+  expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
 });

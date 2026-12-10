@@ -1,12 +1,12 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-from fsq_agent.providers._azure_openai import verify_azure_openai_credential
+from fsq_agent.providers._azure_openai import verify_azure_openai_candidate, verify_azure_openai_credential
+from fsq_agent.providers._base import ApiKeyProvider, BaseProvider, ProviderReadiness, get_provider
 from fsq_agent.providers._connection_test import ProviderConnectionTestResult, test_model_provider_connection
 from fsq_agent.providers._deepseek import DeepSeekModel, list_deepseek_models
 from fsq_agent.providers._factory import (
     ModelProviderFactory,
-    ProviderReadiness,
     build_model_provider_session,
     check_provider_readiness,
     prepare_model_provider_session,
@@ -29,6 +29,8 @@ from fsq_agent.providers._openai import OpenAIModel, list_openai_models
 from fsq_agent.providers._session import ModelProviderSession
 
 __all__ = [
+    "ApiKeyProvider",
+    "BaseProvider",
     "DeepSeekModel",
     "GitHubCopilotAuthorization",
     "GitHubCopilotModel",
@@ -45,6 +47,7 @@ __all__ = [
     "build_model_provider_session",
     "check_provider_readiness",
     "complete_github_copilot_device_flow",
+    "get_provider",
     "list_deepseek_models",
     "list_github_copilot_models",
     "list_google_gemini_models",
@@ -55,5 +58,6 @@ __all__ = [
     "refresh_model_provider_session",
     "request_github_copilot_device_code",
     "test_model_provider_connection",
+    "verify_azure_openai_candidate",
     "verify_azure_openai_credential",
 ]

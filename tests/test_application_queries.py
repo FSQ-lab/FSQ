@@ -26,12 +26,15 @@ def test_run_queries_reject_escape_and_missing_runs(tmp_path: Path, run_id: str,
         show_run(ShowRunRequest(user_config_root=tmp_path, run_id=run_id))
 
 
-def test_configure_provider_uses_user_config_without_workspace(tmp_path: Path) -> None:
+def test_configure_provider_uses_user_config_without_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fsq_agent.providers._azure_openai.verify_azure_openai_candidate", lambda **_kwargs: None)
     result = configure_azure_openai(base_url="https://example.openai.azure.com", model="gpt-5", api_key="secret", user_config_root=tmp_path)
 
     saved = load_user_provider_config(tmp_path)
     assert result.provider == "azure_openai"
+    assert result.auth_mode == "api_key"
     assert result.model == "gpt-5"
     assert saved.provider is not None
     assert saved.provider.type == "azure_openai"
+    assert saved.provider.auth_mode == "api_key"
     assert not (tmp_path / ".env").exists()

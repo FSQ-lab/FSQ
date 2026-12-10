@@ -104,7 +104,7 @@ def test_application_preserves_saved_github_access_denied_without_sign_in_guidan
 
     with (
         patch(
-            "fsq_agent.application.providers._discover_saved_github_copilot_models",
+            "fsq_agent.providers._github_copilot.list_saved_github_copilot_models",
             side_effect=denied,
         ),
         pytest.raises(ApplicationError) as captured,
@@ -329,12 +329,12 @@ def test_initial_copilot_configuration_failure_preserves_stage_and_saved_state(t
     with (
         patch.object(providers, "complete_github_copilot_device_flow", return_value=object()),
         patch.object(
-            providers,
+            copilot,
             "list_github_copilot_models",
             return_value=() if stage == "model_selection" else (copilot.GitHubCopilotModel("gpt-5", "GPT-5"),),
             side_effect=failure if stage == "model_discovery" else None,
         ),
-        patch.object(providers, "activate_github_copilot_authorization", side_effect=failure) as activate,
+        patch.object(copilot, "activate_github_copilot_authorization", side_effect=failure) as activate,
     ):
         select = MagicMock(return_value="gpt-5")
         with pytest.raises(ApplicationError) as caught:
@@ -557,25 +557,43 @@ async def test_azure_credential_session_lifecycle_readiness_and_connection_test(
     await session.close()
     assert closed == 1
 
-    monkeypatch.setattr("fsq_agent.providers._factory.verify_azure_openai_credential", lambda *, base_url: None)
+    # Pure local check_provider_readiness performs zero credential or network calls.
+    monkeypatch.setattr(azure_mod, "_import_azure_identity", lambda: pytest.fail("local readiness must not acquire Azure credentials"))
     ok_readiness = check_provider_readiness(settings)
     assert ok_readiness.ready is True
-    assert ok_readiness.session_status == "session_available"
+    assert ok_readiness.message == "Model Provider is configured."
 
-    for reason, expected_status, expected_hint in (
-        ("authentication", "sign_in_required", "az login"),
-        ("access_denied", "temporarily_unavailable", "Cognitive Services OpenAI User"),
-        ("endpoint_not_found", "temporarily_unavailable", "base URL"),
-        ("network", "temporarily_unavailable", "retry"),
-    ):
-        monkeypatch.setattr(
-            "fsq_agent.providers._factory.verify_azure_openai_credential",
-            lambda *, base_url, _reason=reason: (_ for _ in ()).throw(ConfigurationError("err", context={"provider": "azure_openai", "auth_mode": "credential", "reason": _reason})),
-        )
-        readiness = check_provider_readiness(settings)
-        assert readiness.ready is False
-        assert readiness.session_status == expected_status
-        assert expected_hint.casefold() in f"{readiness.message} {readiness.action}".casefold()
+    invalid_settings = settings.model_copy(deep=True)
+    invalid_settings.agent_runtime.base_url = "https://invalid-endpoint"
+    bad_readiness = check_provider_readiness(invalid_settings)
+    assert bad_readiness.ready is False
+
+    # Verify Azure api_key candidate verification uses Authorization: Bearer and classifies HTTP failures.
+    import httpx
+
+    real_client_cls = httpx.Client
+    captured_headers: list[str] = []
+
+    def make_client(*_args, **_kwargs):
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_headers.append(request.headers["Authorization"])
+            if request.headers["Authorization"] == "Bearer valid-key":
+                return httpx.Response(200, json={"data": []})
+            if request.headers["Authorization"] == "Bearer missing-endpoint":
+                return httpx.Response(404)
+            return httpx.Response(401)
+
+        return real_client_cls(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(azure_mod.httpx, "Client", make_client)
+    azure_mod.verify_azure_openai_candidate(base_url="https://demo.openai.azure.com/openai/v1/", auth_mode="api_key", api_key="valid-key")
+    assert captured_headers[-1] == "Bearer valid-key"
+    with pytest.raises(ConfigurationError) as auth_401:
+        azure_mod.verify_azure_openai_candidate(base_url="https://demo.openai.azure.com/openai/v1/", auth_mode="api_key", api_key="bad-key")
+    assert auth_401.value.context == {"provider": "azure_openai", "auth_mode": "api_key", "reason": "authentication"}
+    with pytest.raises(ConfigurationError) as err_404:
+        azure_mod.verify_azure_openai_candidate(base_url="https://demo.openai.azure.com/openai/v1/", auth_mode="api_key", api_key="missing-endpoint")
+    assert err_404.value.context == {"provider": "azure_openai", "auth_mode": "api_key", "reason": "endpoint_not_found"}
 
     with (
         patch("fsq_agent.providers._connection_test.build_model_provider_session") as build_mock,
@@ -672,3 +690,48 @@ def test_azure_credential_session_reusable_after_per_call_close_sync_and_maps_co
     monkeypatch.setattr(session_mod, "create_model_provider", AuthFailModelProvider)
     with pytest.raises(ConfigurationError, match="Provider authentication failed\\. Check the saved credentials\\."):
         test_model_provider_connection(user_config_root=user_root)
+
+
+def test_get_provider_azure_and_api_key_configure_validate_and_normalize_before_verification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.providers import ApiKeyProvider, BaseProvider, OpenAIModel, get_provider
+
+    azure = get_provider("azure_openai")
+    openai_provider = get_provider("openai")
+    assert isinstance(azure, BaseProvider)
+    assert isinstance(openai_provider, ApiKeyProvider)
+
+    verified_urls: list[str] = []
+    monkeypatch.setattr(
+        "fsq_agent.providers._azure_openai.verify_azure_openai_candidate",
+        lambda *, base_url, **_kwargs: verified_urls.append(base_url),
+    )
+
+    with pytest.raises(ConfigurationError) as blank_model:
+        azure.configure(base_url="https://demo.openai.azure.com", model="   ", api_key="secret", auth_mode="api_key", user_config_root=tmp_path)
+    assert blank_model.value.context == {"provider": "azure_openai", "auth_mode": "api_key", "reason": "invalid_candidate"}
+
+    with pytest.raises(ConfigurationError) as placeholder_key:
+        azure.configure(base_url="https://demo.openai.azure.com", model="gpt-5.4", api_key="replace-with-key", auth_mode="api_key", user_config_root=tmp_path)
+    assert placeholder_key.value.context == {"provider": "azure_openai", "auth_mode": "api_key", "reason": "invalid_candidate"}
+    assert verified_urls == []
+
+    saved_azure = azure.configure(
+        base_url="https://demo.openai.azure.com/openai/responses?api-version=2025-01-01",
+        model=" gpt-5.4 ",
+        api_key=" live-secret ",
+        auth_mode="api_key",
+        user_config_root=tmp_path,
+    )
+    assert verified_urls == ["https://demo.openai.azure.com/openai/v1/"]
+    assert saved_azure.provider is not None
+    assert saved_azure.provider.base_url == "https://demo.openai.azure.com/openai/v1/"
+    assert saved_azure.provider.model == "gpt-5.4"
+
+    monkeypatch.setattr(
+        "fsq_agent.providers._openai.list_openai_models",
+        lambda *, api_key: (OpenAIModel(id="gpt-5", name="gpt-5"),),
+    )
+    saved_openai = openai_provider.configure(model=" gpt-5 ", api_key="openai-secret", user_config_root=tmp_path)
+    assert saved_openai.provider is not None
+    assert saved_openai.provider.type == "openai"
+    assert saved_openai.provider.model == "gpt-5"

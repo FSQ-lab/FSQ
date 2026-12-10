@@ -105,8 +105,7 @@ def test_jsonl_command_without_progress_emits_one_terminal_result(monkeypatch, t
             provider="azure_openai",
             auth_mode="api_key",
             model="gpt-5",
-            authenticated=True,
-            message="Ready.",
+            message="Model Provider is configured.",
         ),
     )
     result = CliRunner().invoke(main, ["--output", "jsonl", "providers", "status"])

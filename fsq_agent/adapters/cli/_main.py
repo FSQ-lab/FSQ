@@ -1074,7 +1074,7 @@ def providers_status(context: click.Context) -> None:
         click.echo(f"Provider: {result.provider or 'not configured'}")
         if result.region:
             click.echo(f"Region: {result.region}")
-        if result.provider == "azure_openai" and result.auth_mode:
+        if result.auth_mode:
             click.echo(f"Auth mode: {result.auth_mode}")
         click.echo(f"Model: {result.model or 'not configured'}")
         click.echo(f"Status: {result.status}")

@@ -2,13 +2,95 @@
 # Licensed under the MIT License.
 
 import re
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from fsq_agent.models._core import AndroidVisualAssertionPolicy
 from fsq_agent.models._skills import SkillConfig
+
+ProviderType = Literal["openai", "azure_openai", "deepseek", "google_gemini", "github_copilot", "kimi"]
+ProviderAuthMode = Literal["api_key", "credential", "device_flow", "gh_cli"]
+_VALID_PROVIDER_AUTH_MODES = frozenset({"api_key", "credential", "device_flow", "gh_cli"})
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    provider: ProviderType
+    auth_modes: tuple[ProviderAuthMode, ...]
+    supports_model_discovery: bool
+    requires_base_url: bool = False
+    requires_region: bool = False
+    ui_configurable_auth_modes: tuple[ProviderAuthMode, ...] = ()
+
+
+PROVIDER_SPECS: Mapping[ProviderType, ProviderSpec] = MappingProxyType(
+    {
+        "openai": ProviderSpec(
+            provider="openai",
+            auth_modes=("api_key",),
+            supports_model_discovery=True,
+            ui_configurable_auth_modes=("api_key",),
+        ),
+        "azure_openai": ProviderSpec(
+            provider="azure_openai",
+            auth_modes=("api_key", "credential"),
+            supports_model_discovery=False,
+            requires_base_url=True,
+            ui_configurable_auth_modes=("api_key",),
+        ),
+        "deepseek": ProviderSpec(
+            provider="deepseek",
+            auth_modes=("api_key",),
+            supports_model_discovery=True,
+            ui_configurable_auth_modes=("api_key",),
+        ),
+        "google_gemini": ProviderSpec(
+            provider="google_gemini",
+            auth_modes=("api_key",),
+            supports_model_discovery=True,
+            ui_configurable_auth_modes=("api_key",),
+        ),
+        "kimi": ProviderSpec(
+            provider="kimi",
+            auth_modes=("api_key",),
+            supports_model_discovery=True,
+            requires_region=True,
+            ui_configurable_auth_modes=("api_key",),
+        ),
+        "github_copilot": ProviderSpec(
+            provider="github_copilot",
+            auth_modes=("device_flow", "gh_cli"),
+            supports_model_discovery=True,
+            ui_configurable_auth_modes=("device_flow",),
+        ),
+    }
+)
+
+
+def resolve_provider_auth_mode(
+    provider: str,
+    auth_mode: str | None,
+    *,
+    require_explicit_for: Collection[str] = (),
+) -> ProviderAuthMode:
+    spec = PROVIDER_SPECS.get(provider)  # type: ignore[arg-type]
+    if spec is None:
+        raise ValueError(f"Unsupported model provider: {provider}")
+    if auth_mode is None:
+        if provider in require_explicit_for:
+            allowed = " or ".join(spec.auth_modes)
+            raise ValueError(f"Provider {provider} requires explicit auth_mode ({allowed})")
+        return spec.auth_modes[0]
+    if auth_mode not in spec.auth_modes:
+        allowed = ", ".join(spec.auth_modes)
+        raise ValueError(f"Invalid auth_mode {auth_mode!r} for provider {provider}; allowed: {allowed}")
+    return auth_mode  # type: ignore[return-value]
+
 
 _IOS_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$")
 _IOS_WDA_XML_ATTRIBUTES = frozenset(
@@ -439,7 +521,7 @@ class AgentPromptConfig(BaseModel):
 class AgentRuntimeSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["openai", "azure_openai", "deepseek", "google_gemini", "github_copilot", "kimi"] | None = None
+    provider: ProviderType | None = None
     max_turns: int = Field(default=50, ge=1)
     reasoning_effort: Literal["low", "mid", "high"] = "mid"
     tracing_enabled: bool = True
@@ -449,7 +531,7 @@ class AgentRuntimeSettings(BaseModel):
     _model: str = PrivateAttr(default="")
     _api_key: str = PrivateAttr(default="")
     _provider_region: Literal["cn", "global"] | None = PrivateAttr(default=None)
-    _azure_auth_mode: Literal["api_key", "credential"] = PrivateAttr(default="api_key")
+    _auth_mode: ProviderAuthMode | None = PrivateAttr(default=None)
     _github_token: dict[str, Any] | None = PrivateAttr(default=None)
     _provider_token: dict[str, Any] | None = PrivateAttr(default=None)
     _user_config_root: Path | None = PrivateAttr(default=None)
@@ -480,12 +562,14 @@ class AgentRuntimeSettings(BaseModel):
         self._provider_region = value
 
     @property
-    def azure_auth_mode(self) -> Literal["api_key", "credential"]:
-        return self._azure_auth_mode
+    def auth_mode(self) -> ProviderAuthMode | None:
+        return self._auth_mode
 
-    @azure_auth_mode.setter
-    def azure_auth_mode(self, value: Literal["api_key", "credential"]) -> None:
-        self._azure_auth_mode = value
+    @auth_mode.setter
+    def auth_mode(self, value: ProviderAuthMode | None) -> None:
+        if value is not None and value not in _VALID_PROVIDER_AUTH_MODES:
+            raise ValueError(f"Unsupported provider auth_mode: {value!r}")
+        self._auth_mode = value
 
     @property
     def model(self) -> str:

@@ -21,7 +21,7 @@ def _discover(monkeypatch, models):
         calls.append(api_key)
         return tuple(providers.OpenAIModel(id=model, name=model) for model in models)
 
-    monkeypatch.setattr("fsq_agent.application.providers._discover_openai_models", discover)
+    monkeypatch.setattr("fsq_agent.providers._openai.list_openai_models", discover)
     return calls
 
 
@@ -33,7 +33,7 @@ def test_openai_discovery_save_and_config_use_shared_application(server, tmp_pat
     assert load_user_provider_config(tmp_path / "user").provider is None
     status, saved = server.handle_put("/api/control-plane/config/openai", {"apiKey": "candidate-key", "modelName": "gpt-5.4"})
     assert status == 200
-    assert saved == {"configured": True, "provider": {"type": "openai", "modelName": "gpt-5.4", "apiKey": "candidate-key"}}
+    assert saved == {"configured": True, "provider": {"type": "openai", "authMode": "api_key", "modelName": "gpt-5.4", "apiKey": "candidate-key"}}
     read_status, current, headers = server.handle_get("/api/control-plane/config")
     assert read_status == 200
     assert current == saved
@@ -73,7 +73,7 @@ def test_openai_failure_facts_cross_application_and_http_safely(server, monkeypa
     def fail(**kwargs):
         raise ConfigurationError("private-upstream candidate-key", context={"provider": "openai", "reason": reason, "raw": "candidate-key"})
 
-    monkeypatch.setattr("fsq_agent.application.providers._discover_openai_models", fail)
+    monkeypatch.setattr("fsq_agent.providers._openai.list_openai_models", fail)
     if operation == "models":
         actual_status, error = server.handle_post("/api/control-plane/config/openai/models", {"apiKey": "candidate-key"})
     else:

@@ -15,7 +15,6 @@ it.each([
   ['replay video', () => controlPlaneClient.replayVideo('request-1')],
   ['replay upload', () => controlPlaneClient.uploadReplayVideo('request-1', 'video/webm', 'encoded')],
   ['config', () => controlPlaneClient.config()],
-  ['Provider status', () => controlPlaneClient.configStatus()],
   ['saved GitHub models', () => controlPlaneClient.githubModels()],
   ['saved GitHub model update', () => controlPlaneClient.updateGithubModel('gpt-5')],
   ['Azure config save', () => controlPlaneClient.saveAzureConfig({ baseUrl: 'https://example.test', modelName: 'model', apiKey: 'key' })],
@@ -37,28 +36,33 @@ it.each([
   });
 });
 
-it('strictly separates saved GitHub configuration from session readiness', async () => {
+it('validates GitHub config authMode and rejects removed sessionStatus or legacy fields', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(new Response(JSON.stringify({
         configured: true,
-        provider: { type: 'github_copilot', modelName: 'gpt-5.2', sessionStatus: 'configured' },
+        provider: { type: 'github_copilot', authMode: 'device_flow', modelName: 'gpt-5.2' },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
       .mockResolvedValueOnce(new Response(JSON.stringify({
-        configured: true, provider: 'github_copilot', modelName: 'gpt-5.2',
-        sessionStatus: 'sign_in_required', authenticated: false,
-        message: 'The saved Provider session requires sign-in.', action: 'Sign in again.',
+        configured: true,
+        provider: { type: 'github_copilot', authMode: 'gh_cli', modelName: 'gpt-5.4' },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
 
     await expect(controlPlaneClient.config()).resolves.toMatchObject({
-      provider: { sessionStatus: 'configured' },
+      provider: { type: 'github_copilot', authMode: 'device_flow', modelName: 'gpt-5.2' },
     });
-    await expect(controlPlaneClient.configStatus()).resolves.toMatchObject({
-      sessionStatus: 'sign_in_required',
+    await expect(controlPlaneClient.config()).resolves.toMatchObject({
+      provider: { type: 'github_copilot', authMode: 'gh_cli', modelName: 'gpt-5.4' },
     });
 
     fetch.mockResolvedValueOnce(new Response(JSON.stringify({
       configured: true,
-      provider: { type: 'github_copilot', modelName: 'gpt-5.2', authenticated: true },
+      provider: { type: 'github_copilot', authMode: 'device_flow', modelName: 'gpt-5.2', sessionStatus: 'configured' },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await expect(controlPlaneClient.config()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
+
+    fetch.mockResolvedValueOnce(new Response(JSON.stringify({
+      configured: true,
+      provider: { type: 'github_copilot', authMode: 'api_key', modelName: 'gpt-5.2' },
     }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
     await expect(controlPlaneClient.config()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
 });
@@ -66,17 +70,17 @@ it('strictly separates saved GitHub configuration from session readiness', async
 it('uses saved-session GitHub model endpoints and validates their secret-free shapes', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(new Response(JSON.stringify({
-        modelName: 'gpt-5', sessionStatus: 'session_available',
+        modelName: 'gpt-5',
         models: [{ id: 'gpt-5', name: 'GPT 5' }, { id: 'gpt-5.2', name: 'GPT 5.2' }],
       }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
       .mockResolvedValueOnce(new Response(JSON.stringify({
         configured: true,
-        provider: { type: 'github_copilot', modelName: 'gpt-5.2', sessionStatus: 'configured' },
+        provider: { type: 'github_copilot', authMode: 'device_flow', modelName: 'gpt-5.2' },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
 
     await expect(controlPlaneClient.githubModels()).resolves.toMatchObject({ modelName: 'gpt-5' });
     await expect(controlPlaneClient.updateGithubModel('gpt-5.2')).resolves.toMatchObject({
-      provider: { modelName: 'gpt-5.2' },
+      provider: { modelName: 'gpt-5.2', authMode: 'device_flow' },
     });
     expect(fetch).toHaveBeenNthCalledWith(1, '/api/control-plane/config/github/models', expect.objectContaining({ method: 'POST', body: '{}' }));
     expect(fetch).toHaveBeenNthCalledWith(2, '/api/control-plane/config/github/model', expect.objectContaining({ method: 'PUT', body: '{"modelName":"gpt-5.2"}' }));
@@ -111,7 +115,7 @@ it('requires step artifacts to contain readable content or an item error', async
 });
 
 it('loads and saves the strict OpenAI configuration and model-list contracts', async () => {
-  const config = { configured: true, provider: { type: 'openai', modelName: 'gpt-5', apiKey: 'local-key' } };
+  const config = { configured: true, provider: { type: 'openai', authMode: 'api_key', modelName: 'gpt-5', apiKey: 'local-key' } };
   const fetch = vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(new Response(JSON.stringify({ models: [{ id: 'gpt-5', name: 'gpt-5' }] })))
     .mockResolvedValueOnce(new Response(JSON.stringify(config)))
@@ -134,7 +138,7 @@ it('accepts empty OpenAI model discovery', async () => {
 });
 
 it('validates DeepSeek config, discovery, and connection results with exact fields', async () => {
-  const config = { configured: true, provider: { type: 'deepseek', modelName: 'deepseek-flash', apiKey: 'local-key' } };
+  const config = { configured: true, provider: { type: 'deepseek', authMode: 'api_key', modelName: 'deepseek-flash', apiKey: 'local-key' } };
   const fetch = vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(new Response(JSON.stringify({ models: [{ id: 'deepseek-flash', name: 'deepseek-flash' }] })))
     .mockResolvedValueOnce(new Response(JSON.stringify(config)))
@@ -147,12 +151,12 @@ it('validates DeepSeek config, discovery, and connection results with exact fiel
 });
 
 it('rejects a DeepSeek configuration with an endpoint field', async () => {
-  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ configured: true, provider: { type: 'deepseek', modelName: 'deepseek-flash', apiKey: 'local-key', baseUrl: 'https://untrusted.example' } })));
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ configured: true, provider: { type: 'deepseek', authMode: 'api_key', modelName: 'deepseek-flash', apiKey: 'local-key', baseUrl: 'https://untrusted.example' } })));
   await expect(controlPlaneClient.config()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
 });
 
 it('validates Gemini config and discovery with exact fields', async () => {
-  const config = { configured: true, provider: { type: 'google_gemini', modelName: 'gemini-3.8-flash', apiKey: 'local-key' } };
+  const config = { configured: true, provider: { type: 'google_gemini', authMode: 'api_key', modelName: 'gemini-3.8-flash', apiKey: 'local-key' } };
   vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(new Response(JSON.stringify({ models: [{ id: 'gemini-3.8-flash', name: 'Flash' }] })))
     .mockResolvedValueOnce(new Response(JSON.stringify(config)))
@@ -164,7 +168,7 @@ it('validates Gemini config and discovery with exact fields', async () => {
 
 it('loads, saves, and tests Kimi with exact region-aware transports', async () => {
   const signal = new AbortController().signal;
-  const config = { configured: true, provider: { type: 'kimi', region: 'global', modelName: 'kimi-k3', apiKey: 'global-key' } };
+  const config = { configured: true, provider: { type: 'kimi', authMode: 'api_key', region: 'global', modelName: 'kimi-k3', apiKey: 'global-key' } };
   const fetch = vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(new Response(JSON.stringify({ models: [{ id: 'kimi-k3', name: 'kimi-k3' }] })))
     .mockResolvedValueOnce(new Response(JSON.stringify(config)))
@@ -183,38 +187,38 @@ it('loads, saves, and tests Kimi with exact region-aware transports', async () =
 });
 
 it.each([
-  { type: 'kimi', modelName: 'kimi-k3', apiKey: 'key' },
-  { type: 'kimi', region: '', modelName: 'kimi-k3', apiKey: 'key' },
-  { type: 'kimi', region: 'us', modelName: 'kimi-k3', apiKey: 'key' },
-  { type: 'kimi', region: 'cn', modelName: '', apiKey: 'key' },
-  { type: 'kimi', region: 'cn', modelName: 'kimi-k3', apiKey: ' ' },
-  { type: 'kimi', region: 'cn', modelName: 'kimi-k3', apiKey: 'key', endpoint: 'https://example.test' },
+  { type: 'kimi', authMode: 'api_key', modelName: 'kimi-k3', apiKey: 'key' },
+  { type: 'kimi', authMode: 'api_key', region: '', modelName: 'kimi-k3', apiKey: 'key' },
+  { type: 'kimi', authMode: 'api_key', region: 'us', modelName: 'kimi-k3', apiKey: 'key' },
+  { type: 'kimi', authMode: 'api_key', region: 'cn', modelName: '', apiKey: 'key' },
+  { type: 'kimi', authMode: 'api_key', region: 'cn', modelName: 'kimi-k3', apiKey: ' ' },
+  { type: 'kimi', authMode: 'api_key', region: 'cn', modelName: 'kimi-k3', apiKey: 'key', endpoint: 'https://example.test' },
 ])('rejects malformed Kimi Config projections', async provider => {
   vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ configured: true, provider })));
   await expect(controlPlaneClient.config()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
 });
 
 it('rejects an OpenAI configuration with a custom endpoint', async () => {
-  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ configured: true, provider: { type: 'openai', modelName: 'gpt-5', apiKey: 'local-key', baseUrl: 'https://untrusted.example' } })));
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ configured: true, provider: { type: 'openai', authMode: 'api_key', modelName: 'gpt-5', apiKey: 'local-key', baseUrl: 'https://untrusted.example' } })));
   await expect(controlPlaneClient.config()).rejects.toMatchObject({ body: { code: 'invalid_response' } });
 });
 
 it('accepts Config responses without admitting GitHub token fields into the contract', async () => {
   vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
     configured: true,
-    provider: { type: 'github_copilot', modelName: 'gpt-5.5', sessionStatus: 'configured' },
+    provider: { type: 'github_copilot', authMode: 'device_flow', modelName: 'gpt-5.5' },
   }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
 
   await expect(controlPlaneClient.config()).resolves.toEqual({
     configured: true,
-    provider: { type: 'github_copilot', modelName: 'gpt-5.5', sessionStatus: 'configured' },
+    provider: { type: 'github_copilot', authMode: 'device_flow', modelName: 'gpt-5.5' },
   });
 });
 
 it('rejects a GitHub Config projection containing an unexpected token field', async () => {
   vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
     configured: true,
-    provider: { type: 'github_copilot', modelName: 'gpt-5.5', sessionStatus: 'configured', accessToken: 'must-not-enter-state' },
+    provider: { type: 'github_copilot', authMode: 'device_flow', modelName: 'gpt-5.5', accessToken: 'must-not-enter-state' },
   }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
 
   await expect(controlPlaneClient.config()).rejects.toMatchObject({

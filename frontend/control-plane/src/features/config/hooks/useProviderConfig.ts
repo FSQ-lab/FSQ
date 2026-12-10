@@ -13,7 +13,6 @@ import type {
   ConnectionTestResponse,
   GitHubDeviceFlowResponse,
   GitHubModelsResponse,
-  ProviderStatusResponse,
   RequestResource,
 } from '../../../api/types';
 
@@ -24,10 +23,11 @@ export type GitHubModelsState =
   | { state: 'ready'; data: GitHubModelsResponse; error: null }
   | { state: 'error' | 'sign_in_required'; data: null; error: ApiErrorBody };
 export type SaveRecovery = 'none' | 'loading' | 'unavailable' | 'reconciled';
-const rejectedApiKeySaves: Record<string, number> = {
+const rejectedProviderSaves: Record<string, number> = {
   invalid_request: 400, invalid_provider_config: 400, provider_model_not_offered: 400, provider_no_eligible_models: 400,
   provider_authorization_failed: 401, provider_access_denied: 403, config_unavailable: 403, cross_origin_forbidden: 403,
-  provider_rate_limited: 429, provider_timeout: 504, provider_unavailable: 503, provider_response_invalid: 502, provider_storage_unavailable: 503,
+  provider_endpoint_not_found: 404, provider_rate_limited: 429, provider_timeout: 504, provider_unavailable: 503,
+  provider_response_invalid: 502, provider_storage_unavailable: 503,
 };
 
 function providerRequestError(error: unknown, providerName: string): ApiErrorBody {
@@ -51,7 +51,6 @@ function isUnsaved(flow: GitHubDeviceFlowResponse): boolean {
 
 export function useProviderConfig(client: ControlPlaneClient = controlPlaneClient) {
   const [config, setConfig] = useState<RequestResource<ConfigResponse>>({ state: 'loading', data: null, error: null });
-  const [providerStatus, setProviderStatus] = useState<RequestResource<ProviderStatusResponse>>({ state: 'loading', data: null, error: null });
   const [savePending, setSavePending] = useState(false);
   const [saveError, setSaveError] = useState<ApiErrorBody | null>(null);
   const clearSaveError = useCallback(() => setSaveError(null), []);
@@ -74,8 +73,8 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
   const [testPending, setTestPending] = useState(false);
   const [connectionResult, setConnectionResult] = useState<ConnectionResult | null>(null);
   const mountedRef = useRef(false);
+  const configRef = useRef<ConfigResponse | null>(null);
   const configControllerRef = useRef<AbortController | null>(null);
-  const statusControllerRef = useRef<AbortController | null>(null);
   const githubModelsControllerRef = useRef<AbortController | null>(null);
   const saveControllerRef = useRef<AbortController | null>(null);
   const deviceControllerRef = useRef<AbortController | null>(null);
@@ -84,6 +83,11 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
   const deviceGenerationRef = useRef(0);
   const deviceFlowRef = useRef<GitHubDeviceFlowResponse | null>(null);
   const githubDeviceSaveInFlightRef = useRef(false);
+
+  const applyConfigData = useCallback((data: ConfigResponse) => {
+    configRef.current = data;
+    setConfig({ state: 'ready', data, error: null });
+  }, []);
 
   const setDeviceFlow = useCallback((next: GitHubDeviceFlowResponse | null) => {
     deviceFlowRef.current = next;
@@ -104,7 +108,7 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
     if (!quiet) setConfig((current) => ({ state: 'loading', data: current.data, error: null }));
     try {
       const data = await client.config(controller.signal);
-      if (mountedRef.current && configControllerRef.current === controller) setConfig({ state: 'ready', data, error: null });
+      if (mountedRef.current && configControllerRef.current === controller) applyConfigData(data);
       return data;
     } catch (error) {
       if (!isAbort(error) && mountedRef.current && configControllerRef.current === controller) {
@@ -112,24 +116,7 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
       }
       return null;
     }
-  }, [client]);
-
-  const loadProviderStatus = useCallback(async () => {
-    statusControllerRef.current?.abort();
-    const controller = new AbortController();
-    statusControllerRef.current = controller;
-    setProviderStatus((current) => ({ state: 'loading', data: current.data, error: null }));
-    try {
-      const data = await client.configStatus(controller.signal);
-      if (mountedRef.current && statusControllerRef.current === controller) setProviderStatus({ state: 'ready', data, error: null });
-      return data;
-    } catch (error) {
-      if (!isAbort(error) && mountedRef.current && statusControllerRef.current === controller) {
-        setProviderStatus({ state: 'error', data: null, error: toApiError(error) });
-      }
-      return null;
-    }
-  }, [client]);
+  }, [applyConfigData, client]);
 
   const loadGithubModels = useCallback(async () => {
     if (saveControllerRef.current || recoveryBlocked) return null;
@@ -141,6 +128,10 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
       const data = await client.githubModels(controller.signal);
       if (!mountedRef.current || githubModelsControllerRef.current !== controller || controller.signal.aborted) return null;
       setGithubModels({ state: 'ready', data, error: null });
+      const active = configRef.current?.configured ? configRef.current.provider : null;
+      if (active?.type === 'github_copilot' && data.modelName && active.modelName !== data.modelName) {
+        void loadConfig(true);
+      }
       return data;
     } catch (error) {
       if (!mountedRef.current || githubModelsControllerRef.current !== controller || controller.signal.aborted) return null;
@@ -150,7 +141,7 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
       setGithubModels({ state: signIn ? 'sign_in_required' : 'error', data: null, error: safe });
       return null;
     }
-  }, [client, recoveryBlocked]);
+  }, [client, loadConfig, recoveryBlocked]);
 
   const clearGithubModels = useCallback(() => {
     githubModelsControllerRef.current?.abort();
@@ -268,14 +259,14 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
     try {
       const data = await client.config(controller.signal);
       if (!mountedRef.current || recoveryControllerRef.current !== controller || controller.signal.aborted) return;
-      setConfig({ state: 'ready', data, error: null });
+      applyConfigData(data);
       setSaveRecovery('reconciled');
     } catch {
       if (!mountedRef.current || recoveryControllerRef.current !== controller || controller.signal.aborted) return;
       setConfig({ state: 'error', data: null, error: { code: 'save_outcome_unknown', message: 'The current configuration could not be read.', action: 'Reload configuration before making another change.' } });
       setSaveRecovery('unavailable');
     }
-  }, [client]);
+  }, [applyConfigData, client]);
 
   const saveApiKeyProvider = useCallback(async (
     payload: OpenAIConfigPayload | DeepSeekConfigPayload | GoogleGeminiConfigPayload | KimiConfigPayload,
@@ -297,11 +288,11 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
           ? await client.saveGoogleGeminiConfig(common, controller.signal)
           : await client.saveOpenAIConfig(common, controller.signal);
       if (!mountedRef.current || saveControllerRef.current !== controller || controller.signal.aborted) return null;
-      setConfig({ state: 'ready', data, error: null });
+      applyConfigData(data);
       return data;
     } catch (error) {
       if (!mountedRef.current || saveControllerRef.current !== controller) return null;
-      if (error instanceof ControlPlaneApiError && rejectedApiKeySaves[error.body.code] === error.status) {
+      if (error instanceof ControlPlaneApiError && rejectedProviderSaves[error.body.code] === error.status) {
         setSaveError(error.body);
       } else {
         await reconcileConfig();
@@ -313,7 +304,7 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
         if (mountedRef.current) setSavePending(false);
       }
     }
-  }, [client, reconcileConfig, saveRecovery]);
+  }, [applyConfigData, client, reconcileConfig, saveRecovery]);
 
   const saveOpenAI = useCallback((payload: OpenAIConfigPayload) => saveApiKeyProvider(payload, 'openai'), [saveApiKeyProvider]);
   const saveDeepSeek = useCallback((payload: DeepSeekConfigPayload) => saveApiKeyProvider(payload, 'deepseek'), [saveApiKeyProvider]);
@@ -355,6 +346,7 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
     saveControllerRef.current = controller;
     setSavePending(true);
     setSaveError(null);
+    setSaveRecovery('none');
     const normalized = {
       baseUrl: payload.baseUrl.trim(),
       modelName: payload.modelName.trim(),
@@ -364,11 +356,16 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
       const data = await client.saveAzureConfig(normalized, controller.signal);
       if (mountedRef.current && saveControllerRef.current === controller) {
         setSaveRecovery('none');
-        setConfig({ state: 'ready', data, error: null });
+        applyConfigData(data);
       }
       return data;
     } catch (error) {
-      if (!isAbort(error) && mountedRef.current && saveControllerRef.current === controller) setSaveError(toApiError(error));
+      if (!mountedRef.current || saveControllerRef.current !== controller) return null;
+      if (error instanceof ControlPlaneApiError && (rejectedProviderSaves[error.body.code] === error.status || error.body.code === 'provider_configuration_failed')) {
+        setSaveError(error.body);
+      } else {
+        await reconcileConfig();
+      }
       return null;
     } finally {
       if (saveControllerRef.current === controller) {
@@ -376,7 +373,7 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
         if (mountedRef.current) setSavePending(false);
       }
     }
-  }, [client, recoveryBlocked]);
+  }, [applyConfigData, client, reconcileConfig, recoveryBlocked]);
 
   const startGithub = useCallback(async () => {
     if (saveControllerRef.current || recoveryBlocked) return null;
@@ -457,13 +454,12 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
       const data = await client.saveGithubModel(active.authRequestId, selectedModel, controller.signal);
       if (!mountedRef.current || generation !== deviceGenerationRef.current) return null;
       setSaveRecovery('none');
-      setConfig({ state: 'ready', data, error: null });
-      void loadProviderStatus();
+      applyConfigData(data);
       setDeviceFlow({ authRequestId: active.authRequestId, status: 'success', message: 'GitHub Copilot Provider saved.' });
       return data;
     } catch (error) {
       if (!mountedRef.current || generation !== deviceGenerationRef.current) return null;
-      if (error instanceof ControlPlaneApiError && rejectedApiKeySaves[error.body.code] === error.status) {
+      if (error instanceof ControlPlaneApiError && rejectedProviderSaves[error.body.code] === error.status) {
         setDeviceFlowError(error.body);
       } else {
         await reconcileConfig();
@@ -475,7 +471,7 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
       githubDeviceSaveInFlightRef.current = false;
       if (deviceControllerRef.current === controller) deviceControllerRef.current = null;
     }
-  }, [clearPoll, client, loadProviderStatus, reconcileConfig, setDeviceFlow, recoveryBlocked]);
+  }, [applyConfigData, clearPoll, client, reconcileConfig, setDeviceFlow, recoveryBlocked]);
 
   const saveSavedGithubModel = useCallback(async (modelName: string) => {
     if (saveControllerRef.current || recoveryBlocked) return null;
@@ -486,14 +482,13 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
     try {
       const data = await client.updateGithubModel(modelName.trim(), controller.signal);
       if (!mountedRef.current || saveControllerRef.current !== controller || controller.signal.aborted) return null;
-      setConfig({ state: 'ready', data, error: null });
+      applyConfigData(data);
       setSaveRecovery('none');
       clearGithubModels();
-      void loadProviderStatus();
       return data;
     } catch (error) {
       if (!mountedRef.current || saveControllerRef.current !== controller) return null;
-      if (error instanceof ControlPlaneApiError && rejectedApiKeySaves[error.body.code] === error.status) {
+      if (error instanceof ControlPlaneApiError && rejectedProviderSaves[error.body.code] === error.status) {
         setSaveError(error.body);
       } else {
         await reconcileConfig();
@@ -505,7 +500,7 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
         if (mountedRef.current) setSavePending(false);
       }
     }
-  }, [clearGithubModels, client, loadProviderStatus, reconcileConfig, recoveryBlocked]);
+  }, [applyConfigData, clearGithubModels, client, reconcileConfig, recoveryBlocked]);
 
   const cancelGithub = useCallback(async () => {
     const active = deviceFlowRef.current;
@@ -569,12 +564,10 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
   useEffect(() => {
     mountedRef.current = true;
     void loadConfig();
-    void loadProviderStatus();
     return () => {
       mountedRef.current = false;
       ++deviceGenerationRef.current;
       configControllerRef.current?.abort();
-      statusControllerRef.current?.abort();
       githubModelsControllerRef.current?.abort();
       saveControllerRef.current?.abort();
       modelsControllerRef.current?.abort();
@@ -592,8 +585,6 @@ export function useProviderConfig(client: ControlPlaneClient = controlPlaneClien
   return {
     config,
     reload: loadConfig,
-    providerStatus,
-    reloadProviderStatus: loadProviderStatus,
     openaiModels,
     deepseekModels,
     geminiModels,

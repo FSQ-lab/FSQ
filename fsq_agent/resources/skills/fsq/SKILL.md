@@ -212,6 +212,55 @@ constructed identity. Do not change the Coding Agent's project scope. Without
 an exact returned identity, report known facts and stop these queries. A query
 failure never changes the original verdict or authorizes a second execution.
 
+## Post-recording Case quality audit
+
+After `case create` saves a `.fsq.yaml` Case and before final `case test`
+acceptance, audit the recorded Case against the original `goal` and
+`fsq-tests/knowledge/project.md` (when present) to catch Explore detours without
+removing legitimate steps.
+
+Start with static validation and hygiene inspection:
+
+`fsq case format "<exact-case-path>" --check --json`
+
+Guardrails (prevent false-positive deletions):
+
+- **Intent as source of truth**: judge every step strictly against the original
+  `goal` and `fsq-tests/knowledge/project.md`. Retain By Design restarts (such as
+  session-restore or startup-page tests) and required UI prerequisites (such as
+  expanding a collapsed navigation menu).
+- **Warning-only heuristics**: treat `case.hygiene.*` warnings as review signals
+  for semantic inspection, never as automatic deletion rules.
+- **No assertion weakening**: never remove or relax `assertVisible`,
+  `assertNotVisible`, `assertState`, or `assertWithAI` assertions during cleanup.
+- **Cold Strict Replay gate**: any simplified or re-recorded Case must pass a
+  fresh isolated `fsq case test` run before acceptance.
+
+Four-point audit checklist:
+
+1. **Detour / recovery sequences**: check for accidental click -> close/undo ->
+   retry sequences or `target`/`reason` recovery hints (`accidental`,
+   `workaround`, `fallback`, `retry`, `oops`).
+2. **Lifecycle consistency**: check for `killApp`, multiple `launchApp`, or extra
+   profile creation not required by the `goal` or conflicting with `project.md`.
+3. **Locator robustness**: check whether ordinary controls degraded to
+   edge-adjacent `anchor` coordinates (`< 0.1` or `> 0.9`) or repeated
+   same-direction `scrollOn` calls instead of scoped locators (`parent_title`,
+   `parent_automation_id`, `within`).
+4. **Maintainability**: check `extra_args` (such as `--user-data-dir`) for
+   recording-time date/timestamp tokens (`20\d{6}`) or host-specific paths;
+   prefer stable semantic names.
+
+Remediation policy:
+
+- When a confirmed detour is found and user-authorized Case cleanup is in scope,
+  prefer targeted simplification (tightening locators, removing accidental
+  recovery or unrequested restarts while keeping all assertions intact) and
+  verify with cold Strict Replay (`fsq case test`).
+- Re-record the full Case (after updating `fsq-tests/knowledge/` if missing
+  project/page guidance caused the drift) only when the overall exploration path
+  diverged structurally.
+
 ## User-initiated strict replay (single or batch)
 
 Use exact user-provided or returned Case paths/directories and the current

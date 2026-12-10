@@ -72,21 +72,52 @@ def released_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pyt
     return user_root / "quick-test"
 
 
+def _expected_backfilled_user_config(provider_type: str) -> dict[str, object]:
+    if provider_type == "azure_openai":
+        return {
+            "version": 3,
+            "provider": {
+                "type": "azure_openai",
+                "auth_mode": "api_key",
+                "model": "fixture-model",
+                "base_url": "https://fixture.openai.azure.com/openai/v1/",
+            },
+        }
+    return {
+        "version": 3,
+        "provider": {
+            "type": "github_copilot",
+            "auth_mode": "device_flow",
+            "model": "fixture-model",
+        },
+    }
+
+
+def _assert_only_user_config_backfilled(before: dict[Path, bytes], after: dict[Path, bytes], provider_type: str) -> None:
+    config_rel = Path("home/.fsq/config.yaml")
+    assert set(after) == set(before)
+    assert yaml.safe_load(after[config_rel].decode("utf-8")) == _expected_backfilled_user_config(provider_type)
+    assert {k: v for k, v in after.items() if k != config_rel} == {k: v for k, v in before.items() if k != config_rel}
+
+
 def test_released_store_and_provider_load_without_data_migration(released_store: Path, tmp_path: Path) -> None:
     before = _snapshot(tmp_path)
 
     settings = load_platform_settings("android", workspace=released_store)
     validate_provider_settings(settings)
     assert check_provider_readiness(settings).ready is True
+    after_first = _snapshot(tmp_path)
     refreshed = refresh_provider_settings(settings)
 
     assert settings.agent_runtime.model == refreshed.agent_runtime.model == "fixture-model"
     assert settings.agent_runtime.provider == refreshed.agent_runtime.provider
+    assert settings.agent_runtime.provider is not None
     assert settings.agent_runtime.max_turns == 100
     assert settings.harness.android.app_id is None
     assert not settings.runtime_secrets.private_values()
     assert not released_store.exists()
-    assert _snapshot(tmp_path) == before
+    _assert_only_user_config_backfilled(before, after_first, settings.agent_runtime.provider)
+    assert _snapshot(tmp_path) == after_first
 
 
 def _write_run(workspace: Path, run_id: str, status: str, *, historical: bool) -> Path:
@@ -198,7 +229,9 @@ def test_released_and_new_runs_coexist_without_rewriting_history(released_store:
     command = CliRunner().invoke(main, ["--output", "json", "runs", "show", old_run.name])
     assert command.exit_code == 0, command.output
     assert old_run.name in command.output
-    assert _snapshot(tmp_path) == before
+    assert settings.agent_runtime.provider is not None
+    after_read = _snapshot(tmp_path)
+    _assert_only_user_config_backfilled(before, after_read, settings.agent_runtime.provider)
 
     generated = generate_run_html(GenerateRunHtmlRequest(run_id=old_run.name))
     html_path = released_store / generated.html_path
@@ -218,4 +251,4 @@ def test_released_and_new_runs_coexist_without_rewriting_history(released_store:
     assert not destination.exists()
     after = _snapshot(tmp_path)
     assert after.pop(html_path.relative_to(tmp_path))
-    assert after == before
+    assert after == after_read

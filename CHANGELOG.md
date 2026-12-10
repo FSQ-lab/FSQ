@@ -9,7 +9,6 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 - Add keyless Microsoft Entra ID authentication (`--credential`, `auth_mode="credential"`) for `azure_openai` via lazily imported `azure-identity` `DefaultAzureCredential` with per-request async token refresh, non-inference `GET {base_url}models` verification during configuration, read-only Settings projection, and explicit host-side rejection for `--sandbox wsb`.
 - Unify `ProviderType`, `ProviderAuthMode` (`api_key | credential | device_flow | gh_cli`), `ProviderSpec` / `PROVIDER_SPECS`, v3 `auth_mode` persistence (with backward-compatible v2/v3 backfill and YAML-authoritative cleanup), and the public `BaseProvider` / `ApiKeyProvider` / `get_provider()` registry across all six Providers.
 - Enforce three-tier Provider verification boundaries (pure-local zero-network `status`/`doctor`, zero-inference `configure`/`update` including Azure `api_key`, and explicit non-mutating minimal-inference `Test connection`), remove legacy `session_status`/`sessionStatus` and `authenticated` fields, consolidate the four API-key Control Plane forms into `ApiKeyConfigForm`, and refine GitHub Copilot `gh_cli` presentation in Control Plane Settings.
-- Stabilize visual assertion cancellation deadline tests against 100ms timing races.
 
 ## [0.5.1] - 2026-12-08
 

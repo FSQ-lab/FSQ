@@ -25,7 +25,7 @@ from ._conversion import _item_text, check_response, engine_error, model_input, 
 from ._runner import _close_stream, _complete_cleanup, run_agent
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
     from ._contracts import AgentEventSink, AgentRequest, Model, ModelRequest, ModelResult, OutputT, ResponsesCompatibilityProfile
 
@@ -68,17 +68,22 @@ class OpenAIModelProvider:
         self,
         *,
         base_url: str,
-        api_key: str,
+        api_key: str | Callable[[], Awaitable[str]],
         headers: Mapping[str, str] | None = None,
         model_name_is_deployment: bool = False,
         responses_profile: ResponsesCompatibilityProfile = "openai",
     ) -> None:
-        if not base_url.strip() or not api_key.strip():
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise EngineError("configuration", "Model endpoint and credential are required.")
+        if isinstance(api_key, str):
+            if not api_key.strip():
+                raise EngineError("configuration", "Model endpoint and credential are required.")
+        elif not callable(api_key):
             raise EngineError("configuration", "Model endpoint and credential are required.")
         if responses_profile not in {"openai", "kimi"}:
             raise EngineError("configuration", "Responses compatibility profile is unsupported.")
         self._base_url = base_url
-        self._api_key = api_key
+        self._api_key: str | Callable[[], Awaitable[str]] = api_key
         self._headers = dict(headers or {})
         self._model_name_is_deployment = model_name_is_deployment
         self._responses_profile = responses_profile

@@ -1262,8 +1262,9 @@ def test_load_settings_uses_default_harness_without_android_env(tmp_path: Path) 
 def test_validate_runtime_settings_requires_azure_model(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
     config_path.write_text(_base_config(tmp_path), encoding="utf-8")
-    settings = load_settings(config_path)
+    settings = load_settings(config_path, user_config_root=tmp_path / "user")
     settings.agent_runtime.provider = "azure_openai"
+    settings.agent_runtime.auth_mode = "api_key"
     settings.agent_runtime.base_url = "https://edgeqa-resource.cognitiveservices.azure.com/openai/v1/"
     settings.agent_runtime.model = ""
     settings.agent_runtime.api_key = "dummy"
@@ -1275,8 +1276,9 @@ def test_validate_runtime_settings_requires_azure_model(tmp_path: Path) -> None:
 def test_validate_runtime_settings_requires_azure_api_key(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
     config_path.write_text(_base_config(tmp_path), encoding="utf-8")
-    settings = load_settings(config_path)
+    settings = load_settings(config_path, user_config_root=tmp_path / "user")
     settings.agent_runtime.provider = "azure_openai"
+    settings.agent_runtime.auth_mode = "api_key"
     settings.agent_runtime.base_url = "https://edgeqa-resource.cognitiveservices.azure.com/openai/v1/"
     settings.agent_runtime.model = "gpt-5.4"
     settings.agent_runtime.api_key = ""

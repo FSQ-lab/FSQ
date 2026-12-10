@@ -4,6 +4,7 @@
 from pathlib import Path
 
 import pytest
+import yaml
 
 from fsq_agent.config import load_ios_signing, load_platform_settings, refresh_provider_settings, resolve_run_store_root
 from fsq_agent.models import ConfigurationError
@@ -40,13 +41,21 @@ def test_optional_provider_read_keeps_existing_documents_and_credentials(tmp_pat
     key = tmp_path / "auth" / "openai.json"
     key.parent.mkdir()
     key.write_bytes(b'{"api_key":"test-openai-key"}')
-    before = {path: path.read_bytes() for path in (document, key)}
+    key_before = key.read_bytes()
 
     settings = load_platform_settings("web", user_config_root=tmp_path, load_provider=False)
     loaded = refresh_provider_settings(settings, tmp_path, initialize_missing=False)
     assert loaded.agent_runtime.provider == "openai"
+    assert loaded.agent_runtime.auth_mode == "api_key"
     assert loaded.agent_runtime.api_key == "test-openai-key"
-    assert {path: path.read_bytes() for path in (document, key)} == before
+    assert yaml.safe_load(document.read_text(encoding="utf-8")) == {
+        "version": 3,
+        "provider": {"type": "openai", "auth_mode": "api_key", "model": "gpt-5"},
+    }
+    assert key.read_bytes() == key_before
+    normalized_before = {path: path.read_bytes() for path in (document, key)}
+    refresh_provider_settings(settings, tmp_path, initialize_missing=False)
+    assert {path: path.read_bytes() for path in (document, key)} == normalized_before
     assert (tmp_path / ".config.lock").read_bytes() == b""
 
 

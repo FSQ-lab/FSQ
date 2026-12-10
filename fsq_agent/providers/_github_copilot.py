@@ -15,7 +15,13 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from fsq_agent.config import Settings, UserProviderConfig, activate_github_copilot_provider, load_user_provider_config
+from fsq_agent.config import (
+    Settings,
+    UserProviderConfig,
+    activate_github_copilot_provider,
+    load_user_provider_config,
+    update_github_copilot_provider_token_cache,
+)
 from fsq_agent.models import ConfigurationError
 from fsq_agent.providers._client_config import ProviderClientConfig
 
@@ -350,6 +356,7 @@ def _sync_gh_cli_session(
             model=effective_model,
             github_token=github_payload,
             provider_token=provider_payload,
+            auth_mode="gh_cli",
             user_config_root=user_config_root,
         )
     except (ConfigurationError, OSError) as exc:
@@ -396,49 +403,39 @@ def activate_github_copilot_from_gh_cli(
     return synced.config
 
 
-def try_refresh_rejected_gh_copilot_session(
-    *,
-    user_config_root: str | Path | None,
-    rejected_token: str,
-) -> bool:
-    try:
-        configured = load_user_provider_config(user_config_root)
-    except ConfigurationError:
+def _is_gh_cli_settings(settings: Settings) -> bool:
+    auth_mode = settings.agent_runtime.auth_mode
+    if auth_mode == "gh_cli":
+        return True
+    if auth_mode == "device_flow":
         return False
-    if configured.provider is None or configured.provider.type != "github_copilot":
-        return False
-    if not _is_gh_cli_auth(configured.github_token, configured.provider_token):
-        return False
-    if _is_sandbox_snapshot(configured.provider_token):
-        return False
-    try:
-        fresh_token = _read_gh_cli_token()
-    except ConfigurationError:
-        return False
-    if fresh_token == rejected_token:
-        return False
-    try:
-        _sync_gh_cli_session(
-            fresh_token,
-            saved_model=configured.provider.model,
-            explicit_model=None,
-            user_config_root=user_config_root,
-            retry=False,
-        )
-    except ConfigurationError:
-        return False
-    return True
+    return _is_gh_cli_auth(settings.agent_runtime.github_token, settings.agent_runtime.provider_token)
 
 
-def build_github_copilot_client_config(settings: Settings) -> ProviderClientConfig:
-    return refresh_github_copilot_client_config(settings)
+def validate_github_copilot_local_credentials(settings: Settings) -> None:
+    model = settings.agent_runtime.model.strip()
+    if not model:
+        raise _copilot_error("GitHub Copilot model name is required.", "invalid_candidate")
+    github_payload = settings.agent_runtime.github_token
+    provider_payload = settings.agent_runtime.provider_token
+    access_token = github_payload.get("access_token") if isinstance(github_payload, dict) else None
+    if not isinstance(access_token, str) or not access_token.strip():
+        raise _copilot_error("GitHub Copilot authentication is not configured.", "authentication")
+    token = provider_payload.get("token") if isinstance(provider_payload, dict) else None
+    plan = provider_payload.get("plan") if isinstance(provider_payload, dict) else None
+    if not isinstance(token, str) or not token.strip() or not isinstance(plan, str) or plan not in COPILOT_BASE_URLS:
+        raise _copilot_error("GitHub Copilot authentication is not configured.", "authentication")
 
 
-def refresh_github_copilot_client_config(settings: Settings) -> ProviderClientConfig:
+def build_github_copilot_client_config(settings: Settings, *, allow_refresh: bool = True) -> ProviderClientConfig:
+    return refresh_github_copilot_client_config(settings, allow_refresh=allow_refresh)
+
+
+def refresh_github_copilot_client_config(settings: Settings, *, allow_refresh: bool = True) -> ProviderClientConfig:
     github_payload = settings.agent_runtime.github_token
     provider_payload = settings.agent_runtime.provider_token
     cached_provider_token = _load_provider_token(provider_payload)
-    if _is_gh_cli_auth(github_payload, provider_payload):
+    if _is_gh_cli_settings(settings):
         if _is_sandbox_snapshot(provider_payload):
             if cached_provider_token is not None:
                 return _client_config_from_cached_provider_token(settings, cached_provider_token)
@@ -450,6 +447,15 @@ def refresh_github_copilot_client_config(settings: Settings) -> ProviderClientCo
         fresh_token = _read_gh_cli_token()
         if cached_provider_token is not None and fresh_token == cached_provider_token.token:
             return _client_config_from_cached_provider_token(settings, cached_provider_token)
+        if not allow_refresh:
+            try:
+                plan = _get_copilot_plan(fresh_token)
+            except ConfigurationError as exc:
+                raise _with_gh_auth_source(exc) from exc.__cause__
+            return _client_config_from_cached_provider_token(
+                settings,
+                CachedCopilotProviderToken(token=fresh_token, expires_at=math.inf, plan=plan),
+            )
         user_config_root = settings.agent_runtime.user_config_root
         if user_config_root is None:
             raise _copilot_error(
@@ -502,16 +508,23 @@ def refresh_github_copilot_client_config(settings: Settings) -> ProviderClientCo
         "expires_at": copilot_token.expires_at,
         "plan": plan,
     }
-    try:
-        activate_github_copilot_provider(
-            model=settings.agent_runtime.model,
-            github_token=github_payload or {},
+    if allow_refresh:
+        try:
+            activate_github_copilot_provider(
+                model=settings.agent_runtime.model,
+                github_token=github_payload or {},
+                provider_token=provider_payload,
+                auth_mode="device_flow",
+                user_config_root=user_config_root,
+            )
+        except (ConfigurationError, OSError) as exc:
+            reason = "internal" if isinstance(exc, ConfigurationError) and exc.context.get("reason") == "internal" else "storage"
+            raise _copilot_error("GitHub Copilot credentials could not be saved.", reason, cause=exc) from exc
+    else:
+        update_github_copilot_provider_token_cache(
             provider_token=provider_payload,
             user_config_root=user_config_root,
         )
-    except (ConfigurationError, OSError) as exc:
-        reason = "internal" if isinstance(exc, ConfigurationError) and exc.context.get("reason") == "internal" else "storage"
-        raise _copilot_error("GitHub Copilot credentials could not be saved.", reason, cause=exc) from exc
     settings.agent_runtime.provider_token = provider_payload
     return _client_config_from_cached_provider_token(
         settings,
@@ -526,8 +539,13 @@ def _client_config_from_cached_provider_token(
     model = settings.agent_runtime.model.strip()
     if not model:
         raise _copilot_error("GitHub Copilot model name is required.", "invalid_candidate")
-    metadata: dict[str, object] = {"endpoint_family": "github_copilot", "copilot_plan": provider_token.plan}
-    if _is_gh_cli_auth(settings.agent_runtime.github_token, settings.agent_runtime.provider_token):
+    is_gh_cli = _is_gh_cli_settings(settings)
+    metadata: dict[str, object] = {
+        "endpoint_family": "github_copilot",
+        "copilot_plan": provider_token.plan,
+        "auth_mode": "gh_cli" if is_gh_cli else "device_flow",
+    }
+    if is_gh_cli:
         metadata["auth_source"] = "gh_cli"
         if _is_sandbox_snapshot(settings.agent_runtime.provider_token):
             metadata["sandbox_snapshot"] = True
@@ -860,7 +878,7 @@ def list_saved_github_copilot_models(
     if configured.provider is None or configured.provider.type != "github_copilot":
         raise _saved_session_error("authentication")
 
-    if _is_gh_cli_auth(configured.github_token, configured.provider_token):
+    if configured.provider.auth_mode == "gh_cli":
         return _list_saved_gh_cli_models(configured, user_config_root)
 
     authorization = _saved_authorization(configured)
@@ -917,6 +935,7 @@ def _refresh_saved_authorization(
         model=configured.provider.model,
         github_token=github_payload or {},
         provider_token={"token": token.token, "expires_at": token.expires_at, "plan": plan},
+        auth_mode="device_flow",
         user_config_root=user_config_root,
     )
     return authorization
@@ -965,6 +984,7 @@ def activate_github_copilot_authorization(
             "expires_at": authorization.copilot_expires_at,
             "plan": authorization.plan,
         },
+        auth_mode="device_flow",
         user_config_root=user_config_root,
     )
 

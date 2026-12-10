@@ -26,6 +26,7 @@ from fsq_agent.config._user_provider import (
     save_kimi_provider,
     save_openai_provider,
     update_github_copilot_model,
+    update_github_copilot_provider_token_cache,
 )
 
 __all__ = [
@@ -52,6 +53,7 @@ __all__ = [
     "save_kimi_provider",
     "save_openai_provider",
     "update_github_copilot_model",
+    "update_github_copilot_provider_token_cache",
     "validate_provider_settings",
     "validate_runtime_settings",
     "validate_strict_core_settings",

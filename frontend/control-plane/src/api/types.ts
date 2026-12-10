@@ -305,30 +305,29 @@ export interface ReplayVideoResponse {
   mimeType?: string;
   sizeBytes?: number;
 }
+export type ProviderAuthMode = 'api_key' | 'credential' | 'device_flow' | 'gh_cli';
 export interface OpenAIConfigPayload { modelName: string; apiKey: string }
-export interface OpenAIProviderConfig extends OpenAIConfigPayload { type: 'openai' }
+export interface OpenAIProviderConfig extends OpenAIConfigPayload { type: 'openai'; authMode: 'api_key' }
 export interface OpenAIModelsResponse { models: { id: string; name: string }[] }
 export interface DeepSeekConfigPayload { modelName: string; apiKey: string }
-export interface DeepSeekProviderConfig extends DeepSeekConfigPayload { type: 'deepseek' }
-export interface DeepSeekModelsResponse { models: { id: string; name: string }[] }
+export interface DeepSeekProviderConfig extends DeepSeekConfigPayload { type: 'deepseek'; authMode: 'api_key' }
 export interface GoogleGeminiConfigPayload { modelName: string; apiKey: string }
-export interface GoogleGeminiProviderConfig extends GoogleGeminiConfigPayload { type: 'google_gemini' }
-export interface GoogleGeminiModelsResponse { models: { id: string; name: string }[] }
+export interface GoogleGeminiProviderConfig extends GoogleGeminiConfigPayload { type: 'google_gemini'; authMode: 'api_key' }
 export type KimiRegion = 'cn' | 'global';
 export interface KimiModelsPayload { region: KimiRegion; apiKey: string }
 export interface KimiConfigPayload extends KimiModelsPayload { modelName: string }
-export interface KimiProviderConfig extends KimiConfigPayload { type: 'kimi' }
-export interface KimiModelsResponse { models: { id: string; name: string }[] }
+export interface KimiProviderConfig extends KimiConfigPayload { type: 'kimi'; authMode: 'api_key' }
 export interface AzureProviderConfig {
   type: 'azure_openai';
+  authMode: 'api_key' | 'credential';
   modelName: string;
   baseUrl: string;
   apiKey: string;
 }
 export interface GitHubProviderConfig {
   type: 'github_copilot';
+  authMode: 'device_flow' | 'gh_cli';
   modelName: string;
-  sessionStatus: 'configured';
 }
 export type ProviderConfig = OpenAIProviderConfig | AzureProviderConfig | DeepSeekProviderConfig | GoogleGeminiProviderConfig | KimiProviderConfig | GitHubProviderConfig;
 export type ConfigResponse =
@@ -336,19 +335,8 @@ export type ConfigResponse =
   | { configured: true; provider: ProviderConfig };
 export interface AzureConfigPayload { baseUrl: string; modelName: string; apiKey: string }
 export interface GitHubCopilotModel { id: string; name: string }
-export type ProviderSessionStatus = 'not_configured' | 'session_available' | 'sign_in_required' | 'temporarily_unavailable';
-export interface ProviderStatusResponse {
-  configured: boolean;
-  provider: ProviderConfig['type'] | null;
-  modelName: string | null;
-  sessionStatus: ProviderSessionStatus;
-  authenticated: boolean;
-  message: string;
-  action?: string;
-}
 export interface GitHubModelsResponse {
   modelName: string;
-  sessionStatus: 'session_available';
   models: GitHubCopilotModel[];
 }
 export type GitHubDeviceFlowResponse =

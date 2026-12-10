@@ -25,15 +25,21 @@ class _Session:
         raise AssertionError("Doctor readiness must not send model inference")
 
 
-def test_provider_readiness_constructs_and_closes_without_inference(monkeypatch) -> None:
-    session = _Session()
-    monkeypatch.setattr("fsq_agent.providers._factory.prepare_model_provider_session", lambda _settings: session)
+def test_provider_readiness_validates_locally_without_session_or_inference() -> None:
+    unconfigured = check_provider_readiness(Settings())
+    assert unconfigured.ready is False
+    assert unconfigured.code == "provider_not_configured"
 
-    readiness = check_provider_readiness(object())
-
+    configured = Settings()
+    configured.agent_runtime.provider = "openai"
+    configured.agent_runtime.auth_mode = "api_key"
+    configured.agent_runtime.model = "gpt-5"
+    configured.agent_runtime.base_url = "https://api.openai.com/v1/"
+    configured.agent_runtime.api_key = "local-key"
+    readiness = check_provider_readiness(configured)
     assert readiness.ready is True
-    assert readiness.session_status == "session_available"
-    assert session.closed is True
+    assert readiness.code == "provider_configured"
+    assert readiness.message == "Model Provider is configured."
 
 
 @pytest.mark.parametrize("effort", ["low", "high"])

@@ -4,6 +4,12 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-10
+
+- Add keyless Microsoft Entra ID authentication (`--credential`, `auth_mode="credential"`) for `azure_openai` via lazily imported `azure-identity` `DefaultAzureCredential` with per-request async token refresh, non-inference `GET {base_url}models` verification during configuration, read-only Settings projection, and explicit host-side rejection for `--sandbox wsb`.
+- Unify `ProviderType`, `ProviderAuthMode` (`api_key | credential | device_flow | gh_cli`), `ProviderSpec` / `PROVIDER_SPECS`, v3 `auth_mode` persistence (with backward-compatible v2/v3 backfill and YAML-authoritative cleanup), and the public `BaseProvider` / `ApiKeyProvider` / `get_provider()` registry across all six Providers.
+- Enforce three-tier Provider verification boundaries (pure-local zero-network `status`/`doctor`, zero-inference `configure`/`update` including Azure `api_key`, and explicit non-mutating minimal-inference `Test connection`), remove legacy `session_status`/`sessionStatus` and `authenticated` fields, consolidate the four API-key Control Plane forms into `ApiKeyConfigForm`, and refine GitHub Copilot `gh_cli` presentation in Control Plane Settings.
+
 ## [0.5.1] - 2026-12-08
 
 - Add `fsq providers configure github_copilot --gh [--model MODEL]` to reuse local `gh auth login` (`github.com`) credentials with direct-bearer persistence in `~/.fsq/auth/`, automatic host-side token-diff sync with keep-or-fallback GPT-5+ model selection, one-time reactive `401` refresh in saved-model discovery and connection testing, and Windows Sandbox host pre-snapshot sync (#171).
@@ -269,7 +275,8 @@ Release preparation; this entry does not establish a published package, tag, or 
 
 - This is an alpha release. Public APIs and Case authoring details may evolve before 1.0.
 
-[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/FSQ-lab/FSQ/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/FSQ-lab/FSQ/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/FSQ-lab/FSQ/compare/v0.4.9...v0.5.0
 [0.4.9]: https://github.com/FSQ-lab/FSQ/compare/v0.4.8...v0.4.9

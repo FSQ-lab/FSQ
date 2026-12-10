@@ -423,6 +423,7 @@ def test_activate_copilot_authorization_commits_exact_credentials_and_model(tmp_
             "expires_at": authorization.copilot_expires_at,
             "plan": authorization.plan,
         },
+        auth_mode="device_flow",
         user_config_root=tmp_path,
     )
 
@@ -1115,30 +1116,27 @@ def test_gh_cli_session_preparation_syncs_rotated_token_with_fallback_retry_and_
         assert len(err_requests) == 1
         assert err_waits == []
 
-    for reason in ("authentication", "gh_unavailable"):
-        monkeypatch.setattr(
-            copilot,
-            "_read_gh_cli_token",
-            lambda _r=reason: (_ for _ in ()).throw(ConfigurationError("gh error", context={"provider": "github_copilot", "auth_source": "gh_cli", "reason": _r})),
-        )
-        readiness = check_provider_readiness(settings)
-        assert readiness.ready is False
-        assert readiness.session_status == "sign_in_required"
-        assert "gh auth login --web --git-protocol https" in readiness.action
+    # check_provider_readiness is pure local validation (zero network, zero gh subprocess calls)
+    # and ignores expired 30-min device_flow provider_token.expires_at.
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: pytest.fail("check_provider_readiness must not invoke gh"))
+    readiness = check_provider_readiness(settings)
+    assert readiness.ready is True
+    assert readiness.message == "Model Provider is configured."
 
-    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_denied_403")
-    auth_transport([httpx.Response(403)])
-    readiness_denied = check_provider_readiness(settings)
-    assert readiness_denied.ready is False
-    assert readiness_denied.session_status == "temporarily_unavailable"
-    assert "gh auth switch" in readiness_denied.action
+    expired_device = _github_settings(
+        tmp_path,
+        github_token={"access_token": "gho_long_lived"},
+        provider_token={"token": "expired-short", "expires_at": 1.0, "plan": "individual"},
+    )
+    expired_device.agent_runtime.auth_mode = "device_flow"
+    device_readiness = check_provider_readiness(expired_device)
+    assert device_readiness.ready is True
+    assert device_readiness.message == "Model Provider is configured."
 
-    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_no_models")
-    auth_transport([httpx.Response(200, json={"copilot_plan": "individual"}), _models_response({"id": "claude-3.5", "name": "Claude"})])
-    readiness_empty = check_provider_readiness(settings)
-    assert readiness_empty.ready is False
-    assert readiness_empty.session_status == "temporarily_unavailable"
-    assert "gh auth switch" in readiness_empty.action
+    missing_token = _github_settings(tmp_path, github_token=None, provider_token=None)
+    missing_token.agent_runtime.auth_mode = "gh_cli"
+    bad_readiness = check_provider_readiness(missing_token)
+    assert bad_readiness.ready is False
 
 
 def test_list_saved_gh_cli_models_handles_reactive_401_once(tmp_path, auth_transport, monkeypatch) -> None:
@@ -1195,47 +1193,91 @@ def test_list_saved_gh_cli_models_handles_reactive_401_once(tmp_path, auth_trans
     assert cfg_unavail.value.details["reason"] == "gh_unavailable"
 
 
-def test_connection_test_retries_once_on_401_for_gh_cli_session(tmp_path, auth_transport, monkeypatch) -> None:
+def test_connection_test_uses_live_gh_token_without_mutating_config_or_model(tmp_path, auth_transport, monkeypatch) -> None:
     from fsq_agent.agent_engine import EngineError, ModelResult
-    from fsq_agent.providers import test_model_provider_connection
+    from fsq_agent.providers import BaseProvider, get_provider, test_model_provider_connection
+
+    assert isinstance(get_provider("github_copilot"), BaseProvider)
+    assert get_provider("github_copilot").spec.supports_model_discovery is True
 
     activate_github_copilot_provider(
         model="gpt-5.4",
-        github_token={"access_token": "gho_stale", "auth_source": "gh_cli"},
-        provider_token={"token": "gho_stale", "plan": "enterprise", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
+        github_token={"access_token": "gho_old", "auth_source": "gh_cli"},
+        provider_token={"token": "gho_old", "plan": "enterprise", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
+        auth_mode="gh_cli",
         user_config_root=tmp_path,
     )
-    token_reads = iter(["gho_stale", "gho_fresh", "gho_fresh"])
-    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: next(token_reads))
-    auth_transport([_plan_response(), _models_response({"id": "gpt-5.4", "name": "GPT-5.4"})])
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_relogged_in")
+    requests, _ = auth_transport([httpx.Response(200, json={"copilot_plan": "business"})])
 
-    seen_tokens: list[str] = []
+    seen_tokens: list[tuple[str, str]] = []
 
     def fake_complete_sync(self, _request, **_kwargs):
-        seen_tokens.append(self.client_config.api_key)
-        if self.client_config.api_key == "gho_stale":
-            raise EngineError("authentication", "unauthorized", status_code=401)
+        seen_tokens.append((self.client_config.api_key, self.model))
         return ModelResult(text="FSQ_OK")
 
     monkeypatch.setattr("fsq_agent.providers._session.ModelProviderSession.complete_sync", fake_complete_sync)
     result = test_model_provider_connection(user_config_root=tmp_path)
     assert result.provider == "github_copilot"
     assert result.model == "gpt-5.4"
-    assert seen_tokens == ["gho_stale", "gho_fresh"]
+    assert seen_tokens == [("gho_relogged_in", "gpt-5.4")]
+    assert [str(req.url) for req in requests] == [copilot.COPILOT_USER_URL]
+    # Test connection must never mutate config.yaml or auth/*.json for gh_cli.
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
 
-    # Unchanged rejected token must fail immediately with primary 401 without retrying.
+    # HTTP 401 fails directly without any model-mutating retry.
     seen_tokens.clear()
-    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_fresh")
+    monkeypatch.setattr(copilot, "_read_gh_cli_token", lambda: "gho_old")
 
     def fake_always_401(self, _request, **_kwargs):
-        seen_tokens.append(self.client_config.api_key)
+        seen_tokens.append((self.client_config.api_key, self.model))
         raise EngineError("authentication", "unauthorized", status_code=401)
 
     monkeypatch.setattr("fsq_agent.providers._session.ModelProviderSession.complete_sync", fake_always_401)
     with pytest.raises(ConfigurationError) as auth_fail:
         test_model_provider_connection(user_config_root=tmp_path)
     assert auth_fail.value.context["status_code"] == 401
-    assert seen_tokens == ["gho_fresh"]
+    assert seen_tokens == [("gho_old", "gpt-5.4")]
+
+
+def test_connection_test_expired_device_flow_updates_only_provider_token_cache(tmp_path, auth_transport, monkeypatch) -> None:
+    from fsq_agent.agent_engine import ModelResult
+    from fsq_agent.providers import test_model_provider_connection
+
+    activate_github_copilot_provider(
+        model="gpt-5.4",
+        github_token={"access_token": _fake_github_token("saved")},
+        provider_token={"token": _fake_copilot_token("expired"), "expires_at": 1.0, "plan": "individual"},
+        auth_mode="device_flow",
+        user_config_root=tmp_path,
+    )
+    config_path = tmp_path / "config.yaml"
+    oauth_path = tmp_path / "auth" / "github-copilot-token.json"
+    cache_path = tmp_path / "auth" / "github-copilot-provider-token.json"
+    config_before = (config_path.read_bytes(), config_path.stat().st_mtime_ns)
+    oauth_before = (oauth_path.read_bytes(), oauth_path.stat().st_mtime_ns)
+
+    requests, _ = auth_transport([_plan_response(), _token_response()])
+    seen_tokens: list[tuple[str, str]] = []
+
+    def fake_complete_sync(self, _request, **_kwargs):
+        seen_tokens.append((self.client_config.api_key, self.model))
+        return ModelResult(text="FSQ_OK")
+
+    monkeypatch.setattr("fsq_agent.providers._session.ModelProviderSession.complete_sync", fake_complete_sync)
+    with patch.object(copilot, "activate_github_copilot_provider", side_effect=AssertionError("Test connection must not rewrite config.yaml")):
+        result = test_model_provider_connection(user_config_root=tmp_path)
+
+    assert result.provider == "github_copilot"
+    assert result.model == "gpt-5.4"
+    assert seen_tokens == [(_fake_copilot_token("refreshed"), "gpt-5.4")]
+    assert [str(req.url) for req in requests] == [copilot.COPILOT_USER_URL, copilot.COPILOT_TOKEN_URL]
+    assert (config_path.read_bytes(), config_path.stat().st_mtime_ns) == config_before
+    assert (oauth_path.read_bytes(), oauth_path.stat().st_mtime_ns) == oauth_before
+    updated_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert updated_cache["token"] == _fake_copilot_token("refreshed")
+    assert updated_cache["plan"] == "enterprise"
 
 
 @pytest.mark.parametrize("stage", ["device_code", "oauth_poll", "copilot_plan", "copilot_token", "model_discovery"])

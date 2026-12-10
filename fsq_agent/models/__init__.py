@@ -219,6 +219,7 @@ from fsq_agent.models._page_knowledge import (
 from fsq_agent.models._platform_runtime import PlatformPrerequisiteCheck, PlatformRuntimeCheck, web_executable_matches_channel
 from fsq_agent.models._report import PublicRunReport, ReportArtifact, RunReportExportOptions, RunReportExportResult, RunShareProfile
 from fsq_agent.models._settings import (
+    PROVIDER_SPECS,
     AgentContextSettings,
     AgentKnowledgeSettings,
     AgentPromptConfig,
@@ -238,12 +239,16 @@ from fsq_agent.models._settings import (
     OutputSettings,
     PostActionDelaySettings,
     PrePlanKnowledgeSettings,
+    ProviderAuthMode,
+    ProviderSpec,
+    ProviderType,
     RuntimeSecretSettings,
     WebHarnessSettings,
     WebTarget,
     WindowsHarnessSettings,
     WindowsTarget,
     WorkspaceSettings,
+    resolve_provider_auth_mode,
 )
 from fsq_agent.models._skills import SkillBundle, SkillConfig
 from fsq_agent.models._task import (
@@ -286,6 +291,7 @@ __all__ = [
     "MACOS_ACTION_DEFINITIONS_BY_NAME",
     "PAGE_KNOWLEDGE_INDEX_SCHEMA_VERSION",
     "PAGE_KNOWLEDGE_PAGE_SCHEMA_VERSION",
+    "PROVIDER_SPECS",
     "WEB_ACTION_DEFINITIONS",
     "WEB_ACTION_DEFINITIONS_BY_NAME",
     "AIAssertionRequest",
@@ -455,6 +461,9 @@ __all__ = [
     "PlatformRuntimeCheck",
     "PostActionDelaySettings",
     "PrePlanKnowledgeSettings",
+    "ProviderAuthMode",
+    "ProviderSpec",
+    "ProviderType",
     "PublicRunReport",
     "ReferenceLocator",
     "RelativeAnchor",
@@ -559,5 +568,6 @@ __all__ = [
     "WindowsTypeTextParams",
     "WindowsUiSnapshotParams",
     "WorkspaceSettings",
+    "resolve_provider_auth_mode",
     "web_executable_matches_channel",
 ]

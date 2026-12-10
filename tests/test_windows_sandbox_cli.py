@@ -225,14 +225,13 @@ def test_guest_provider_snapshot_excludes_historical_workspace_registry(tmp_path
     document = yaml.safe_load(config.read_bytes())
     document["workspaces"] = [{"name": "old", "root_path": str(tmp_path / "project")}]
     config.write_text(yaml.safe_dump(document), encoding="utf-8")
-    original = config.read_bytes()
     snapshot = tmp_path / "snapshot"
 
     _prepare_guest_user_config_snapshot(host_user_root=user_root, snapshot_dir=snapshot)
 
     assert load_user_provider_config(snapshot).provider.model == "gpt-4.1"
     assert "workspaces" not in yaml.safe_load((snapshot / "config.yaml").read_bytes())
-    assert config.read_bytes() == original
+    assert "workspaces" not in yaml.safe_load(config.read_bytes())
 
 
 def test_ensure_no_running_sandboxes_rejects_non_json_and_active_instances(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1174,7 +1173,7 @@ def test_cli_quick_test_context_sandbox_gates_can_start_and_preserves_default(mo
     )
     monkeypatch.setattr(
         "fsq_agent.application.doctor.check_provider_readiness",
-        lambda _settings: ProviderReadiness(ready=True, session_status="session_available", code="provider_session_available", message="ready", action=""),
+        lambda _settings: ProviderReadiness(ready=True, code="provider_configured", message="ready", action=""),
     )
     monkeypatch.setattr("fsq_agent.application.doctor.check_case_suggestion_readiness", lambda _settings: (True, "ready", ""))
 
@@ -2153,7 +2152,6 @@ def test_wsb_explore_stages_isolated_knowledge_and_strict_replay_skips_it(tmp_pa
 
 def test_guest_provider_snapshot_syncs_gh_cli_and_stamps_only_guest_copy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from fsq_agent.adapters.cli._windows_sandbox import _prepare_guest_user_config_snapshot
-    from fsq_agent.application import ProviderStatusResult
     from fsq_agent.config import activate_github_copilot_provider
 
     host_root = tmp_path / "host_fsq"
@@ -2161,21 +2159,27 @@ def test_guest_provider_snapshot_syncs_gh_cli_and_stamps_only_guest_copy(monkeyp
         model="gpt-6.2-sol",
         github_token={"access_token": "gho_old", "auth_source": "gh_cli"},
         provider_token={"token": "gho_old", "plan": "enterprise", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
+        auth_mode="gh_cli",
         user_config_root=host_root,
     )
 
     fresh_val = f"gho_{'fresh'}"
 
-    def fake_provider_status(*, user_config_root: Path | None = None) -> ProviderStatusResult:
+    class _FakeSession:
+        def close_sync(self) -> None:
+            return None
+
+    def fake_refresh(settings):
         activate_github_copilot_provider(
             model="gpt-5.4",
             github_token={"access_token": fresh_val, "auth_source": "gh_cli"},
             provider_token={"token": fresh_val, "plan": "individual", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
-            user_config_root=user_config_root,
+            auth_mode="gh_cli",
+            user_config_root=settings.agent_runtime.user_config_root,
         )
-        return ProviderStatusResult(status="ready", configured=True, provider="github_copilot", model="gpt-5.4", authenticated=True, session_status="session_available", message="Ready.")
+        return _FakeSession()
 
-    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.provider_status", fake_provider_status)
+    monkeypatch.setattr("fsq_agent.adapters.cli._windows_sandbox.refresh_model_provider_session", fake_refresh)
     snapshot = tmp_path / "snapshot"
     _prepare_guest_user_config_snapshot(host_user_root=host_root, snapshot_dir=snapshot, require_provider=True)
 
@@ -2189,27 +2193,21 @@ def test_guest_provider_snapshot_syncs_gh_cli_and_stamps_only_guest_copy(monkeyp
 
 def test_guest_provider_snapshot_handles_unavailable_gh_cli_by_requirement(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from fsq_agent.adapters.cli._windows_sandbox import _prepare_guest_user_config_snapshot
-    from fsq_agent.application import ProviderStatusResult
     from fsq_agent.config import activate_github_copilot_provider
+    from fsq_agent.models import ConfigurationError
 
     host_root = tmp_path / "host_fsq"
     activate_github_copilot_provider(
         model="gpt-5.4",
         github_token={"access_token": "gho_stale", "auth_source": "gh_cli"},
         provider_token={"token": "gho_stale", "plan": "enterprise", "auth_mode": "direct_bearer", "auth_source": "gh_cli"},
+        auth_mode="gh_cli",
         user_config_root=host_root,
     )
     monkeypatch.setattr(
-        "fsq_agent.adapters.cli._windows_sandbox.provider_status",
-        lambda *, user_config_root=None: ProviderStatusResult(
-            status="unavailable",
-            configured=True,
-            provider="github_copilot",
-            model="gpt-5.4",
-            authenticated=False,
-            session_status="sign_in_required",
-            message="GitHub CLI authentication is required.",
-            action="Run 'gh auth login --web --git-protocol https'.",
+        "fsq_agent.adapters.cli._windows_sandbox.refresh_model_provider_session",
+        lambda _settings: (_ for _ in ()).throw(
+            ConfigurationError("GitHub CLI authentication is required.", context={"provider": "github_copilot", "auth_source": "gh_cli", "reason": "authentication"})
         ),
     )
 
@@ -2220,3 +2218,63 @@ def test_guest_provider_snapshot_handles_unavailable_gh_cli_by_requirement(monke
     snap_strict = tmp_path / "snap_strict"
     _prepare_guest_user_config_snapshot(host_user_root=host_root, snapshot_dir=snap_strict, require_provider=False)
     assert not (snap_strict / "auth" / "github-copilot-provider-token.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["case_create", "case_test"])
+def test_execute_in_windows_sandbox_rejects_azure_credential_mode_before_wsb_io(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    kind: str,
+) -> None:
+    from fsq_agent.adapters.cli import _windows_sandbox as wsb_mod
+    from fsq_agent.application import ApplicationErrorCode
+    from fsq_agent.config import save_azure_openai_provider
+
+    host_root = tmp_path / "host_fsq"
+    save_azure_openai_provider(
+        base_url="https://example.openai.azure.com",
+        model="cred-deploy",
+        auth_mode="credential",
+        user_config_root=host_root,
+    )
+    monkeypatch.setattr(wsb_mod, "_require_wsb_executable", lambda: pytest.fail("Must reject Azure credential mode before locating WSB executable"))
+    monkeypatch.setattr(wsb_mod, "slot_lock", lambda: pytest.fail("Must reject Azure credential mode before acquiring WSB slot lock"))
+    monkeypatch.setattr(wsb_mod, "_prepare_guest_user_config_snapshot", lambda **_kwargs: pytest.fail("Must reject Azure credential mode before staging snapshot"))
+
+    spec = SandboxCommandSpec(
+        kind=kind,
+        current_directory=tmp_path,
+        output_format="json",
+        non_interactive=True,
+        goal="Verify heading" if kind == "case_create" else None,
+        case_paths=(tmp_path / "sample.fsq.yaml",) if kind == "case_test" else (),
+        user_config_root=host_root,
+    )
+    with pytest.raises(ApplicationError) as exc_info:
+        execute_in_windows_sandbox(spec)
+
+    assert exc_info.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+    assert exc_info.value.details == {"provider": "azure_openai", "auth_mode": "credential", "sandbox": "wsb"}
+    assert "Windows Sandbox" in exc_info.value.message
+
+
+@pytest.mark.parametrize("require_provider", [True, False])
+def test_guest_provider_snapshot_rejects_azure_credential_mode_for_explore_and_strict(tmp_path: Path, require_provider: bool) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import _prepare_guest_user_config_snapshot
+    from fsq_agent.application import ApplicationErrorCode
+    from fsq_agent.config import save_azure_openai_provider
+
+    host_root = tmp_path / "host_fsq"
+    save_azure_openai_provider(
+        base_url="https://example.openai.azure.com",
+        model="cred-deploy",
+        auth_mode="credential",
+        user_config_root=host_root,
+    )
+
+    with pytest.raises(ApplicationError) as exc_info:
+        _prepare_guest_user_config_snapshot(host_user_root=host_root, snapshot_dir=tmp_path / "snap", require_provider=require_provider)
+
+    assert exc_info.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
+    assert exc_info.value.details == {"provider": "azure_openai", "auth_mode": "credential", "sandbox": "wsb"}
+    assert "Windows Sandbox" in exc_info.value.message

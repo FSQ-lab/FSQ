@@ -438,8 +438,11 @@ class DefaultCodingAgentRuntime:
                         message="Building AgentTools and platform tools for the agent runtime.",
                     ),
                 )
+                get_decision_model = getattr(provider_session, "get_decision_model", None)
                 decision_model = (
-                    await asyncio.to_thread(provider_session.get_decision_model) if self.settings.harness.platform == "windows" and self.settings.agent_runtime.decision_control_selection else None
+                    await asyncio.to_thread(get_decision_model)
+                    if callable(get_decision_model) and self.settings.harness.platform == "windows" and self.settings.agent_runtime.decision_control_selection
+                    else None
                 )
 
                 async def _emit_decision_event(metrics: dict[str, Any]) -> None:
@@ -518,11 +521,12 @@ class DefaultCodingAgentRuntime:
                 if decision_subgoal_enabled:
                     runtime_policy.append(
                         "Windows decision subgoal execution (run_ui_subgoal) is active: after launch_app, batch "
-                        "consecutive UI interactions (clicking buttons/menus/tabs, typing literal text, pressing keys, scrolling) "
-                        "into a single run_ui_subgoal(subgoal, text_inputs, keys, max_steps) call instead of taking step-by-step "
-                        "ui_snapshot turns. run_ui_subgoal records deterministic actions and returns the latest full ui_snapshot XML "
-                        "so you can immediately run assert_state/assert_visible/assert_elements_order or recover if blocked/stalled. "
-                        "Use direct single-step tools for assertions, runtimeSecret entry, relative anchor/drag gestures, or recovery."
+                        ">=2 consecutive UI interactions (clicking buttons/menus/tabs, typing literal text, pressing keys, waiting) "
+                        "into one run_ui_subgoal(steps=[...], capture_final_snapshot=false) call instead of spending multiple "
+                        "ui_snapshot turns. Leave capture_final_snapshot false by default unless you immediately need fresh XML "
+                        "for assertions (set capture_final_snapshot=true only when you need the post-action ui_snapshot; early "
+                        "blocked/stalled/time_budget_exceeded exits already include ui_snapshot). Use direct single-step tools "
+                        "for 1-step actions, assertions, runtimeSecret entry, relative anchor/drag gestures, or recovery."
                     )
                 request = self._build_request(
                     name=self.settings.agent.name,

@@ -526,6 +526,7 @@ class AgentRuntimeSettings(BaseModel):
     reasoning_effort: Literal["low", "mid", "high"] = "mid"
     tracing_enabled: bool = True
     verification_enabled: bool = True
+    decision_control_selection: bool = True
     prompt: AgentPromptConfig = Field(default_factory=AgentPromptConfig)
     _base_url: str = PrivateAttr(default="")
     _model: str = PrivateAttr(default="")

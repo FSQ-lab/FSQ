@@ -71,6 +71,7 @@ class HarnessToolAdapter:
         self.harness = harness
         self.run_id = run_id
         self._capability_registry = build_capability_registry(platform=platform)
+        self._platform = platform
         self._dispatch = _DispatchTrackingHarness(harness)
         self.runner = StepRunner(
             harness=self._dispatch,
@@ -166,6 +167,33 @@ class HarnessToolAdapter:
             self._capture_retry = None
         result = self.runner.run_step(run_id=run_id, step=step)
         return result, self.runner.last_capability_execution_result
+
+    def dispatch_capability_step(self, capability_name: str, params: dict[str, Any]) -> tuple[ExecutableStep, RunnerStepResult]:
+        schema = next((s for s in self.schemas if self._capability_name(s) == capability_name), None)
+        if schema is None:
+            raise ValueError(f"Unsupported capability for current harness: {capability_name}")
+        self._validate_arguments(schema, params)
+        step = ExecutableStep(
+            step_id=f"agent-{schema.name}-{next(self._counter)}",
+            kind=self._step_kind(schema),
+            action_name=capability_name,
+            params=dict(params),
+            metadata={
+                "run_id": self.run_id,
+                "tool_origin": self._tool_origin(schema),
+                "tool_name": schema.name,
+                "capability_name": capability_name,
+                "executor_kind": schema.metadata.get("executor_kind"),
+                "replay": schema.metadata.get("replay"),
+                "platform": schema.platform,
+                "driver_method": schema.driver_method,
+                "fsq_action_name": schema.fsq_action_name,
+                "authored_action_name": schema.fsq_action_name,
+                "schema_metadata": schema.metadata,
+            },
+        )
+        result, _ = self.run_step_with_capability_result(self.run_id, step)
+        return step, result
 
     def _discover_schemas(self) -> list[HarnessFunctionSchema]:
         try:

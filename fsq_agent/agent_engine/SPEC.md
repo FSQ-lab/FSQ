@@ -23,6 +23,7 @@ Public exports from `__init__.py`:
 - `create_google_gemini_model_provider`: creates a Gemini Developer API provider from explicit endpoint and credential values without inference, authentication, or environment-based backend selection.
 - `create_agent_engine`: creates the OpenAI-compatible private local engine through the public protocol.
 - `create_agent_engine_for_model(model: Model) -> AgentEngine`: selects an engine compatible with a borrowed private model without inference or ownership transfer. Unsupported external models fail with `incompatible_model`; factory selection does not duplicate the shared continuation loop.
+- `DecisionModel`, `NoulQuestion`, `ChoiceQuestion`, `DecisionRequest`, `DecisionResult`, `DecisionUsage`, and `create_systemone_decision_model`: neutral typed-decision contracts and factory for non-generative `POST /v1/systemone` inference over explicit endpoint, bearer credential, optional request headers, and bounded timeout (default `10.0` seconds). `DecisionModel.decide(request)` validates question inputs before transport, returns typed boolean probabilities (`noul`) and choice selections (`choice`, `confidence`, `probabilities`) plus available token usage, maps timeout, HTTP 401/429/5xx, transport, and malformed-response failures to safe `EngineError` categories, and supports idempotent `async aclose()`.
 - `JsonValue`, `TextContent`, `ImageContent`, `Message`, `ModelRequest`, `ModelResult`, and `TokenUsage`: neutral input/output values. `TokenUsage` carries request, input, output, and total counts plus available cached-input and reasoning-token counts without vendor objects. Images contain bytes and MIME type; the engine does not read image files.
 - `ReasoningEffort`: neutral type representing exactly `low`, `mid`, and `high`, without native vendor enums or SDK objects.
 - `ResponsesCompatibilityProfile`: typed Responses request profile representing exactly `openai` or `kimi`; the public Responses factory defaults to `openai`, and callers select `kimi` explicitly for Kimi request projection.
@@ -86,6 +87,7 @@ Version branches have no upper version bound and reuse their mapping for later m
 - `_schema.py`: private strict-schema normalization for tools and output contracts.
 - `_google_gemini_schema.py`: private lossless conversion and validation of Google-supported tool and output schemas.
 - `_tracing.py`: required trace/span collection, safe compatible export, and exporter resource lifecycle.
+- `_systemone_backend.py`: private HTTPX-backed `POST /v1/systemone` decision client, request/response conversion, safe error classification, and lifecycle cleanup.
 
 ## Python Architecture
 

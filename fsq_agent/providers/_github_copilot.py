@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
@@ -42,6 +43,9 @@ COPILOT_AUTH_TIMEOUT_SECONDS = 20.0
 _GH_CLI_TIMEOUT_SECONDS = 5.0
 _COPILOT_REFRESH_RETRY_DELAYS = (1.0, 2.0, 4.0)
 _GPT_VERSION_RE = re.compile(r"^gpt-(\d+)(?:\.(\d+))?(?=-|$)", flags=re.IGNORECASE)
+SYSTEMONE_DECISION_MODEL_ID = "microsoft-decision-1-1"
+_SYSTEMONE_ENDPOINT = "/v1/systemone"
+_DECISION_MODEL_SUPPORT_CACHE: dict[tuple[str, str], bool] = {}
 
 COPILOT_BASE_URLS: dict[str, str] = {
     "individual": "https://api.githubcopilot.com",
@@ -549,6 +553,15 @@ def _client_config_from_cached_provider_token(
         metadata["auth_source"] = "gh_cli"
         if _is_sandbox_snapshot(settings.agent_runtime.provider_token):
             metadata["sandbox_snapshot"] = True
+    cached_decision = is_github_copilot_decision_model_available(
+        COPILOT_BASE_URLS[provider_token.plan],
+        provider_token.token,
+        probe=False,
+    )
+    if cached_decision is True:
+        metadata["decision_model"] = SYSTEMONE_DECISION_MODEL_ID
+    elif cached_decision is False:
+        metadata["decision_model"] = None
     return ProviderClientConfig(
         provider="github_copilot",
         model=model,
@@ -812,13 +825,17 @@ def _fetch_copilot_models(plan: str, bearer_token: str) -> tuple[tuple[GitHubCop
         )
     models: list[tuple[GitHubCopilotModel, bool]] = []
     seen: set[str] = set()
+    has_systemone_decision = False
     for candidate in data["data"]:
+        if _is_systemone_decision_model(candidate):
+            has_systemone_decision = True
         model = _parse_github_copilot_model(candidate)
         if model is None or model.id.casefold() in seen:
             continue
         seen.add(model.id.casefold())
         is_preview = isinstance(candidate, dict) and candidate.get("preview") is True
         models.append((model, is_preview))
+    _record_decision_model_support(COPILOT_BASE_URLS[plan], bearer_token, has_systemone_decision)
     return tuple(models)
 
 
@@ -1028,6 +1045,55 @@ def _parse_github_copilot_model(candidate: object) -> GitHubCopilotModel | None:
         if not isinstance(capability_type, str) or capability_type.casefold() != "chat":
             return None
     return GitHubCopilotModel(id=model_id, name=name)
+
+
+def _token_cache_key(bearer_token: str) -> str:
+    return hashlib.sha256(bearer_token.encode("utf-8")).hexdigest()
+
+
+def _record_decision_model_support(base_url: str, bearer_token: str, available: bool) -> None:
+    _DECISION_MODEL_SUPPORT_CACHE[(base_url.rstrip("/"), _token_cache_key(bearer_token))] = available
+
+
+def _is_systemone_decision_model(candidate: object) -> bool:
+    if not isinstance(candidate, dict):
+        return False
+    model_id = candidate.get("id")
+    if not isinstance(model_id, str) or model_id.strip().casefold() != SYSTEMONE_DECISION_MODEL_ID:
+        return False
+    capabilities = candidate.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return False
+    capability_type = capabilities.get("type")
+    if not isinstance(capability_type, str) or capability_type.casefold() != "decisions":
+        return False
+    supported_endpoints = candidate.get("supported_endpoints")
+    if not isinstance(supported_endpoints, list):
+        return False
+    return any(isinstance(endpoint, str) and endpoint.strip().casefold() == _SYSTEMONE_ENDPOINT for endpoint in supported_endpoints)
+
+
+def is_github_copilot_decision_model_available(base_url: str, bearer_token: str, *, probe: bool = False) -> bool | None:
+    normalized_url = base_url.rstrip("/")
+    key = (normalized_url, _token_cache_key(bearer_token))
+    cached = _DECISION_MODEL_SUPPORT_CACHE.get(key)
+    if cached is not None or not probe:
+        return cached
+    try:
+        response = httpx.get(
+            f"{normalized_url}/models",
+            headers={"authorization": f"Bearer {bearer_token}", **COPILOT_MODEL_HEADERS},
+            timeout=_GH_CLI_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        data = response.json()
+    except Exception:  # noqa: BLE001 - non-intrusive probe must never fail or block chat sessions.
+        _DECISION_MODEL_SUPPORT_CACHE[key] = False
+        return False
+    items = data.get("data") if isinstance(data, dict) else None
+    available = isinstance(items, list) and any(_is_systemone_decision_model(candidate) for candidate in items)
+    _DECISION_MODEL_SUPPORT_CACHE[key] = available
+    return available
 
 
 def _get_copilot_token(github_token: str) -> CopilotToken:

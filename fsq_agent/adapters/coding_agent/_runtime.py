@@ -438,10 +438,47 @@ class DefaultCodingAgentRuntime:
                         message="Building AgentTools and platform tools for the agent runtime.",
                     ),
                 )
+                get_decision_model = getattr(provider_session, "get_decision_model", None)
+                decision_model = (
+                    await asyncio.to_thread(get_decision_model)
+                    if callable(get_decision_model) and self.settings.harness.platform == "windows" and self.settings.agent_runtime.decision_control_selection
+                    else None
+                )
+
+                async def _emit_decision_event(metrics: dict[str, Any]) -> None:
+                    await self._emit(
+                        event_sink,
+                        RunEvent(
+                            run_id=run_id,
+                            task_id=task.id,
+                            type="planning_update",
+                            title="Decision subgoal step",
+                            message=f"Decision subgoal {metrics.get('operation') or 'step'} {metrics.get('reason', 'unknown')}.",
+                            duration_ms=metrics.get("decision_latency_ms") if isinstance(metrics.get("decision_latency_ms"), int) else None,
+                            payload=metrics,
+                        ),
+                    )
+
+                from fsq_agent.adapters.coding_agent._decision_subgoal import (
+                    DECISION_SUBGOAL_TOOL_NAME,
+                    build_decision_subgoal_tool,
+                    supports_decision_subgoal,
+                )
+
+                decision_subgoal_enabled = supports_decision_subgoal(
+                    harness,
+                    platform=self.settings.harness.platform,
+                    enabled=self.settings.agent_runtime.decision_control_selection,
+                    decision_model=decision_model,
+                )
+                reserved_names = {*self._agent_tool_names, *_RUNTIME_TOOL_NAMES}
+                if decision_subgoal_enabled:
+                    reserved_names.add(DECISION_SUBGOAL_TOOL_NAME)
+                    self._agent_tool_names = {*self._agent_tool_names, DECISION_SUBGOAL_TOOL_NAME}
                 harness_adapter = HarnessToolAdapter(
                     harness,
                     run_id=run_id,
-                    reserved_tool_names={*self._agent_tool_names, *_RUNTIME_TOOL_NAMES},
+                    reserved_tool_names=reserved_names,
                     post_action_delay_seconds=self.settings.execution.post_action_delay_seconds,
                     runtime_secret_store=self._runtime_secret_store(),
                     platform=self.settings.harness.platform,
@@ -457,6 +494,15 @@ class DefaultCodingAgentRuntime:
                     event_sink=None,
                     runner_invoker=harness_adapter.run_step_with_capability_result,
                 )
+                if decision_subgoal_enabled and decision_model is not None:
+                    agent_tools.append(
+                        build_decision_subgoal_tool(
+                            harness_adapter=harness_adapter,
+                            decision_model=decision_model,
+                            cancellation_check=cancellation_check,
+                            on_decision_event=_emit_decision_event,
+                        )
+                    )
                 harness_tools = harness_adapter.build_tools()
                 await self._emit(
                     event_sink,
@@ -472,6 +518,16 @@ class DefaultCodingAgentRuntime:
                 runtime_policy = [f"Effective max_turns: {self.settings.agent_runtime.max_turns}"]
                 eligible_tools = ", ".join(harness_adapter.eligible_scoped_visual_tools()) or "none"
                 runtime_policy.append(f"Scoped AI visual tools available and host-confirmed eligible for this Run: {eligible_tools}.")
+                if decision_subgoal_enabled:
+                    runtime_policy.append(
+                        "Windows decision subgoal execution (run_ui_subgoal) is active: after launch_app, batch "
+                        ">=2 consecutive UI interactions (clicking buttons/menus/tabs, typing literal text, pressing keys, waiting) "
+                        "into one run_ui_subgoal(steps=[...], capture_final_snapshot=false) call instead of spending multiple "
+                        "ui_snapshot turns. Leave capture_final_snapshot false by default unless you immediately need fresh XML "
+                        "for assertions (set capture_final_snapshot=true only when you need the post-action ui_snapshot; early "
+                        "blocked/stalled/time_budget_exceeded exits already include ui_snapshot). Use direct single-step tools "
+                        "for 1-step actions, assertions, runtimeSecret entry, relative anchor/drag gestures, or recovery."
+                    )
                 request = self._build_request(
                     name=self.settings.agent.name,
                     instructions=self._build_instructions(knowledge, skills),

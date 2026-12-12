@@ -526,7 +526,9 @@ class DefaultCodingAgentRuntime:
                         "ui_snapshot turns. Leave capture_final_snapshot false by default unless you immediately need fresh XML "
                         "for assertions (set capture_final_snapshot=true only when you need the post-action ui_snapshot; early "
                         "blocked/stalled/time_budget_exceeded exits already include ui_snapshot). Use direct single-step tools "
-                        "for 1-step actions, assertions, runtimeSecret entry, relative anchor/drag gestures, or recovery."
+                        "for 1-step actions, assertions, runtimeSecret entry, relative anchor/drag gestures, or recovery. "
+                        "If run_ui_subgoal returns low_confidence, decision_budget_exceeded, or targets visual color swatches/unlabeled grids, "
+                        "inspect ui_snapshot/screenshot and continue with direct tools instead of retrying run_ui_subgoal."
                     )
                 request = self._build_request(
                     name=self.settings.agent.name,

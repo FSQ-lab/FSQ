@@ -32,8 +32,11 @@ WALL_CLOCK_BUDGET_SECONDS = 60.0
 SNAPSHOT_RETRY_DELAY_SECONDS = 0.3
 SCROLL_WHEEL_DIST = 5
 DEFAULT_WAIT_MS = 500
+MENU_SETTLE_WAIT_MS = 350
 MIN_WAIT_MS = 50
 MAX_WAIT_MS = 5000
+MAX_DECISION_CALLS_PER_SUBGOAL = 6
+_POPUP_CONTROL_TYPES = frozenset({"MenuItem", "ListItem", "TreeItem"})
 _VALID_STEP_ACTIONS = frozenset({"click", "type_text", "press_key", "wait"})
 
 
@@ -157,6 +160,7 @@ def build_decision_subgoal_tool(
         steps_executed: list[dict[str, Any]] = []
         recent_actions: list[dict[str, Any]] = []
         decision_calls = 0
+        last_action_name: str | None = None
         decision_input_tokens = 0
         decision_latency_ms_total = 0
         model_name = decision_model.model_name
@@ -227,6 +231,7 @@ def build_decision_subgoal_tool(
                 }
                 steps_executed.append(step_record)
                 recent_actions.append({"step": len(steps_executed), "op": "PRESS_KEY", "target": key_chord, "status": step_record["status"]})
+                last_action_name = "press_key"
                 if not ok:
                     latest = await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds)
                     return _done(
@@ -251,6 +256,7 @@ def build_decision_subgoal_tool(
                 }
                 steps_executed.append(step_record)
                 recent_actions.append({"step": len(steps_executed), "op": "WAIT", "target": f"{duration_ms}ms", "status": step_record["status"]})
+                last_action_name = "wait_ms"
                 if not ok:
                     latest = await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds)
                     return _done(
@@ -278,6 +284,18 @@ def build_decision_subgoal_tool(
                         failed_step_index=step_idx,
                         xml=latest,
                         hint=f"Wall-clock budget ({wall_clock_budget_seconds:.0f}s) exceeded at step {step_idx}. Inspect ui_snapshot and continue.",
+                    )
+                if decision_calls >= MAX_DECISION_CALLS_PER_SUBGOAL:
+                    latest = current_xml if current_xml is not None else await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds)
+                    return _done(
+                        "blocked",
+                        "decision_budget_exceeded",
+                        failed_step_index=step_idx,
+                        xml=latest,
+                        hint=(
+                            f"Decision call budget ({MAX_DECISION_CALLS_PER_SUBGOAL}) reached at step {step_idx} ('{step_goal}'). "
+                            "Hand off to the main model: inspect ui_snapshot/screenshot and continue with direct tools."
+                        ),
                     )
                 if current_xml is None:
                     current_xml = await _peek_or_capture_snapshot(harness, snapshot_retry_delay_seconds)
@@ -462,6 +480,7 @@ def build_decision_subgoal_tool(
                     }
                     steps_executed.append(step_record)
                     recent_actions.append({"step": len(steps_executed), "op": "WAIT", "target": f"{DEFAULT_WAIT_MS}ms", "status": step_record["status"]})
+                    last_action_name = "wait_ms"
                     await _emit(
                         {
                             "decision_model": model_name,
@@ -501,6 +520,7 @@ def build_decision_subgoal_tool(
                     }
                     steps_executed.append(step_record)
                     recent_actions.append({"step": len(steps_executed), "op": chosen_action, "target": f"scroll {wheel_dist}", "status": step_record["status"]})
+                    last_action_name = "scroll_on"
                     await _emit(
                         {
                             "decision_model": model_name,
@@ -600,6 +620,18 @@ def build_decision_subgoal_tool(
                     action_name = "click_on"
                     action_params: dict[str, Any] = {"locator": compiled_locator}
                     target_desc = cand.description
+                    if last_action_name == "click_on" and cand.control_type in _POPUP_CONTROL_TYPES:
+                        settle_ok, _ = _dispatch("wait_ms", {"duration_ms": MENU_SETTLE_WAIT_MS})
+                        settle_rec = {
+                            "step_index": step_idx,
+                            "operation": "WAIT",
+                            "action_name": "wait_ms",
+                            "target": f"settle {MENU_SETTLE_WAIT_MS}ms before {cand.control_type}",
+                            "status": "passed" if settle_ok else "failed",
+                        }
+                        steps_executed.append(settle_rec)
+                        recent_actions.append({"step": len(steps_executed), "op": "WAIT", "target": f"{MENU_SETTLE_WAIT_MS}ms", "status": settle_rec["status"]})
+                        last_action_name = "wait_ms"
                 else:
                     action_name = "type_text"
                     action_params = {"locator": compiled_locator, "text": step_spec["text"], "clear": True}
@@ -616,6 +648,7 @@ def build_decision_subgoal_tool(
                 }
                 steps_executed.append(step_record)
                 recent_actions.append({"step": len(steps_executed), "op": op_label, "target": target_desc, "status": step_record["status"]})
+                last_action_name = action_name
                 await _emit(
                     {
                         "decision_model": model_name,

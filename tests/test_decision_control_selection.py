@@ -380,7 +380,7 @@ def test_extract_candidates_filters_unnamed_containers_and_enforces_limit() -> N
     assert "Button" in retained_types
     # Preserved idx still compiles cleanly against the full XML tree.
     btn = next(c for c in pruned.candidates if c.title == "Profiles")
-    assert compile_stable_locator(big_xml, btn.idx) == {"control_type": "Button", "automation_id": "profilesBtn"}
+    assert compile_stable_locator(big_xml, btn.idx) == {"control_type": "Button", "automation_id": "profilesBtn", "title": "Profiles"}
 
     # Hard ceiling (> 2 * max_candidates high-priority interactive controls) still reports too_many_candidates.
     huge_interactive_xml = '<Window title="Dense">' + "".join(f'<Button title="Btn {i}" automation_id="b{i}" />' for i in range(9)) + "</Window>"
@@ -396,7 +396,7 @@ def test_compile_stable_locator_priorities_and_uniqueness() -> None:
     # Priority 1: stable automation_id + control_type
     addr_idx = next(idx for desc, idx in by_desc.items() if "Address and search bar" in desc)
     addr_loc = compile_stable_locator(_SAMPLE_XML, addr_idx)
-    assert addr_loc == {"control_type": "Edit", "automation_id": "view_1017"}
+    assert addr_loc == {"control_type": "Edit", "automation_id": "view_1017", "title": "Address and search bar"}
     WindowsLocator.model_validate(addr_loc)
 
     # Priority 2: skips transient UUID automation_id and falls back to title + control_type
@@ -971,7 +971,7 @@ def test_windows_harness_decision_snapshot_cache_and_invalidation() -> None:
     extracted = harness.extract_decision_candidates(xml)
     assert extracted.too_many_candidates is False
     save_idx = next(c.idx for c in extracted.candidates if c.title == "Save")
-    assert harness.compile_decision_locator(xml, save_idx) == {"control_type": "Button", "automation_id": "1"}
+    assert harness.compile_decision_locator(xml, save_idx) == {"control_type": "Button", "automation_id": "1", "title": "Save"}
 
 
 def test_compile_stable_locator_excludes_root_and_avoids_root_or_ambiguous_parent_constraints() -> None:
@@ -1085,4 +1085,90 @@ async def test_run_ui_subgoal_partial_progress_reports_failed_step_index() -> No
     assert res["reason"] == "low_confidence"
     assert res["failed_step_index"] == 1
     assert [s["action_name"] for s in res["steps_executed"]] == ["press_key"]
+    assert res["ui_snapshot"] == _SAMPLE_XML
+
+
+@pytest.mark.asyncio
+async def test_run_ui_subgoal_inserts_menu_settle_wait_between_click_and_menuitem() -> None:
+    menu_xml = (
+        '<Window title="Edge">'
+        '<Button title="Settings and more (Alt+F)" automation_id="view_1011" />'
+        '<MenuItem title="Settings" class_name="MenuItemView" />'
+        '</Window>'
+    )
+    ext = extract_candidates(menu_xml)
+    btn_idx = str(next(c.idx for c in ext.candidates if c.control_type == "Button"))
+    item_idx = str(next(c.idx for c in ext.candidates if c.control_type == "MenuItem"))
+    harness = _FakeWindowsHarness(xml_sequence=[menu_xml, menu_xml])
+    dm = _FakeDecisionModel(
+        [
+            DecisionResult(
+                noul_answers={},
+                choice_answers={"step_action": "EXECUTE", "click_target": btn_idx},
+                choice_confidences={"step_action": 0.99, "click_target": 0.99},
+                choice_probabilities={},
+            ),
+            DecisionResult(
+                noul_answers={},
+                choice_answers={"step_action": "EXECUTE", "click_target": item_idx},
+                choice_confidences={"step_action": 0.98, "click_target": 0.99},
+                choice_probabilities={},
+            ),
+        ]
+    )
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-menu", platform="windows"), decision_model=dm)
+    res = json.loads(
+        await tool.invoke(
+            ToolCall(
+                name=DECISION_SUBGOAL_TOOL_NAME,
+                arguments={
+                    "steps": [
+                        {"action": "click", "goal": "Click Settings and more"},
+                        {"action": "click", "goal": "Click Settings"},
+                    ]
+                },
+                call_id="c-menu",
+            )
+        )
+    )
+    assert res["status"] == "done"
+    assert [s.action_name for s in harness.invoked_steps] == ["click_on", "wait_ms", "click_on"]
+    assert harness.invoked_steps[0].params["locator"] == {
+        "control_type": "Button",
+        "automation_id": "view_1011",
+        "title": "Settings and more (Alt+F)",
+    }
+    assert harness.invoked_steps[1].params["duration_ms"] == 350
+
+
+@pytest.mark.asyncio
+async def test_run_ui_subgoal_enforces_decision_call_budget_cap() -> None:
+    ext = extract_candidates(_SAMPLE_XML)
+    save_idx = str(next(c.idx for c in ext.candidates if c.title == "Save"))
+    harness = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML] * 10)
+    dm = _FakeDecisionModel(
+        [
+            DecisionResult(
+                noul_answers={},
+                choice_answers={"step_action": "EXECUTE", "click_target": save_idx},
+                choice_confidences={"step_action": 0.95, "click_target": 0.95},
+                choice_probabilities={},
+            )
+            for _ in range(8)
+        ]
+    )
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-cap", platform="windows"), decision_model=dm)
+    res = json.loads(
+        await tool.invoke(
+            ToolCall(
+                name=DECISION_SUBGOAL_TOOL_NAME,
+                arguments={"steps": [{"action": "click", "goal": f"Click Save {i}"} for i in range(8)]},
+                call_id="c-cap",
+            )
+        )
+    )
+    assert res["status"] == "blocked"
+    assert res["reason"] == "decision_budget_exceeded"
+    assert res["failed_step_index"] == 6
+    assert len(res["steps_executed"]) == 6
     assert res["ui_snapshot"] == _SAMPLE_XML

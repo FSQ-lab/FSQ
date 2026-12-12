@@ -2006,9 +2006,12 @@ def test_wsb_client_window_sizing_clamps_to_work_area_and_minimizes_without_acti
             calls.append(("SetForegroundWindow", (hwnd,)))
             return 1
 
-        def ShowWindow(self, hwnd: int, cmd: int) -> int:
-            calls.append(("ShowWindow", (hwnd, cmd)))
+        def ShowWindowAsync(self, hwnd: int, cmd: int) -> int:
+            calls.append(("ShowWindowAsync", (hwnd, cmd)))
             return 1
+
+        def IsHungAppWindow(self, _hwnd: int) -> int:
+            return 0
 
     fake_windll = SimpleNamespace(user32=_FakeUser32())
     monkeypatch.setattr(wsb_mod.os, "name", "nt")
@@ -2021,10 +2024,62 @@ def test_wsb_client_window_sizing_clamps_to_work_area_and_minimizes_without_acti
     wsb_mod._minimize_sandbox_client_window()
 
     assert calls == [
-        ("SetWindowPos", (777, wsb_mod._HWND_BOTTOM, 10, 20, 1366, 768, wsb_mod._SWP_NOACTIVATE)),
+        ("SetWindowPos", (777, wsb_mod._HWND_BOTTOM, 10, 20, 1366, 768, wsb_mod._SWP_NOACTIVATE | wsb_mod._SWP_ASYNCWINDOWPOS)),
         ("SetForegroundWindow", (999,)),
-        ("ShowWindow", (777, wsb_mod._SW_SHOWMINNOACTIVE)),
+        ("ShowWindowAsync", (777, wsb_mod._SW_SHOWMINNOACTIVE)),
     ]
+
+
+def test_wsb_client_window_helpers_skip_hung_windows_and_preexisting_pids(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from fsq_agent.adapters.cli import _windows_sandbox as wsb_mod
+
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    class _HungAwareUser32:
+        def IsWindowVisible(self, _hwnd: int) -> int:
+            return 1
+
+        def GetWindowThreadProcessId(self, hwnd: int, pid_ptr: object) -> int:
+            pid_ptr._obj.value = {101: 1111, 202: 2222, 303: 3333}[hwnd]  # type: ignore[attr-defined]
+            return 1
+
+        def IsHungAppWindow(self, hwnd: int) -> int:
+            return 1 if hwnd == 101 else 0
+
+        def EnumWindows(self, callback: object, _lparam: int) -> int:
+            for hwnd in (101, 202, 303):
+                if not callback(hwnd, 0):  # type: ignore[operator]
+                    break
+            return 1
+
+        def SetWindowPos(self, *args: object) -> int:
+            calls.append(("SetWindowPos", args))
+            return 1
+
+        def SetForegroundWindow(self, hwnd: int) -> int:
+            calls.append(("SetForegroundWindow", (hwnd,)))
+            return 1
+
+        def ShowWindowAsync(self, hwnd: int, cmd: int) -> int:
+            calls.append(("ShowWindowAsync", (hwnd, cmd)))
+            return 1
+
+    monkeypatch.setattr(wsb_mod.os, "name", "nt")
+    monkeypatch.setattr(wsb_mod.ctypes, "windll", SimpleNamespace(user32=_HungAwareUser32()), raising=False)
+    monkeypatch.setattr(wsb_mod.ctypes, "WINFUNCTYPE", lambda *types: lambda fn: fn, raising=False)
+    monkeypatch.setattr(wsb_mod, "_find_sandbox_client_pids", lambda: {1111, 2222, 3333})
+
+    # Hung window (hwnd 101 / pid 1111) is skipped; responsive hwnd 202 is selected.
+    assert wsb_mod._find_sandbox_client_hwnd() == 202
+    # Pre-existing PIDs are excluded so a newly spawned client window is selected.
+    assert wsb_mod._find_sandbox_client_hwnd(exclude_pids={1111, 2222}) == 303
+    # Direct calls against a hung hwnd no-op without blocking Win32 calls.
+    wsb_mod._send_window_to_bottom_restore_foreground(101, 999)
+    monkeypatch.setattr(wsb_mod, "_find_sandbox_client_hwnd", lambda: 101)
+    wsb_mod._minimize_sandbox_client_window()
+    assert calls == []
 
 
 def test_wsb_client_window_sizing_uses_default_1600x1000_on_large_display(monkeypatch: pytest.MonkeyPatch) -> None:

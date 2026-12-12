@@ -207,6 +207,7 @@ _OPTIONAL_VC_RUNTIME_DLLS = (
 _SANDBOX_CLIENT_PROCESS_NAMES = ("WindowsSandboxClient.exe", "WindowsSandboxRemoteSession.exe")
 _HWND_BOTTOM = 1
 _SWP_NOACTIVATE = 0x0010
+_SWP_ASYNCWINDOWPOS = 0x4000
 _SPI_GETWORKAREA = 0x0030
 _SW_SHOWMINNOACTIVE = 7
 _WSB_DEFAULT_WINDOW_WIDTH = 1600
@@ -2530,14 +2531,26 @@ def _sandbox_client_target_rect() -> tuple[int, int, int, int]:
     return 0, 0, _WSB_DEFAULT_WINDOW_WIDTH, _WSB_DEFAULT_WINDOW_HEIGHT
 
 
+def _is_hung_window(user32: object, hwnd: int) -> bool:
+    is_hung = getattr(user32, "IsHungAppWindow", None)
+    if not callable(is_hung):
+        return False
+    try:
+        return bool(is_hung(hwnd))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _send_window_to_bottom_restore_foreground(hwnd: int, saved_fg: int) -> None:
     if os.name != "nt" or not hwnd:
         return
     try:
         user32 = ctypes.windll.user32
+        if _is_hung_window(user32, hwnd):
+            return
         left, top, width, height = _sandbox_client_target_rect()
-        user32.SetWindowPos(hwnd, _HWND_BOTTOM, left, top, width, height, _SWP_NOACTIVATE)
-        if saved_fg and saved_fg != hwnd:
+        user32.SetWindowPos(hwnd, _HWND_BOTTOM, left, top, width, height, _SWP_NOACTIVATE | _SWP_ASYNCWINDOWPOS)
+        if saved_fg and saved_fg != hwnd and not _is_hung_window(user32, saved_fg):
             user32.SetForegroundWindow(saved_fg)
     except Exception:  # noqa: BLE001, S110
         pass
@@ -2549,15 +2562,24 @@ def _minimize_sandbox_client_window() -> None:
     try:
         hwnd = _find_sandbox_client_hwnd()
         if hwnd:
-            ctypes.windll.user32.ShowWindow(hwnd, _SW_SHOWMINNOACTIVE)
+            user32 = ctypes.windll.user32
+            if _is_hung_window(user32, hwnd):
+                return
+            show_async = getattr(user32, "ShowWindowAsync", None)
+            if callable(show_async):
+                show_async(hwnd, _SW_SHOWMINNOACTIVE)
+            else:
+                user32.ShowWindow(hwnd, _SW_SHOWMINNOACTIVE)
     except Exception:  # noqa: BLE001, S110
         pass
 
 
-def _find_sandbox_client_hwnd() -> int:
+def _find_sandbox_client_hwnd(*, exclude_pids: set[int] | None = None) -> int:
     if os.name != "nt":
         return 0
     target_pids = _find_sandbox_client_pids()
+    if exclude_pids:
+        target_pids = target_pids - exclude_pids
     if not target_pids:
         return 0
     found_hwnd = 0
@@ -2572,6 +2594,8 @@ def _find_sandbox_client_hwnd() -> int:
             pid = ctypes.c_ulong(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             if int(pid.value) in target_pids:
+                if _is_hung_window(user32, int(hwnd)):
+                    return True
                 found_hwnd = int(hwnd)
                 return False
             return True

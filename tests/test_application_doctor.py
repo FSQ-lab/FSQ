@@ -34,8 +34,7 @@ def _base(monkeypatch: pytest.MonkeyPatch) -> None:
         "fsq_agent.application.doctor.check_provider_readiness",
         lambda _settings: ProviderReadiness(
             ready=True,
-            session_status="session_available",
-            code="provider_session_available",
+            code="provider_configured",
             message="ready",
             action="",
         ),
@@ -65,8 +64,7 @@ def test_provider_failure_keeps_case_test_ready_and_ai_commands_unavailable(tmp_
         "fsq_agent.application.doctor.check_provider_readiness",
         lambda _settings: ProviderReadiness(
             ready=False,
-            session_status="temporarily_unavailable",
-            code="provider_temporarily_unavailable",
+            code="provider_invalid_configuration",
             message="Provider unavailable.",
             action="Configure Provider.",
         ),

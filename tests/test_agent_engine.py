@@ -2524,3 +2524,50 @@ async def test_engine_cancellation_waits_for_run_owned_tool_cleanup(monkeypatch:
         await asyncio.gather(execution, *tool_tasks, return_exceptions=True)
         await provider.aclose()
     assert client.is_closed
+
+
+async def test_model_provider_accepts_async_callable_credential_and_propagates_engine_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = importlib.import_module("fsq_agent.agent_engine._openai_backend")
+    seen_auth: list[str] = []
+    tokens = iter(["token-1", "token-2"])
+
+    async def get_token() -> str:
+        return next(tokens)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers["authorization"])
+        return httpx.Response(200, json=_response("ok"))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(backend, "AsyncOpenAI", partial(AsyncOpenAI, http_client=client, max_retries=0))
+    provider = create_model_provider(base_url="https://model.example.test/openai/v1/", api_key=get_token)
+    try:
+        model = provider.get_model("azure-deploy")
+        await model.complete(ModelRequest(input="first"))
+        await model.complete(ModelRequest(input="second"))
+        assert seen_auth == ["Bearer token-1", "Bearer token-2"]
+    finally:
+        await provider.aclose()
+    assert provider._api_key == ""
+    assert client.is_closed
+
+    async def failing_token() -> str:
+        raise EngineError("authentication", "Credential failed.")
+
+    client2 = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(backend, "AsyncOpenAI", partial(AsyncOpenAI, http_client=client2, max_retries=0))
+    failing_provider = create_model_provider(base_url="https://model.example.test/openai/v1/", api_key=failing_token)
+    try:
+        with pytest.raises(EngineError) as caught:
+            await failing_provider.get_model("azure-deploy").complete(ModelRequest(input="hi"))
+        assert caught.value.category == "authentication"
+        assert str(caught.value) == "Credential failed."
+    finally:
+        await failing_provider.aclose()
+
+
+@pytest.mark.parametrize("bad_key", [None, 123, "", "   "])
+def test_model_provider_rejects_invalid_credential_values(bad_key) -> None:
+    with pytest.raises(EngineError) as caught:
+        create_model_provider(base_url="https://model.example.test/v1/", api_key=bad_key)  # type: ignore[arg-type]
+    assert caught.value.category == "configuration"

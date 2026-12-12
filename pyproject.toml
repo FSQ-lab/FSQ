@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
  
 [project]
 name = "fsq-agent"
-version = "0.5.1"
+version = "0.5.2"
 description = "Goal-driven FSQ automated testing agent with a local agent engine, OpenAI-compatible model access, harness actions, local utilities, observation, and reporting."
 readme = "README.md"
 license = "MIT"
@@ -25,6 +25,7 @@ classifiers = [
 ]
 dependencies = [
     "openai==2.34.0",
+    "azure-identity==1.27.1",
     "google-genai==2.21.0",
     "httpx==0.28.1",
     "pydantic==2.14.1",

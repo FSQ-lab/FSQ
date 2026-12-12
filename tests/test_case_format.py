@@ -333,3 +333,92 @@ def test_public_metadata_diagnostics_include_source_path(value, operation):
     with pytest.raises(ConfigurationError) as caught:
         getattr(service, operation)(case)
     assert caught.value.context == {"path": str(path), "code": "case.value", "field_path": ["properties", "value"]}
+
+
+def test_case_hygiene_detects_all_five_warning_rules_without_mutating_case(tmp_path: Path) -> None:
+    from fsq_agent.case_dsl import check_case_hygiene
+
+    yaml_text = (
+        WINDOWS_HEADER
+        + "---\n"
+        + "- launchApp: {extra_args: ['--user-data-dir=C:\\\\Users\\\\Public\\\\fsq-edge-20261209-1745']}\n"
+        + "- clickOn: {target: 'Close accidental split screen', locator: {title: 'Close'}}\n"
+        + "- clickOn: {target: 'Split screen toggle', locator: {title: 'Split screen'}, anchor: {x: 0.967, y: 0.5}}\n"
+        + "- scrollOn: {locator: {title: 'Settings'}, wheel_dist: -3}\n"
+        + "- scrollOn: {locator: {title: 'Settings'}, wheel_dist: -3}\n"
+        + "- scrollOn: {locator: {title: 'Settings'}, wheel_dist: -3}\n"
+        + "- killApp: {}\n"
+        + "- launchApp: {}\n"
+    )
+    case = FsqCaseLoader().load_text(yaml_text, tmp_path / "detour.fsq.yaml")
+    commands_before = [dict(item) for item in case.commands]
+
+    warnings = check_case_hygiene(case)
+    assert case.commands == commands_before
+    codes = [warning.split(":", 1)[0] for warning in warnings]
+    assert codes == [
+        "case.hygiene.multiple_launches",
+        "case.hygiene.timestamped_arg",
+        "case.hygiene.recovery_target_hint",
+        "case.hygiene.precision_anchor",
+        "case.hygiene.excessive_scrolls",
+    ]
+
+
+def test_case_hygiene_clean_and_boundary_cases_emit_no_warnings(tmp_path: Path) -> None:
+    from fsq_agent.case_dsl import check_case_hygiene
+
+    yaml_text = (
+        WINDOWS_HEADER
+        + "---\n"
+        + "- launchApp: {extra_args: ['--user-data-dir=C:\\\\Users\\\\Public\\\\fsq-edge-profile']}\n"
+        + "- clickOn: {target: 'Settings menu', locator: {title: 'Settings'}, anchor: {x: 0.1, y: 0.9}}\n"
+        + "- scrollOn: {locator: {title: 'Settings'}, wheel_dist: -3}\n"
+        + "- scrollOn: {locator: {title: 'Settings'}, wheel_dist: -3}\n"
+        + "- scrollOn: {locator: {title: 'Settings'}, wheel_dist: 3}\n"
+        + "- scrollOn: {locator: {title: 'Settings'}, wheel_dist: 3}\n"
+    )
+    case = FsqCaseLoader().load_text(yaml_text, tmp_path / "clean.fsq.yaml")
+    assert check_case_hygiene(case) == []
+
+
+def test_cli_case_format_reports_non_blocking_hygiene_warnings_in_json_human_and_directory(tmp_path: Path) -> None:
+    case_dir = tmp_path / "windows"
+    case_dir.mkdir()
+    case_path = case_dir / "restart.fsq.yaml"
+    case_path.write_text(
+        WINDOWS_HEADER + "---\n" + "- launchApp: {extra_args: ['--user-data-dir=C:\\\\Users\\\\Public\\\\profile-20261209']}\n" + "- killApp: {}\n",
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    # Format first so canonical check exits 0 even with warnings.
+    written = runner.invoke(main, ["case", "format", str(case_path), "--write", "--json"])
+    assert written.exit_code == 0, written.output
+
+    checked_json = runner.invoke(main, ["case", "format", str(case_path), "--check", "--json"])
+    assert checked_json.exit_code == 0, checked_json.output
+    envelope = json.loads(checked_json.output)
+    assert envelope["result"]["valid"] is True
+    assert envelope["result"]["formatted"] is True
+    warning_codes = [w.split(":", 1)[0] for w in envelope["warnings"]]
+    assert "case.hygiene.multiple_launches" in warning_codes
+    assert "case.hygiene.timestamped_arg" in warning_codes
+    assert envelope["result"]["warnings"] == envelope["warnings"]
+
+    checked_human = runner.invoke(main, ["case", "format", str(case_path), "--check"])
+    assert checked_human.exit_code == 0, checked_human.output
+    assert "Warning: case.hygiene.multiple_launches:" in checked_human.output
+    assert "Warning: case.hygiene.timestamped_arg:" in checked_human.output
+
+    dir_checked = runner.invoke(main, ["case", "format", str(case_dir), "--check", "--json"])
+    assert dir_checked.exit_code == 0, dir_checked.output
+    dir_payload = json.loads(dir_checked.output)["result"]
+    assert any("case.hygiene.multiple_launches" in w for w in dir_payload["warnings"])
+    assert any("case.hygiene.timestamped_arg" in w for w in dir_payload["warnings"])
+
+
+def test_fsq_compatibility_exports_check_case_hygiene() -> None:
+    from fsq_agent.case_dsl import check_case_hygiene as canonical_fn
+    from fsq_agent.fsq import check_case_hygiene as compat_fn
+
+    assert compat_fn is canonical_fn

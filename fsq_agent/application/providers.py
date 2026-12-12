@@ -12,12 +12,6 @@ from fsq_agent.config import (
     Settings,
     load_user_provider_config,
     refresh_provider_settings,
-    save_azure_openai_provider,
-    save_deepseek_provider,
-    save_google_gemini_provider,
-    save_kimi_provider,
-    save_openai_provider,
-    update_github_copilot_model,
 )
 from fsq_agent.models import ConfigurationError
 from fsq_agent.providers import (
@@ -27,19 +21,9 @@ from fsq_agent.providers import (
     GoogleGeminiModel,
     KimiModel,
     OpenAIModel,
-    activate_github_copilot_authorization,
-    activate_github_copilot_from_gh_cli,
-    check_provider_readiness,
     complete_github_copilot_device_flow,
-    list_github_copilot_models,
+    get_provider,
     request_github_copilot_device_code,
-)
-from fsq_agent.providers import list_deepseek_models as _discover_deepseek_models
-from fsq_agent.providers import list_google_gemini_models as _discover_google_gemini_models
-from fsq_agent.providers import list_kimi_models as _discover_kimi_models
-from fsq_agent.providers import list_openai_models as _discover_openai_models
-from fsq_agent.providers import (
-    list_saved_github_copilot_models as _discover_saved_github_copilot_models,
 )
 
 _OPENAI_FAILURES = {
@@ -83,7 +67,7 @@ def _openai_error(reason: object) -> ApplicationError:
 
 def list_openai_models(*, api_key: str) -> tuple[OpenAIModel, ...]:
     try:
-        return _discover_openai_models(api_key=api_key)
+        return cast("tuple[OpenAIModel, ...]", get_provider("openai").discover_models(api_key=api_key))
     except ConfigurationError as error:
         raise _openai_error(error.context.get("reason") if error.context.get("provider") == "openai" else None) from None
     except Exception as error:
@@ -93,21 +77,15 @@ def list_openai_models(*, api_key: str) -> tuple[OpenAIModel, ...]:
 
 
 def configure_openai(*, model: str, api_key: str, user_config_root: str | Path | None = None) -> ProviderConfigurationResult:
-    if not isinstance(model, str) or not model.strip():
-        raise _openai_error("invalid_candidate")
-    normalized_model = model.strip()
-    models = list_openai_models(api_key=api_key)
-    if normalized_model not in {item.id for item in models}:
-        raise _openai_error("model_not_offered")
     try:
-        save_openai_provider(model=normalized_model, api_key=api_key, user_config_root=user_config_root)
+        saved = get_provider("openai").configure(model=model, api_key=api_key, user_config_root=user_config_root)
     except ConfigurationError as error:
         raise _openai_error(error.context.get("reason") if error.context.get("provider") == "openai" else None) from None
     except Exception as error:
         if isinstance(error, ApplicationError):
             raise
         raise _openai_error("internal") from None
-    return ProviderConfigurationResult(provider="openai", model=normalized_model)
+    return ProviderConfigurationResult(provider="openai", auth_mode="api_key", model=saved.provider.model if saved.provider is not None else model.strip())
 
 
 def _deepseek_error(reason: object) -> ApplicationError:
@@ -123,7 +101,7 @@ def _deepseek_error(reason: object) -> ApplicationError:
 
 def list_deepseek_models(*, api_key: str) -> tuple[DeepSeekModel, ...]:
     try:
-        return _discover_deepseek_models(api_key=api_key)
+        return cast("tuple[DeepSeekModel, ...]", get_provider("deepseek").discover_models(api_key=api_key))
     except ConfigurationError as error:
         raise _deepseek_error(error.context.get("reason") if error.context.get("provider") == "deepseek" else None) from None
     except Exception as error:
@@ -133,29 +111,157 @@ def list_deepseek_models(*, api_key: str) -> tuple[DeepSeekModel, ...]:
 
 
 def configure_deepseek(*, model: str, api_key: str, user_config_root: str | Path | None = None) -> ProviderConfigurationResult:
-    if not isinstance(model, str) or not model.strip():
-        raise _deepseek_error("invalid_candidate")
-    normalized_model = model.strip()
-    models = list_deepseek_models(api_key=api_key)
-    if normalized_model not in {item.id for item in models}:
-        raise _deepseek_error("model_not_offered")
     try:
-        save_deepseek_provider(model=normalized_model, api_key=api_key, user_config_root=user_config_root)
+        saved = get_provider("deepseek").configure(model=model, api_key=api_key, user_config_root=user_config_root)
     except ConfigurationError as error:
         raise _deepseek_error(error.context.get("reason") if error.context.get("provider") == "deepseek" else None) from None
     except Exception as error:
         if isinstance(error, ApplicationError):
             raise
         raise _deepseek_error("internal") from None
-    return ProviderConfigurationResult(provider="deepseek", model=normalized_model)
+    return ProviderConfigurationResult(provider="deepseek", auth_mode="api_key", model=saved.provider.model if saved.provider is not None else model.strip())
 
 
-def configure_azure_openai(*, base_url: str, model: str, api_key: str, user_config_root: str | Path | None = None) -> ProviderConfigurationResult:
+_AZURE_API_KEY_FAILURES = {
+    "invalid_candidate": (
+        "Azure OpenAI base URL, model, or API key is invalid.",
+        "Check the Azure OpenAI base URL (/openai/v1/), deployment name, and API key, then retry.",
+    ),
+    "endpoint_not_found": (
+        "The configured Azure OpenAI endpoint could not be found.",
+        "Verify the Azure OpenAI resource base URL and retry.",
+    ),
+    "storage": (
+        "Azure OpenAI configuration could not be stored.",
+        "Check local configuration permissions and retry.",
+    ),
+    "authentication": (
+        "Azure OpenAI rejected the API key.",
+        "Check the candidate API key and retry.",
+    ),
+    "access_denied": (
+        "Azure OpenAI access was denied for this API key.",
+        "Check the key's permissions on this Azure OpenAI resource and retry.",
+    ),
+    "rate_limited": (
+        "Azure OpenAI verification was rate limited.",
+        "Wait and retry configuring Azure OpenAI.",
+    ),
+    "timeout": (
+        "Azure OpenAI verification timed out.",
+        "Check network access and retry.",
+    ),
+    "network": (
+        "Azure OpenAI verification is unavailable.",
+        "Check network access and retry.",
+    ),
+    "malformed_response": (
+        "Azure OpenAI returned an invalid response during verification.",
+        "Verify the endpoint URL and retry later.",
+    ),
+    "internal": (
+        "Azure OpenAI configuration could not be completed.",
+        "Reload the current configuration before retrying.",
+    ),
+}
+
+_AZURE_CREDENTIAL_FAILURES = {
+    "invalid_candidate": (
+        "Azure OpenAI base URL, model, or authentication options are invalid.",
+        "Check the Azure OpenAI base URL (/openai/v1/) and deployment name, and omit --api-key when using --credential.",
+    ),
+    "endpoint_not_found": (
+        "The configured Azure OpenAI endpoint could not be found.",
+        "Verify the Azure OpenAI resource base URL and retry.",
+    ),
+    "storage": (
+        "Azure OpenAI configuration could not be stored.",
+        "Check local configuration permissions and retry.",
+    ),
+    "authentication": (
+        "Azure credential authentication failed for Azure OpenAI.",
+        "Run 'az login' (or configure DefaultAzureCredential for this environment) and retry.",
+    ),
+    "access_denied": (
+        "The active Azure credential does not have access to this Azure OpenAI resource.",
+        "Ensure the signed-in Azure identity has the Cognitive Services OpenAI User role on this resource, then retry.",
+    ),
+    "rate_limited": (
+        "Azure OpenAI credential verification was rate limited.",
+        "Wait and retry configuring Azure OpenAI.",
+    ),
+    "timeout": (
+        "Azure OpenAI credential verification timed out.",
+        "Check network access and retry.",
+    ),
+    "network": (
+        "Azure OpenAI credential verification is unavailable.",
+        "Check network access and retry.",
+    ),
+    "malformed_response": (
+        "Azure OpenAI returned an invalid response during credential verification.",
+        "Verify the endpoint URL and retry later.",
+    ),
+    "dependency_unavailable": (
+        "Azure Identity support (azure-identity) is unavailable in this environment.",
+        "Reinstall fsq-agent with its dependencies or configure Azure OpenAI with an API key.",
+    ),
+    "internal": (
+        "Azure OpenAI configuration could not be completed.",
+        "Reload the current configuration before retrying.",
+    ),
+}
+
+
+def _azure_error(reason: object, *, auth_mode: Literal["api_key", "credential"]) -> ApplicationError:
+    table = _AZURE_CREDENTIAL_FAILURES if auth_mode == "credential" else _AZURE_API_KEY_FAILURES
+    normalized = reason if isinstance(reason, str) and reason in table else "internal"
+    if normalized in {"invalid_candidate", "endpoint_not_found", "storage"}:
+        code, category = ApplicationErrorCode.CONFIGURATION_INVALID, ApplicationErrorCategory.CONFIGURATION
+    elif normalized == "internal":
+        code, category = ApplicationErrorCode.INTERNAL_ERROR, ApplicationErrorCategory.INTERNAL
+    else:
+        code, category = ApplicationErrorCode.PROVIDER_UNAVAILABLE, ApplicationErrorCategory.UNAVAILABLE
+    message, action = table[normalized]
+    return ApplicationError(
+        code=code,
+        category=category,
+        message=message,
+        action=action,
+        details={"provider": "azure_openai", "auth_mode": auth_mode, "reason": normalized},
+    )
+
+
+def configure_azure_openai(
+    *,
+    base_url: str,
+    model: str,
+    api_key: str | None = None,
+    auth_mode: Literal["api_key", "credential"] = "api_key",
+    user_config_root: str | Path | None = None,
+) -> ProviderConfigurationResult:
+    if auth_mode not in {"api_key", "credential"}:
+        raise _provider_error("Azure OpenAI authentication mode is invalid.", "Use api_key or credential mode and retry.", configuration=True)
     try:
-        saved = save_azure_openai_provider(base_url=base_url, model=model, api_key=api_key, user_config_root=user_config_root)
-    except Exception as exc:
-        raise _provider_error("Azure OpenAI configuration failed.", "Check the endpoint, model, and API key, then retry.") from exc
-    return ProviderConfigurationResult(provider="azure_openai", model=saved.provider.model if saved.provider is not None else "")
+        saved = get_provider("azure_openai").configure(
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            auth_mode=auth_mode,
+            user_config_root=user_config_root,
+        )
+    except ConfigurationError as error:
+        reason = error.context.get("reason") if error.context.get("provider") == "azure_openai" else None
+        raise _azure_error(reason, auth_mode=auth_mode) from None
+    except Exception as error:
+        if isinstance(error, ApplicationError):
+            raise
+        raise _azure_error("internal", auth_mode=auth_mode) from None
+    return ProviderConfigurationResult(
+        provider="azure_openai",
+        auth_mode=auth_mode,
+        model=saved.provider.model if saved.provider is not None else model.strip(),
+    )
 
 
 def _gemini_error(reason: object) -> ApplicationError:
@@ -171,7 +277,7 @@ def _gemini_error(reason: object) -> ApplicationError:
 
 def list_google_gemini_models(*, api_key: str) -> tuple[GoogleGeminiModel, ...]:
     try:
-        return _discover_google_gemini_models(api_key=api_key)
+        return cast("tuple[GoogleGeminiModel, ...]", get_provider("google_gemini").discover_models(api_key=api_key))
     except ConfigurationError as error:
         raise _gemini_error(error.context.get("reason") if error.context.get("provider") == "google_gemini" else None) from None
     except Exception as error:
@@ -181,21 +287,15 @@ def list_google_gemini_models(*, api_key: str) -> tuple[GoogleGeminiModel, ...]:
 
 
 def configure_google_gemini(*, model: str, api_key: str, user_config_root: str | Path | None = None) -> ProviderConfigurationResult:
-    if not isinstance(model, str) or not model.strip():
-        raise _gemini_error("invalid_candidate")
-    normalized_model = model.strip()
-    models = list_google_gemini_models(api_key=api_key)
-    if normalized_model not in {item.id for item in models}:
-        raise _gemini_error("model_not_offered")
     try:
-        save_google_gemini_provider(model=normalized_model, api_key=api_key, user_config_root=user_config_root)
+        saved = get_provider("google_gemini").configure(model=model, api_key=api_key, user_config_root=user_config_root)
     except ConfigurationError as error:
         raise _gemini_error(error.context.get("reason") if error.context.get("provider") == "google_gemini" else None) from None
     except Exception as error:
         if isinstance(error, ApplicationError):
             raise
         raise _gemini_error("internal") from None
-    return ProviderConfigurationResult(provider="google_gemini", model=normalized_model)
+    return ProviderConfigurationResult(provider="google_gemini", auth_mode="api_key", model=saved.provider.model if saved.provider is not None else model.strip())
 
 
 def _kimi_error(reason: object, *, region: object = None) -> ApplicationError:
@@ -218,7 +318,7 @@ def list_kimi_models(*, region: str, api_key: str) -> tuple[KimiModel, ...]:
         raise _kimi_error("invalid_candidate", region=region)
     normalized_region = cast("Literal['cn', 'global']", region)
     try:
-        return _discover_kimi_models(region=normalized_region, api_key=api_key)
+        return cast("tuple[KimiModel, ...]", get_provider("kimi").discover_models(region=normalized_region, api_key=api_key))
     except ConfigurationError as error:
         if error.context.get("provider") == "kimi":
             raise _kimi_error(error.context.get("reason"), region=error.context.get("region", region)) from None
@@ -233,14 +333,8 @@ def configure_kimi(*, region: str, model: str, api_key: str, user_config_root: s
     if not isinstance(region, str) or region not in {"cn", "global"} or not isinstance(model, str) or not model.strip():
         raise _kimi_error("invalid_candidate", region=region)
     normalized_region = cast("Literal['cn', 'global']", region)
-    normalized_model = model.strip()
-    models = list_kimi_models(region=normalized_region, api_key=api_key)
-    if not models:
-        raise _kimi_error("no_eligible_models", region=region)
-    if normalized_model not in {item.id for item in models}:
-        raise _kimi_error("model_not_offered", region=region)
     try:
-        save_kimi_provider(region=normalized_region, model=normalized_model, api_key=api_key, user_config_root=user_config_root)
+        saved = get_provider("kimi").configure(region=normalized_region, model=model, api_key=api_key, user_config_root=user_config_root)
     except ConfigurationError as error:
         if error.context.get("provider") == "kimi":
             raise _kimi_error(error.context.get("reason"), region=region) from None
@@ -249,7 +343,7 @@ def configure_kimi(*, region: str, model: str, api_key: str, user_config_root: s
         if isinstance(error, ApplicationError):
             raise
         raise _kimi_error("internal", region=region) from None
-    return ProviderConfigurationResult(provider="kimi", region=normalized_region, model=normalized_model)
+    return ProviderConfigurationResult(provider="kimi", auth_mode="api_key", region=normalized_region, model=saved.provider.model if saved.provider is not None else model.strip())
 
 
 _GITHUB_AUTH_STAGES = {"device_code", "oauth_poll", "copilot_plan", "copilot_token", "model_discovery", "model_selection", "activation"}
@@ -332,8 +426,9 @@ def complete_github_configuration(
     error_code = "internal_error"
     try:
         authorization = complete_github_copilot_device_flow(device_code, cancel_requested=cancel_requested)
+        copilot_provider = get_provider("github_copilot")
         stage = "model_discovery"
-        models = list_github_copilot_models(authorization)
+        models = cast("tuple[GitHubCopilotModel, ...]", copilot_provider.discover_models(authorization=authorization))
         stage, error_code = "model_selection", "model_not_offered"
         if not models:
             _validate_selected_model("", models)
@@ -342,10 +437,15 @@ def complete_github_configuration(
         error_code = "model_not_offered"
         _validate_selected_model(selected, models)
         stage, error_code = "activation", "activation_failed"
-        saved = activate_github_copilot_authorization(authorization, model=selected, user_config_root=user_config_root)
+        saved = copilot_provider.configure(
+            auth_mode="device_flow",
+            authorization=authorization,
+            model=selected,
+            user_config_root=user_config_root,
+        )
     except Exception as exc:  # noqa: BLE001 - callback and storage failures must not expose raw exceptions.
         raise _initial_github_error("GitHub Copilot configuration failed.", "Retry sign-in and select an available model.", exc, stage=stage, started=started, error_code=error_code) from None
-    return ProviderConfigurationResult(provider="github_copilot", model=saved.provider.model if saved.provider is not None else selected)
+    return ProviderConfigurationResult(provider="github_copilot", auth_mode="device_flow", model=saved.provider.model if saved.provider is not None else selected)
 
 
 _GITHUB_FAILURES = {
@@ -457,7 +557,7 @@ def configure_github_copilot_from_gh(
     if model is not None and (not isinstance(model, str) or not model.strip()):
         raise _github_gh_error("invalid_candidate")
     try:
-        saved = activate_github_copilot_from_gh_cli(model=model, user_config_root=user_config_root)
+        saved = get_provider("github_copilot").configure(auth_mode="gh_cli", model=model, user_config_root=user_config_root)
     except ConfigurationError as error:
         reason = error.context.get("reason") if error.context.get("provider") == "github_copilot" else None
         raise _github_gh_error(reason) from None
@@ -466,7 +566,7 @@ def configure_github_copilot_from_gh(
             raise
         raise _github_gh_error("internal") from None
     selected_model = saved.provider.model if saved.provider is not None else (model.strip() if isinstance(model, str) else "")
-    return ProviderConfigurationResult(provider="github_copilot", model=selected_model)
+    return ProviderConfigurationResult(provider="github_copilot", auth_mode="gh_cli", model=selected_model)
 
 
 def list_saved_github_copilot_models(
@@ -474,7 +574,7 @@ def list_saved_github_copilot_models(
     user_config_root: str | Path | None = None,
 ) -> tuple[GitHubCopilotModel, ...]:
     try:
-        return _discover_saved_github_copilot_models(user_config_root=user_config_root)
+        return cast("tuple[GitHubCopilotModel, ...]", get_provider("github_copilot").list_saved_models(user_config_root=user_config_root))
     except ConfigurationError as error:
         if error.context.get("auth_source") == "gh_cli":
             reason = error.context.get("reason")
@@ -507,10 +607,11 @@ def configure_saved_github_copilot_model(
     if normalized not in {item.id for item in models}:
         raise _github_error("model_not_offered")
     try:
-        saved = update_github_copilot_model(model=normalized, user_config_root=user_config_root)
+        saved = get_provider("github_copilot").update_model(model=normalized, user_config_root=user_config_root)
     except ConfigurationError as error:
         raise _github_error(error.context.get("reason")) from None
-    return ProviderConfigurationResult(provider="github_copilot", model=saved.provider.model if saved.provider is not None else normalized)
+    auth_mode = saved.provider.auth_mode if saved.provider is not None else "device_flow"
+    return ProviderConfigurationResult(provider="github_copilot", auth_mode=auth_mode, model=saved.provider.model if saved.provider is not None else normalized)
 
 
 def provider_status(*, user_config_root: str | Path | None = None) -> ProviderStatusResult:
@@ -520,21 +621,19 @@ def provider_status(*, user_config_root: str | Path | None = None) -> ProviderSt
             return ProviderStatusResult(
                 status="unavailable",
                 configured=False,
-                authenticated=False,
-                session_status="not_configured",
                 message="No model Provider is configured.",
                 action="Run fsq providers configure.",
             )
         settings = refresh_provider_settings(Settings(), user_config_root)
-        readiness = check_provider_readiness(settings)
+        provider_impl = get_provider(configured.provider.type)
+        readiness = provider_impl.check_local_status(settings)
         return ProviderStatusResult(
             status="ready" if readiness.ready else "unavailable",
             configured=True,
             provider=configured.provider.type,
             model=settings.agent_runtime.model or configured.provider.model,
             region=getattr(configured.provider, "region", None),
-            authenticated=readiness.ready,
-            session_status=readiness.session_status,
+            auth_mode=configured.provider.auth_mode,
             message=readiness.message,
             action=readiness.action or None,
         )

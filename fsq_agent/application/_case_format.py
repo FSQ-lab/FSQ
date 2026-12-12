@@ -12,7 +12,7 @@ from pathlib import Path
 from fsq_agent._capability_bootstrap import build_capability_registry
 from fsq_agent.application.contracts.cases import CaseFormatBatchRequest, CaseFormatBatchResult, CaseFormatDiagnostic, CaseFormatRequest, CaseFormatResult
 from fsq_agent.application.contracts.shared import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
-from fsq_agent.case_dsl import FsqCaseLoader, FsqCaseSerializer, is_fsq_case_file
+from fsq_agent.case_dsl import FsqCaseLoader, FsqCaseSerializer, check_case_hygiene, is_fsq_case_file
 from fsq_agent.models import ConfigurationError
 
 
@@ -30,6 +30,7 @@ def format_case(request: CaseFormatRequest) -> CaseFormatResult:
             _invalid("Unsupported platform.", "case.platform", ["platform"])
         snapshot = build_capability_registry(platform=case.config.platform).snapshot()
         canonical = FsqCaseSerializer(snapshot).serialize(case)
+        hygiene_warnings = check_case_hygiene(case)
     except (ConfigurationError, UnicodeError, FileNotFoundError) as exc:
         context = exc.context if isinstance(exc, ConfigurationError) else {}
         errors = context.get("validation_errors") or [{"loc": context.get("field_path", []), "msg": str(exc) if isinstance(exc, ConfigurationError) else "Invalid or unavailable Case input."}]
@@ -60,7 +61,17 @@ def format_case(request: CaseFormatRequest) -> CaseFormatResult:
         finally:
             if temporary is not None and Path(temporary).exists():
                 Path(temporary).unlink()
-    return CaseFormatResult(**base, valid=True, formatted=not different or changed, changed=changed, needs_formatting=different, diff=diff)
+    warnings = [*base["warnings"], *hygiene_warnings]
+    return CaseFormatResult(
+        path=base["path"],
+        mode=base["mode"],
+        warnings=warnings,
+        valid=True,
+        formatted=not different or changed,
+        changed=changed,
+        needs_formatting=different,
+        diff=diff,
+    )
 
 
 def _invalid(message: str, code: str, field_path: list[str] | None = None) -> None:

@@ -34,15 +34,17 @@ from fsq_agent.application import (
     QuickTestSandboxMount,
     QuickTestSandboxSpec,
     SandboxBackend,
-    provider_status,
 )
 from fsq_agent.config import (
+    Settings,
     load_project_config,
     load_user_provider_config,
     load_windows_application_catalogue,
+    refresh_provider_settings,
     resolve_run_store_root,
 )
 from fsq_agent.models import ConfigurationError
+from fsq_agent.providers import refresh_model_provider_session
 
 from ._wsb_artifacts import _ArtifactFinalizationError, _corroborated_run_id, _exception_facts, harvest_artifacts, harvest_legacy_quick_test_artifacts, record_artifacts, stage_case_tree
 from ._wsb_lease import Lease, WsbSlot, _environment_ids, slot_lock, start_managed_slot
@@ -506,8 +508,9 @@ def execute_in_windows_sandbox(
     cancel_check: Callable[[], bool] | None = None,
     timeout_seconds: float = 1800.0,
 ) -> SandboxExecutionOutcome:
-    wsb_executable = _require_wsb_executable()
     host_user_root = (spec.user_config_root or Path.home() / ".fsq").expanduser().absolute()
+    _reject_unsupported_wsb_provider(host_user_root)
+    wsb_executable = _require_wsb_executable()
     with slot_lock():
         if cancel_check is not None and cancel_check():
             return SandboxExecutionOutcome(130, None, "")
@@ -1384,13 +1387,30 @@ _GITHUB_PROVIDER_AUTH_FILENAME = "github-copilot-provider-token.json"
 
 
 def _is_gh_cli_user_config(user_cfg: object | None) -> bool:
-    if user_cfg is None or getattr(user_cfg, "provider", None) is None:
-        return False
-    if user_cfg.provider.type != "github_copilot":
-        return False
-    github_token = getattr(user_cfg, "github_token", None)
-    provider_token = getattr(user_cfg, "provider_token", None)
-    return (isinstance(provider_token, dict) and provider_token.get("auth_source") == "gh_cli") or (isinstance(github_token, dict) and github_token.get("auth_source") == "gh_cli")
+    provider = getattr(user_cfg, "provider", None)
+    return provider is not None and provider.type == "github_copilot" and getattr(provider, "auth_mode", None) == "gh_cli"
+
+
+def _check_unsupported_wsb_provider(user_cfg: object | None) -> None:
+    provider = getattr(user_cfg, "provider", None)
+    if provider is not None and provider.type == "azure_openai" and getattr(provider, "auth_mode", "api_key") == "credential":
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message="Azure OpenAI credential mode is not supported with Windows Sandbox (--sandbox wsb).",
+            action="Run without --sandbox wsb on the host, or configure Azure OpenAI with an API key before using --sandbox wsb.",
+            details={"provider": "azure_openai", "auth_mode": "credential", "sandbox": "wsb"},
+        )
+
+
+def _reject_unsupported_wsb_provider(host_user_root: Path) -> None:
+    if not (host_user_root / "config.yaml").is_file():
+        return
+    try:
+        user_cfg = load_user_provider_config(host_user_root)
+    except ConfigurationError:
+        return
+    _check_unsupported_wsb_provider(user_cfg)
 
 
 def _prepare_guest_user_config_snapshot(
@@ -1399,7 +1419,6 @@ def _prepare_guest_user_config_snapshot(
     snapshot_dir: Path,
     require_provider: bool = False,
 ) -> None:
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
     host_cfg_path = host_user_root / "config.yaml"
     try:
         user_cfg = load_user_provider_config(host_user_root)
@@ -1415,23 +1434,52 @@ def _prepare_guest_user_config_snapshot(
             ) from exc
         user_cfg = None
 
+    _check_unsupported_wsb_provider(user_cfg)
+
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+
     stamp_gh_sandbox_snapshot = False
     omit_gh_provider_token = False
     if _is_gh_cli_user_config(user_cfg):
-        status = provider_status(user_config_root=host_user_root)
-        if status.status == "ready":
+        session = None
+        try:
+            host_settings = refresh_provider_settings(Settings(), host_user_root)
+            session = refresh_model_provider_session(host_settings)
             user_cfg = load_user_provider_config(host_user_root)
             stamp_gh_sandbox_snapshot = True
-        elif require_provider:
-            raise ApplicationError(
-                code=ApplicationErrorCode.PROVIDER_UNAVAILABLE,
-                category=ApplicationErrorCategory.UNAVAILABLE,
-                message=status.message or "GitHub Copilot Provider is unavailable on the host.",
-                action=status.action or "Run 'gh auth login --web --git-protocol https' and retry.",
-                details={"provider": "github_copilot", "auth_source": "gh_cli", "session_status": status.session_status},
-            )
-        else:
+        except ConfigurationError as exc:
+            if require_provider:
+                reason = exc.context.get("reason")
+                if reason in {"access_denied", "no_eligible_models"}:
+                    message = "The active GitHub CLI account does not have usable GitHub Copilot GPT model access."
+                    action = "Confirm Copilot access for the active gh account, run 'gh auth switch', or reconfigure Provider."
+                elif reason in {"authentication", "gh_unavailable"}:
+                    message = "GitHub CLI authentication is required for GitHub Copilot."
+                    action = "Run 'gh auth login --web --git-protocol https' and retry, or reconfigure Provider in Control Plane Settings."
+                else:
+                    message = "GitHub Copilot Provider is temporarily unavailable on the host."
+                    action = "Check 'gh auth status' and network access, then retry."
+                raise ApplicationError(
+                    code=ApplicationErrorCode.PROVIDER_UNAVAILABLE,
+                    category=ApplicationErrorCategory.UNAVAILABLE,
+                    message=message,
+                    action=action,
+                    details={"provider": "github_copilot", "auth_mode": "gh_cli", "reason": reason if isinstance(reason, str) else "unavailable"},
+                ) from None
             omit_gh_provider_token = True
+        except Exception as exc:
+            if require_provider:
+                raise ApplicationError(
+                    code=ApplicationErrorCode.PROVIDER_UNAVAILABLE,
+                    category=ApplicationErrorCategory.UNAVAILABLE,
+                    message="GitHub Copilot Provider is unavailable on the host.",
+                    action="Run 'gh auth login --web --git-protocol https' and retry.",
+                    details={"provider": "github_copilot", "auth_mode": "gh_cli"},
+                ) from exc
+            omit_gh_provider_token = True
+        finally:
+            if session is not None:
+                session.close_sync()
 
     provider_dump = user_cfg.model_dump(mode="json").get("provider") if user_cfg is not None else None
     guest_doc = {

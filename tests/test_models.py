@@ -756,3 +756,25 @@ def test_macos_drag_offset_is_a_distinct_nonzero_destination_mode() -> None:
 def test_assertion_budget_default_timeout_is_60_seconds() -> None:
     assert models.AssertionBudget().timeout_seconds == 60.0
     assert models.AIVisualInspectionRequest.model_fields["timeout_seconds"].default == 60.0
+
+
+def test_provider_specs_and_runtime_auth_mode_contract() -> None:
+    assert set(models.PROVIDER_SPECS) == {"openai", "azure_openai", "deepseek", "google_gemini", "kimi", "github_copilot"}
+    assert models.PROVIDER_SPECS["azure_openai"].supports_model_discovery is False
+    assert models.PROVIDER_SPECS["azure_openai"].auth_modes == ("api_key", "credential")
+    assert models.PROVIDER_SPECS["github_copilot"].supports_model_discovery is True
+    assert models.PROVIDER_SPECS["github_copilot"].auth_modes == ("device_flow", "gh_cli")
+    assert models.resolve_provider_auth_mode("openai", None) == "api_key"
+    assert models.resolve_provider_auth_mode("github_copilot", "gh_cli") == "gh_cli"
+    with pytest.raises(ValueError, match="explicit auth_mode"):
+        models.resolve_provider_auth_mode("github_copilot", None, require_explicit_for=("azure_openai", "github_copilot"))
+    with pytest.raises(ValueError, match="Invalid auth_mode"):
+        models.resolve_provider_auth_mode("openai", "gh_cli")
+
+    runtime = AgentRuntimeSettings()
+    assert runtime.auth_mode is None
+    assert not hasattr(runtime, "azure_auth_mode")
+    runtime.auth_mode = "gh_cli"
+    assert runtime.auth_mode == "gh_cli"
+    with pytest.raises(ValueError, match="auth_mode"):
+        runtime.auth_mode = "invalid_mode"  # type: ignore[assignment]

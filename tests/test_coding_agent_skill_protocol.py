@@ -78,3 +78,17 @@ def test_skill_documents_project_knowledge_and_three_way_drift_triage():
     assert "Harness gap" in text
     assert "Product bug" in text
     assert "Strict Replay" in text
+
+
+def test_skill_documents_post_recording_case_quality_audit():
+    text = skill()
+    assert "## Post-recording Case quality audit" in text
+    assert "Intent as source of truth" in text
+    assert "Warning-only heuristics" in text
+    assert "No assertion weakening" in text
+    assert "Cold Strict Replay gate" in text
+    assert "case.hygiene.*" in text
+    assert "Detour / recovery sequences" in text
+    assert "Lifecycle consistency" in text
+    assert "Locator robustness" in text
+    assert "Maintainability" in text

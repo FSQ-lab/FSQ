@@ -15,7 +15,8 @@ import type {
   ConnectionTestResponse,
   GitHubDeviceFlowResponse,
   GitHubModelsResponse,
-  ProviderStatusResponse,
+  ProviderAuthMode,
+  ProviderConfig,
   PlatformId,
   QuickTestPlatformId,
   ReplayFramesResponse,
@@ -59,7 +60,14 @@ const statuses = new Set(['preparing', 'running', 'finalizing', 'success', 'fail
 const readinessStatuses = new Set(['ready', 'unavailable', 'error']);
 const deviceFlowStatuses = new Set(['waiting', 'loading_models', 'ready', 'model_error', 'success', 'failed', 'expired', 'cancelled']);
 const providerTypes = new Set(['openai', 'azure_openai', 'deepseek', 'google_gemini', 'kimi', 'github_copilot']);
-const providerSessionStatuses = new Set(['not_configured', 'session_available', 'sign_in_required', 'temporarily_unavailable']);
+const PROVIDER_AUTH_MODES: Record<ProviderConfig['type'], ReadonlySet<ProviderAuthMode>> = {
+  openai: new Set(['api_key']),
+  deepseek: new Set(['api_key']),
+  google_gemini: new Set(['api_key']),
+  kimi: new Set(['api_key']),
+  azure_openai: new Set(['api_key', 'credential']),
+  github_copilot: new Set(['device_flow', 'gh_cli']),
+};
 const kimiRegions = new Set(['cn', 'global']);
 
 export class ControlPlaneApiError extends Error {
@@ -267,34 +275,30 @@ function validateConfig(value: unknown): ConfigResponse {
   if (!record(provider) || !string(provider.type) || !providerTypes.has(provider.type) || !string(provider.modelName) || !provider.modelName) {
     invalidResponse('config', 'Invalid Provider identity.');
   }
-  if (provider.type === 'openai' || provider.type === 'deepseek' || provider.type === 'google_gemini') {
-    if (!hasOnlyKeys(provider, ['type', 'modelName', 'apiKey']) || !string(provider.apiKey) || !provider.apiKey.trim()) invalidResponse('config', 'Invalid API-key Provider fields.');
-  } else if (provider.type === 'kimi') {
-    if (!hasOnlyKeys(provider, ['type', 'region', 'modelName', 'apiKey'])
+  const providerType = provider.type as ProviderConfig['type'];
+  if (!string(provider.authMode) || !PROVIDER_AUTH_MODES[providerType].has(provider.authMode as ProviderAuthMode)) {
+    invalidResponse('config', 'Invalid Provider authMode.');
+  }
+  if (providerType === 'openai' || providerType === 'deepseek' || providerType === 'google_gemini') {
+    if (!hasOnlyKeys(provider, ['type', 'authMode', 'modelName', 'apiKey']) || !string(provider.apiKey) || !provider.apiKey.trim()) invalidResponse('config', 'Invalid API-key Provider fields.');
+  } else if (providerType === 'kimi') {
+    if (!hasOnlyKeys(provider, ['type', 'authMode', 'region', 'modelName', 'apiKey'])
       || !string(provider.region) || !kimiRegions.has(provider.region)
       || !provider.modelName.trim() || !string(provider.apiKey) || !provider.apiKey.trim()) {
       invalidResponse('config', 'Invalid Kimi Provider fields.');
     }
-  } else if (provider.type === 'azure_openai') {
-    if (!hasOnlyKeys(provider, ['type', 'modelName', 'baseUrl', 'apiKey']) || !string(provider.baseUrl) || !provider.baseUrl
-      || !string(provider.apiKey) || !provider.apiKey) invalidResponse('config', 'Invalid Azure Provider fields.');
-  } else if (!hasOnlyKeys(provider, ['type', 'modelName', 'sessionStatus']) || provider.sessionStatus !== 'configured') {
+  } else if (providerType === 'azure_openai') {
+    if (!hasOnlyKeys(provider, ['type', 'authMode', 'modelName', 'baseUrl', 'apiKey'])
+      || !string(provider.baseUrl) || !provider.baseUrl
+      || !string(provider.apiKey)
+      || (provider.authMode === 'api_key' && !provider.apiKey)
+      || (provider.authMode === 'credential' && provider.apiKey !== '')) {
+      invalidResponse('config', 'Invalid Azure Provider fields.');
+    }
+  } else if (!hasOnlyKeys(provider, ['type', 'authMode', 'modelName'])) {
     invalidResponse('config', 'Invalid GitHub Provider fields.');
   }
   return value as unknown as ConfigResponse;
-}
-function validateProviderStatus(value: unknown): ProviderStatusResponse {
-  if (!record(value) || !hasNoUnknownKeys(value, ['configured', 'provider', 'modelName', 'sessionStatus', 'authenticated', 'message', 'action'])
-    || !bool(value.configured) || !(value.provider === null || (string(value.provider) && providerTypes.has(value.provider)))
-    || !nullableString(value.modelName) || !string(value.sessionStatus) || !providerSessionStatuses.has(value.sessionStatus)
-    || !bool(value.authenticated) || !string(value.message) || !value.message
-    || !(value.action === undefined || string(value.action))
-    || value.authenticated !== (value.sessionStatus === 'session_available')
-    || (!value.configured && (value.provider !== null || value.modelName !== null || value.sessionStatus !== 'not_configured'))
-    || (value.configured && (value.provider === null || !value.modelName || value.sessionStatus === 'not_configured'))) {
-    invalidResponse('Provider status', 'Invalid Provider status fields.');
-  }
-  return value as unknown as ProviderStatusResponse;
 }
 function validateOpenAIModels(value: unknown): OpenAIModelsResponse {
   const model = (item: unknown) => record(item) && hasOnlyKeys(item, ['id', 'name']) && string(item.id) && Boolean(item.id.trim()) && string(item.name) && Boolean(item.name.trim());
@@ -304,8 +308,8 @@ function validateOpenAIModels(value: unknown): OpenAIModelsResponse {
 function validateGithubModels(value: unknown): GitHubModelsResponse {
   const model = (item: unknown) => record(item) && hasOnlyKeys(item, ['id', 'name'])
     && string(item.id) && Boolean(item.id.trim()) && string(item.name) && Boolean(item.name.trim());
-  if (!record(value) || !hasOnlyKeys(value, ['modelName', 'sessionStatus', 'models'])
-    || !string(value.modelName) || !value.modelName.trim() || value.sessionStatus !== 'session_available'
+  if (!record(value) || !hasOnlyKeys(value, ['modelName', 'models'])
+    || !string(value.modelName) || !value.modelName.trim()
     || !arrayOf(value.models, model)) {
     invalidResponse('GitHub saved-session models', 'Invalid saved-session model fields.');
   }
@@ -497,7 +501,6 @@ export const controlPlaneClient = {
   uploadReplayVideo: (requestId: string, mimeType: string, videoBase64: string, signal?: AbortSignal) =>
     jsonRequest(`/runs/${encodeURIComponent(requestId)}/replay-video`, validateReplayVideo, { method: 'POST', body: JSON.stringify({ mimeType, videoBase64 }), signal }),
   config: (signal?: AbortSignal) => jsonRequest('/config', validateConfig, { signal }),
-  configStatus: (signal?: AbortSignal) => jsonRequest('/config/status', validateProviderStatus, { signal }),
   openaiModels: (apiKey: string, signal?: AbortSignal) =>
     jsonRequest('/config/openai/models', validateOpenAIModels, { method: 'POST', body: JSON.stringify({ apiKey }), signal }),
   deepseekModels: (apiKey: string, signal?: AbortSignal) =>

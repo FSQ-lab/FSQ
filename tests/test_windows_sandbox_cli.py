@@ -2068,6 +2068,7 @@ def test_wsb_client_window_helpers_skip_hung_windows_and_preexisting_pids(monkey
 
     monkeypatch.setattr(wsb_mod.os, "name", "nt")
     monkeypatch.setattr(wsb_mod.ctypes, "windll", SimpleNamespace(user32=_HungAwareUser32()), raising=False)
+    monkeypatch.setattr(wsb_mod.ctypes, "WINFUNCTYPE", lambda *types: lambda fn: fn, raising=False)
     monkeypatch.setattr(wsb_mod, "_find_sandbox_client_pids", lambda: {1111, 2222, 3333})
 
     # Hung window (hwnd 101 / pid 1111) is skipped; responsive hwnd 202 is selected.

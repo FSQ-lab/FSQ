@@ -77,6 +77,7 @@ _UIA_TRANSIENT_RETRY_MAX_SECONDS = 1.5
 _UIA_TRANSIENT_RETRY_POLL_SECONDS = 0.100
 _BROWSER_EXECUTABLES = frozenset({"msedge.exe", "chrome.exe"})
 _BROWSER_POST_LAUNCH_SETTLE_SECONDS = 1.5
+_TYPE_TEXT_CLEAR_SETTLE_SECONDS = 0.050
 _TRANSIENT_UIA_COM_HRESULTS = frozenset(
     {
         0x80040201,  # UIA_E_ELEMENTNOTAVAILABLE
@@ -938,6 +939,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             self._require_foreground(hwnd)
             control.type_keys("^a{BACKSPACE}", with_spaces=True, set_foreground=hwnd is None)
         self._require_foreground(hwnd)
+        time.sleep(_TYPE_TEXT_CLEAR_SETTLE_SECONDS)
         control.type_keys(params.text, with_spaces=True, set_foreground=hwnd is None)
         return self._passed()
 

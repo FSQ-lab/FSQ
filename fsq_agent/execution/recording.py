@@ -34,6 +34,9 @@ ABSOLUTE_COORDINATE_RECORDING_MESSAGE = (
 )
 _ADDRESS_BAR_AUTOMATION_IDS = frozenset({"view_1017"})
 _TAB_MEMORY_USAGE_SUFFIX = " - Memory usage"
+_MAX_MERGED_WAIT_MS = 5000
+_ESCAPE_KEY_VALUES = frozenset({"{esc}", "{escape}", "esc", "escape"})
+_CLICK_RETRY_ALIASES = frozenset({"clickOn", "rightClickOn"})
 
 
 def _sanitize_locator_dict(locator: dict[str, Any]) -> dict[str, Any]:
@@ -84,6 +87,108 @@ def _sanitize_recorded_value(value: Any) -> Any:
 
 def _sanitize_recorded_commands(commands: list[Any]) -> list[Any]:
     return [_sanitize_recorded_value(command) for command in commands]
+
+
+def _command_alias_and_params(command: Any) -> tuple[str | None, dict[str, Any] | None]:
+    if not isinstance(command, dict) or len(command) != 1:
+        return None, None
+    alias, params = next(iter(command.items()))
+    if not isinstance(alias, str):
+        return None, None
+    return alias, params if isinstance(params, dict) else None
+
+
+def _is_wait_ms_command(command: Any) -> bool:
+    alias, params = _command_alias_and_params(command)
+    return alias == "waitMs" and params is not None and isinstance(params.get("duration_ms"), int) and not isinstance(params.get("duration_ms"), bool)
+
+
+def _is_escape_press_command(command: Any) -> bool:
+    alias, params = _command_alias_and_params(command)
+    if alias != "pressKey" or params is None:
+        return False
+    key = params.get("key")
+    return isinstance(key, str) and key.strip().lower() in _ESCAPE_KEY_VALUES
+
+
+def _normalized_click_locator(params: dict[str, Any] | None) -> dict[str, Any] | None:
+    if params is None:
+        return None
+    locator = params.get("locator")
+    if not isinstance(locator, dict) or not locator:
+        return None
+    return {key: value for key, value in locator.items() if value is not None}
+
+
+def _prune_recorded_detours_indexed(commands: list[Any]) -> tuple[list[Any], list[int], list[str]]:
+    """Deterministically prune conservative, zero-risk Explore detours before Case serialization."""
+    notes: list[str] = []
+
+    # Rule 3: Prune single-step pressKey({ESC}) recovery of a cancelled hoverOn or identical-locator click retry.
+    after_esc: list[tuple[int, Any]] = []
+    idx = 0
+    total = len(commands)
+    while idx < total:
+        cmd = commands[idx]
+        alias, params = _command_alias_and_params(cmd)
+        if alias == "hoverOn" and idx + 1 < total and _is_escape_press_command(commands[idx + 1]):
+            esc_key = commands[idx + 1]["pressKey"]["key"]
+            notes.append(f"Pruned cancelled hoverOn + pressKey({esc_key}) detour.")
+            idx += 2
+            continue
+        if alias in _CLICK_RETRY_ALIASES and idx + 2 < total and _is_escape_press_command(commands[idx + 1]):
+            next_alias, next_params = _command_alias_and_params(commands[idx + 2])
+            loc_a = _normalized_click_locator(params)
+            loc_b = _normalized_click_locator(next_params)
+            if next_alias == alias and loc_a is not None and loc_a == loc_b:
+                esc_key = commands[idx + 1]["pressKey"]["key"]
+                notes.append(f"Pruned cancelled {alias} + pressKey({esc_key}) retry detour.")
+                idx += 2
+                continue
+        after_esc.append((idx, cmd))
+        idx += 1
+
+    # Rule 2: Collapse consecutive waitMs commands into a single bounded waitMs (<= 5000ms).
+    after_merge: list[tuple[int, Any]] = []
+    idx = 0
+    while idx < len(after_esc):
+        orig_idx, cmd = after_esc[idx]
+        if _is_wait_ms_command(cmd):
+            run_end = idx + 1
+            while run_end < len(after_esc) and _is_wait_ms_command(after_esc[run_end][1]):
+                run_end += 1
+            if run_end - idx > 1:
+                run_cmds = [item[1] for item in after_esc[idx:run_end]]
+                merged_ms = min(sum(item["waitMs"]["duration_ms"] for item in run_cmds), _MAX_MERGED_WAIT_MS)
+                merged_params: dict[str, Any] = {"duration_ms": merged_ms}
+                first_reason = next(
+                    (reason for item in run_cmds if isinstance((reason := item["waitMs"].get("reason")), str) and reason.strip()),
+                    None,
+                )
+                if first_reason is not None:
+                    merged_params["reason"] = first_reason
+                after_merge.append((orig_idx, {"waitMs": merged_params}))
+                notes.append(f"Merged {len(run_cmds)} consecutive waitMs commands into {merged_ms}ms.")
+                idx = run_end
+                continue
+        after_merge.append((orig_idx, cmd))
+        idx += 1
+
+    # Rule 1: Drop trailing pure waitMs commands when at least one non-waitMs command precedes them.
+    if any(not _is_wait_ms_command(cmd) for _, cmd in after_merge):
+        dropped_trailing = 0
+        while after_merge and _is_wait_ms_command(after_merge[-1][1]):
+            after_merge.pop()
+            dropped_trailing += 1
+        if dropped_trailing:
+            notes.append(f"Pruned {dropped_trailing} trailing waitMs command(s).")
+
+    return [cmd for _, cmd in after_merge], [orig_idx for orig_idx, _ in after_merge], notes
+
+
+def _prune_recorded_detours(commands: list[Any]) -> tuple[list[Any], list[str]]:
+    pruned, _kept_indices, notes = _prune_recorded_detours_indexed(commands)
+    return pruned, notes
 
 
 def _has_xy_coordinate_mapping(value: Any) -> bool:
@@ -313,6 +418,13 @@ def _record_dynamic_run_as_strict_case(
         commands = collector.collect(events)
         command_mapping = []
     commands = _sanitize_recorded_commands(commands)
+    if command_mapping and len(command_mapping) == len(commands):
+        commands, kept_indices, pruning_notes = _prune_recorded_detours_indexed(commands)
+        command_mapping = [{**command_mapping[orig_idx], "command_index": new_idx} for new_idx, orig_idx in enumerate(kept_indices)]
+    else:
+        commands, pruning_notes = _prune_recorded_detours(commands)
+    if pruning_notes:
+        collector.warnings.extend(pruning_notes)
     coordinate_violations = _find_absolute_coordinate_commands(commands)
 
     if coordinate_violations:

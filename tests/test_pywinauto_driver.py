@@ -4044,3 +4044,48 @@ def test_ui_snapshot_and_assert_not_visible_retry_transient_com_error(monkeypatc
         assert sleeps == []
     finally:
         driver.close()
+
+
+@pytest.mark.parametrize("clear", [True, False])
+def test_type_text_waits_for_focus_and_clear_settle(monkeypatch: pytest.MonkeyPatch, clear: bool) -> None:
+    hwnd = 7010
+    events: list[str] = []
+    window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
+
+    class _Control:
+        def click_input(self) -> None:
+            events.append("click_input")
+
+        def set_focus(self) -> None:
+            events.append("set_focus")
+
+        def type_keys(self, text: str, **kwargs: Any) -> None:
+            events.append(f"type_keys:{text}:with_spaces={kwargs.get('with_spaces')}:set_foreground={kwargs.get('set_foreground')}")
+
+    def _fake_sleep(seconds: float) -> None:
+        events.append(f"sleep:{seconds:.3f}")
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    driver._bound_handle = hwnd
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_control_with_retry_flag", lambda _params: (_Control(), False))
+    monkeypatch.setattr(driver, "_is_win32_window", lambda handle: handle == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _handle: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: hwnd)
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=_fake_sleep))
+
+    try:
+        result = driver.type_text(WindowsTypeTextParams(locator={"control_type": "Edit", "automation_id": "view_1017"}, text="https://example.com", clear=clear))
+        assert result["status"] == "passed"
+        expected = ["click_input", "set_focus"]
+        if clear:
+            expected.append("type_keys:^a{BACKSPACE}:with_spaces=True:set_foreground=False")
+        expected.extend(
+            [
+                f"sleep:{_pywinauto._TYPE_TEXT_CLEAR_SETTLE_SECONDS:.3f}",
+                "type_keys:https://example.com:with_spaces=True:set_foreground=False",
+            ]
+        )
+        assert events == expected
+    finally:
+        driver.close()

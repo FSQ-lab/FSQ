@@ -2358,7 +2358,10 @@ def test_windows_title_re_yaml_reaches_driver_through_step_runner(monkeypatch, t
     ],
 )
 def test_windows_elements_order_uses_live_scoped_bounds(monkeypatch, overrides, third_title, category, actual_order) -> None:
+    from fsq_agent.drivers.windows import _pywinauto
     from fsq_agent.drivers.windows._pywinauto import PywinautoWindowsDriver
+
+    monkeypatch.setattr(_pywinauto, "_ASSERT_ELEMENTS_ORDER_WAIT_SECONDS", 0.0)
 
     def control(title, x, y, *, visible=True, width=10, runtime_id=(1, 1)):
         return SimpleNamespace(
@@ -3496,7 +3499,7 @@ def test_pywinauto_driver_assert_elements_order_retries_transient_com_error(monk
     assert calls == 3
     assert len(sleeps) == 1
 
-    # Genuine LookupError must remain single-snapshot (no retry/sleep).
+    # Genuine LookupError with require_all=False must remain single-snapshot (no retry/sleep).
     sleeps.clear()
     lookup_calls = 0
 
@@ -3506,7 +3509,12 @@ def test_pywinauto_driver_assert_elements_order_retries_transient_com_error(monk
         raise LookupError("not found")
 
     monkeypatch.setattr(driver, "_visible_control_from_locator", missing_control)
-    missing_result = driver._assert_elements_order(params)
+    optional_params = WindowsAssertElementsOrderParams(
+        direction="horizontal",
+        require_all=False,
+        elements=params.elements,
+    )
+    missing_result = driver._assert_elements_order(optional_params)
     assert missing_result["status"] == "failed"
     assert missing_result["failure_category"] == "target_resolution_error"
     assert missing_result["output"]["missing_indexes"] == [0, 1]

@@ -15,6 +15,7 @@ from fsq_agent.drivers.windows._decision_locator import (
     format_compact_decision_state,
     snapshot_fingerprint,
 )
+from fsq_agent.models import WindowsAssertNotVisibleParams, WindowsLocator, WindowsTextAssertion
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -22,20 +23,52 @@ if TYPE_CHECKING:
     from fsq_agent.adapters.coding_agent._harness_tools import HarnessToolAdapter
 
 DECISION_SUBGOAL_TOOL_NAME = "run_ui_subgoal"
-MAX_STEPS_PER_CALL = 15
+MAX_STEPS_PER_CALL = 30
 MAX_RETRIES_PER_STEP = 2
-STEP_ACTION_CONFIDENCE_THRESHOLD = 0.70
-TARGET_CONFIDENCE_THRESHOLD = 0.80
+STEP_ACTION_CONFIDENCE_THRESHOLD = 0.45
+EXECUTE_ACTION_CONFIDENCE_THRESHOLD = 0.35
+TARGET_CONFIDENCE_THRESHOLD = 0.70
 STALL_UNCHANGED_LIMIT = 2
 DECISION_TIMEOUT_SECONDS = 10.0
-WALL_CLOCK_BUDGET_SECONDS = 60.0
+WALL_CLOCK_BUDGET_SECONDS = 240.0
 SNAPSHOT_RETRY_DELAY_SECONDS = 0.3
 SCROLL_WHEEL_DIST = 5
 DEFAULT_WAIT_MS = 500
 MIN_WAIT_MS = 50
 MAX_WAIT_MS = 5000
-MAX_DECISION_CALLS_PER_SUBGOAL = 6
-_VALID_STEP_ACTIONS = frozenset({"click", "type_text", "press_key", "wait"})
+MAX_DECISION_CALLS_PER_SUBGOAL = 25
+_GROUNDED_CAPABILITIES = {
+    "click": "click_on",
+    "right_click": "right_click_on",
+    "hover": "hover_on",
+    "type_text": "type_text",
+    "assert_visible": "assert_visible",
+    "assert_state": "assert_state",
+}
+_ACTION_INPUTS = {
+    "launch_app": {"target", "args", "wait_ms"},
+    **{action: {"goal"} for action in _GROUNDED_CAPABILITIES},
+    "type_text": {"goal", "text", "clear"},
+    "assert_state": {"goal", "state"},
+    "assert_not_visible": {"locator"},
+    "press_key": {"key"},
+    "wait": {"duration_ms"},
+    "kill_app": {"target"},
+}
+_STEP_FIELDS = {"action"}.union(*_ACTION_INPUTS.values())
+_NO_TARGET_MATCH = "NO_MATCH"
+_STATE_CHECKS = ("enabled", "visible", "focused", "selected", "checked")
+_STATE_FLAGS = (*_STATE_CHECKS, "optional")
+_ABSENCE_LOCATOR_FIELDS = tuple(field for field in WindowsLocator.model_fields if field != "index")
+
+
+def _strict_object(properties: dict[str, Any], *, nullable: bool = False) -> dict[str, Any]:
+    return {
+        "type": ["object", "null"] if nullable else "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
 
 
 def supports_decision_subgoal(
@@ -68,25 +101,22 @@ def build_decision_subgoal_tool(
     wall_clock_budget_seconds: float = WALL_CLOCK_BUDGET_SECONDS,
 ) -> ToolBinding:
     """Build the dynamic-only run_ui_subgoal AgentTool for Windows Explore runs."""
-    params_schema: dict[str, Any] = {
-        "type": "object",
-        "properties": {
+    params_schema = _strict_object(
+        {
             "steps": {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": MAX_STEPS_PER_CALL,
-                "description": ("Ordered sequence of 1..15 atomic UI steps executed one by one. Each step advances deterministically after the previous step succeeds."),
-                "items": {
-                    "type": "object",
-                    "properties": {
+                "description": f"Ordered sequence of 1..{MAX_STEPS_PER_CALL} Windows steps. Use null for fields that do not apply to a step.",
+                "items": _strict_object(
+                    {
                         "action": {
                             "type": "string",
-                            "enum": ["click", "type_text", "press_key", "wait"],
-                            "description": "Atomic UI action type for this step.",
+                            "enum": list(_ACTION_INPUTS),
                         },
                         "goal": {
                             "type": ["string", "null"],
-                            "description": "Required for click and type_text: short description of the single target control.",
+                            "description": "For click, right_click, hover, type_text, assert_visible, and assert_state: describe the single target control.",
                         },
                         "text": {
                             "type": ["string", "null"],
@@ -100,10 +130,40 @@ def build_decision_subgoal_tool(
                             "type": ["integer", "null"],
                             "description": "Optional for wait: wait duration in milliseconds (default 500, range 50..5000).",
                         },
+                        "target": {
+                            "type": ["string", "null"],
+                            "description": "Descriptive name of the configured app; required for launch_app, optional for kill_app. Does not change the configured target.",
+                        },
+                        "args": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": "Optional extra arguments for launch_app.",
+                        },
+                        "wait_ms": {"type": ["integer", "null"], "description": f"Optional wait after launch_app (1..{MAX_WAIT_MS} ms)."},
+                        "clear": {"type": ["boolean", "null"], "description": "For type_text, clear before typing (default true)."},
+                        "locator": {
+                            **_strict_object({field: {"type": ["string", "null"]} for field in _ABSENCE_LOCATOR_FIELDS}, nullable=True),
+                            "description": "For assert_not_visible: an explicit stable Windows locator. No index or snapshot ref.",
+                        },
+                        "state": {
+                            **_strict_object(
+                                {
+                                    **{field: {"type": ["boolean", "null"]} for field in _STATE_FLAGS},
+                                    "text": _strict_object(
+                                        {
+                                            "contains": {"type": ["string", "null"]},
+                                            "equals": {"type": ["string", "null"]},
+                                            "attribute": {"type": ["string", "null"], "enum": ["auto", "value", "title", "text", None]},
+                                        },
+                                        nullable=True,
+                                    ),
+                                },
+                                nullable=True,
+                            ),
+                            "description": "For assert_state: at least one boolean state check or a text predicate with exactly one of contains/equals.",
+                        },
                     },
-                    "required": ["action", "goal", "text", "key", "duration_ms"],
-                    "additionalProperties": False,
-                },
+                ),
             },
             "capture_final_snapshot": {
                 "type": ["boolean", "null"],
@@ -111,10 +171,8 @@ def build_decision_subgoal_tool(
                     "Optional (default false): set true only when you need a fresh full ui_snapshot XML immediately after all steps succeed. Early blocked/stalled exits always return ui_snapshot."
                 ),
             },
-        },
-        "required": ["steps", "capture_final_snapshot"],
-        "additionalProperties": False,
-    }
+        }
+    )
 
     async def _emit(payload: dict[str, Any]) -> None:
         if on_decision_event is None:
@@ -134,25 +192,47 @@ def build_decision_subgoal_tool(
                 raise asyncio.CancelledError() from exc
             raise
 
+    def _invalid_input(message: str, *, failed_step_index: int | None = None, remaining_steps_count: int = 0) -> str:
+        return _format_result(
+            status="unavailable",
+            reason="invalid_input",
+            steps_executed=[],
+            failed_step_index=failed_step_index,
+            remaining_steps_count=remaining_steps_count,
+            ui_snapshot=None,
+            model_name=decision_model.model_name,
+            decision_calls=0,
+            decision_input_tokens=0,
+            decision_latency_ms_total=0,
+            hint=f"{message} No steps ran; correct the input and submit the full queue in one run_ui_subgoal call.",
+        )
+
+    async def on_invalid_input(failure: ToolInputFailure) -> str:
+        return _invalid_input(failure.message)
+
     async def invoke(call: ToolCall) -> str:
         args = call.arguments
         if not isinstance(args, dict):
-            raise ToolInputFailure("Tool arguments must be a JSON object.")
+            return _invalid_input("Tool arguments must be a JSON object.")
+        if args.keys() - params_schema["properties"].keys():
+            return _invalid_input("Only steps and capture_final_snapshot are accepted.")
+        capture_final_snapshot = args.get("capture_final_snapshot")
+        if capture_final_snapshot is not None and not isinstance(capture_final_snapshot, bool):
+            return _invalid_input("capture_final_snapshot must be a boolean or null.")
 
-        parsed_steps, error_hint = _parse_steps(args.get("steps"))
-        if parsed_steps is None:
-            return _format_result(
-                status="unavailable",
-                reason="invalid_input",
-                steps_executed=[],
-                failed_step_index=0,
-                ui_snapshot=None,
-                model_name=decision_model.model_name,
-                decision_calls=0,
-                decision_input_tokens=0,
-                decision_latency_ms_total=0,
-                hint=error_hint or "steps must be a valid array of 1..15 atomic step objects.",
-            )
+        raw_steps = args.get("steps")
+        if not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= MAX_STEPS_PER_CALL:
+            return _invalid_input(f"Supply a queue of 1..{MAX_STEPS_PER_CALL} step objects.")
+        parsed_steps: list[dict[str, Any]] = []
+        for idx, raw_step in enumerate(raw_steps):
+            try:
+                parsed_steps.append(_parse_step(raw_step))
+            except (TypeError, ValueError) as exc:
+                return _invalid_input(
+                    f"steps[{idx}]: {exc}.",
+                    failed_step_index=idx,
+                    remaining_steps_count=len(raw_steps) - idx - 1,
+                )
 
         harness = harness_adapter.harness
         steps_executed: list[dict[str, Any]] = []
@@ -162,6 +242,7 @@ def build_decision_subgoal_tool(
         decision_latency_ms_total = 0
         model_name = decision_model.model_name
         current_xml: str | None = None
+        latest_xml: str | None = None
 
         def _done(
             status: str,
@@ -171,12 +252,20 @@ def build_decision_subgoal_tool(
             xml: str | None,
             hint: str,
         ) -> str:
+            remaining = 0
+            if failed_step_index is not None:
+                remaining = len(parsed_steps) - failed_step_index - 1
+                hint += (
+                    " Inspect and recover only the failed step; do not repeat completed actions or mutations with uncertain effects."
+                    " If steps remain, submit all steps after the failed step in one run_ui_subgoal call."
+                )
             return _format_result(
                 status=status,
                 reason=reason,
                 steps_executed=steps_executed,
                 failed_step_index=failed_step_index,
-                ui_snapshot=xml,
+                remaining_steps_count=remaining,
+                ui_snapshot=xml if status == "done" else xml or latest_xml,
                 model_name=model_name,
                 decision_calls=decision_calls,
                 decision_input_tokens=decision_input_tokens,
@@ -197,7 +286,28 @@ def build_decision_subgoal_tool(
                 return False, step_result.error_message or f"{action_name} returned status={step_result.status}"
             return True, None
 
-        capture_final_snapshot = bool(args.get("capture_final_snapshot") is True)
+        def _record_dispatch(
+            step_idx: int,
+            action_name: str,
+            operation: str,
+            params: dict[str, Any],
+            target: str,
+        ) -> tuple[bool, str | None]:
+            ok, err = _dispatch(action_name, params)
+            status = "passed" if ok else "failed"
+            steps_executed.append(
+                {
+                    "step_index": step_idx,
+                    "operation": operation,
+                    "action_name": action_name,
+                    "target": target,
+                    "status": status,
+                    **({"locator": params["locator"]} if "locator" in params else {}),
+                }
+            )
+            recent_actions.append({"step": len(steps_executed), "op": operation, "target": target, "status": status})
+            return ok, err
+
         invocation_started = time.perf_counter()
 
         def _budget_exceeded() -> bool:
@@ -215,19 +325,10 @@ def build_decision_subgoal_tool(
                     hint=f"Wall-clock budget ({wall_clock_budget_seconds:.0f}s) exceeded before step {step_idx}. Inspect ui_snapshot and continue.",
                 )
             action_kind = step_spec["action"]
-            if action_kind == "press_key":
-                key_chord = step_spec["key"]
-                ok, err = _dispatch("press_key", {"key": key_chord})
+            if action_kind not in _GROUNDED_CAPABILITIES:
+                action_name = "wait_ms" if action_kind == "wait" else action_kind
+                ok, err = _record_dispatch(step_idx, action_name, action_kind.upper(), step_spec["params"], step_spec["target"])
                 current_xml = None
-                step_record = {
-                    "step_index": step_idx,
-                    "operation": "PRESS_KEY",
-                    "action_name": "press_key",
-                    "target": key_chord,
-                    "status": "passed" if ok else "failed",
-                }
-                steps_executed.append(step_record)
-                recent_actions.append({"step": len(steps_executed), "op": "PRESS_KEY", "target": key_chord, "status": step_record["status"]})
                 if not ok:
                     latest = await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds)
                     return _done(
@@ -235,35 +336,29 @@ def build_decision_subgoal_tool(
                         "step_failed",
                         failed_step_index=step_idx,
                         xml=latest,
-                        hint=f"Step {step_idx} (press_key {key_chord!r}) failed: {err}. Inspect ui_snapshot and recover.",
+                        hint=f"Step {step_idx} ({action_name}) failed: {err}.",
                     )
+                if action_kind == "launch_app" and (launch_wait := step_spec["wait_ms"]) is not None:
+                    _check_cancel()
+                    if _budget_exceeded():
+                        return _done(
+                            "blocked",
+                            "time_budget_exceeded",
+                            failed_step_index=step_idx,
+                            xml=await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds),
+                            hint=f"Launch passed but the time budget expired before its {launch_wait} ms wait; do not relaunch.",
+                        )
+                    ok, err = _record_dispatch(step_idx, "wait_ms", "WAIT", {"duration_ms": launch_wait}, f"wait {launch_wait}ms")
+                    if not ok:
+                        return _done(
+                            "blocked",
+                            "step_failed",
+                            failed_step_index=step_idx,
+                            xml=await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds),
+                            hint=f"Launch passed but the post-launch wait failed: {err}. Recover the wait only; do not relaunch.",
+                        )
                 continue
 
-            if action_kind == "wait":
-                duration_ms = step_spec["duration_ms"]
-                ok, err = _dispatch("wait_ms", {"duration_ms": duration_ms})
-                current_xml = None
-                step_record = {
-                    "step_index": step_idx,
-                    "operation": "WAIT",
-                    "action_name": "wait_ms",
-                    "target": f"wait {duration_ms}ms",
-                    "status": "passed" if ok else "failed",
-                }
-                steps_executed.append(step_record)
-                recent_actions.append({"step": len(steps_executed), "op": "WAIT", "target": f"{duration_ms}ms", "status": step_record["status"]})
-                if not ok:
-                    latest = await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds)
-                    return _done(
-                        "blocked",
-                        "step_failed",
-                        failed_step_index=step_idx,
-                        xml=latest,
-                        hint=f"Step {step_idx} (wait_ms {duration_ms}) failed: {err}.",
-                    )
-                continue
-
-            # Decision-grounded single-step loop for click / type_text (with up to MAX_RETRIES_PER_STEP scroll/wait retries)
             step_goal = step_spec["goal"]
             unchanged_streak = 0
             last_fingerprint: str | None = None
@@ -287,10 +382,7 @@ def build_decision_subgoal_tool(
                         "decision_budget_exceeded",
                         failed_step_index=step_idx,
                         xml=latest,
-                        hint=(
-                            f"Decision call budget ({MAX_DECISION_CALLS_PER_SUBGOAL}) reached at step {step_idx} ('{step_goal}'). "
-                            "Hand off to the main model: inspect ui_snapshot/screenshot and continue with direct tools."
-                        ),
+                        hint=(f"Decision call budget ({MAX_DECISION_CALLS_PER_SUBGOAL}) reached at step {step_idx} ('{step_goal}'). Use the snapshot or screenshot to recover this step."),
                     )
                 if current_xml is None:
                     current_xml = await _peek_or_capture_snapshot(harness, snapshot_retry_delay_seconds)
@@ -302,6 +394,7 @@ def build_decision_subgoal_tool(
                         xml=None,
                         hint=f"Failed to capture Windows ui_snapshot at step {step_idx}. Verify the target window is active.",
                     )
+                latest_xml = current_xml
 
                 extraction = _safe_extract_candidates(harness, current_xml)
                 if extraction is None:
@@ -324,21 +417,19 @@ def build_decision_subgoal_tool(
                 candidates = extraction.candidates
                 fingerprint = snapshot_fingerprint(candidates)
                 candidates_by_key = {str(c.idx): c for c in candidates}
+                target_head_name = f"{action_kind}_target"
+                op_label = action_kind.upper()
                 if action_kind == "click":
                     target_choices = {str(c.idx): c.description for c in candidates if c.clickable}
-                    target_head_name = "click_target"
-                    op_label = "CLICK"
-                    exec_desc = f"Click the visible control matching: {step_goal}"
-                else:
+                elif action_kind == "type_text":
                     target_choices = {str(c.idx): c.description for c in candidates if c.editable}
-                    target_head_name = "type_text_target"
-                    op_label = "TYPE_TEXT"
-                    exec_desc = f"Type into the visible editable control matching: {step_goal}"
+                else:
+                    target_choices = {str(c.idx): c.description for c in candidates}
 
                 scroll_locator = _find_scrollable_locator(harness, current_xml, candidates) if attempt < MAX_RETRIES_PER_STEP else None
                 step_actions: dict[str, str] = {}
                 if target_choices:
-                    step_actions["EXECUTE"] = exec_desc
+                    step_actions["EXECUTE"] = f"Perform {action_kind} now on the visible candidate matching: {step_goal}"
                 if scroll_locator is not None:
                     step_actions["SCROLL_DOWN"] = "Target control is not visible yet; scroll down to reveal it."
                     step_actions["SCROLL_UP"] = "Target control is not visible yet; scroll up to reveal it."
@@ -351,17 +442,31 @@ def build_decision_subgoal_tool(
                     questions.append(
                         ChoiceQuestion(
                             name="step_action",
-                            instructions=f"Decide whether to execute this single UI step now ('{step_goal}'), scroll/wait to reveal the control, or report BLOCKED.",
+                            instructions=(
+                                f"For this single UI step ('{step_goal}'), prefer EXECUTE whenever a matching target control is visible "
+                                "in the candidates. Only choose SCROLL, WAIT, or BLOCKED when no matching control is visible."
+                            ),
                             choices=step_actions,
                         )
                     )
-                if len(target_choices) >= 2:
+                if target_choices:
+                    head_choices = target_choices
+                    if len(target_choices) == 1:
+                        head_choices = {**target_choices, _NO_TARGET_MATCH: "The candidate does not match the requested control."}
                     questions.append(
                         ChoiceQuestion(
                             name=target_head_name,
                             instructions=f"If step_action is EXECUTE, choose the exact control idx for: {step_goal}",
-                            choices=target_choices,
+                            choices=head_choices,
                         )
+                    )
+                if not questions:
+                    return _done(
+                        "blocked",
+                        "step_retries_exhausted",
+                        failed_step_index=step_idx,
+                        xml=current_xml,
+                        hint=f"No eligible target candidates or retries remain at step {step_idx}.",
                     )
 
                 compact_state = format_compact_decision_state(
@@ -371,6 +476,7 @@ def build_decision_subgoal_tool(
                 )
 
                 started = time.perf_counter()
+                decision_calls += 1
                 try:
                     decision = await asyncio.wait_for(
                         decision_model.decide(
@@ -408,19 +514,14 @@ def build_decision_subgoal_tool(
                     )
 
                 step_latency = int((time.perf_counter() - started) * 1000)
-                decision_calls += 1
                 decision_latency_ms_total += step_latency
                 step_tokens = decision.usage.input_tokens if decision.usage is not None else 0
                 decision_input_tokens += step_tokens
                 if decision.model:
                     model_name = decision.model
 
-                if len(step_actions) == 1:
-                    chosen_action = next(iter(step_actions))
-                    action_conf = 1.0
-                else:
-                    chosen_action = decision.choice_answers.get("step_action", "")
-                    action_conf = float(decision.choice_confidences.get("step_action", 0.0))
+                chosen_action = decision.choice_answers.get("step_action", "")
+                action_conf = float(decision.choice_confidences.get("step_action", 0.0))
 
                 if chosen_action == "BLOCKED" or chosen_action not in step_actions:
                     await _emit(
@@ -443,7 +544,8 @@ def build_decision_subgoal_tool(
                         hint=f"Decision model reported BLOCKED at step {step_idx} ('{step_goal}'). Inspect ui_snapshot and handle directly.",
                     )
 
-                if action_conf < STEP_ACTION_CONFIDENCE_THRESHOLD:
+                action_threshold = EXECUTE_ACTION_CONFIDENCE_THRESHOLD if chosen_action == "EXECUTE" else STEP_ACTION_CONFIDENCE_THRESHOLD
+                if action_conf < action_threshold:
                     await _emit(
                         {
                             "decision_model": model_name,
@@ -461,7 +563,7 @@ def build_decision_subgoal_tool(
                         "low_confidence",
                         failed_step_index=step_idx,
                         xml=current_xml,
-                        hint=f"Low step_action confidence ({action_conf:.2f} < {STEP_ACTION_CONFIDENCE_THRESHOLD}) at step {step_idx}. Inspect ui_snapshot.",
+                        hint=f"Low step_action confidence ({action_conf:.2f} < {action_threshold}) at step {step_idx}. Inspect ui_snapshot.",
                     )
 
                 if chosen_action == "WAIT":
@@ -609,26 +711,9 @@ def build_decision_subgoal_tool(
                         hint=f"Could not compile unique stable locator at step {step_idx}. Use ui_snapshot directly.",
                     )
 
-                if action_kind == "click":
-                    action_name = "click_on"
-                    action_params: dict[str, Any] = {"locator": compiled_locator}
-                    target_desc = cand.description
-                else:
-                    action_name = "type_text"
-                    action_params = {"locator": compiled_locator, "text": step_spec["text"], "clear": True}
-                    target_desc = f"{cand.description} <= {step_spec['text']!r}"
-
-                ok, err = _dispatch(action_name, action_params)
-                step_record = {
-                    "step_index": step_idx,
-                    "operation": op_label,
-                    "action_name": action_name,
-                    "target": target_desc,
-                    "locator": compiled_locator,
-                    "status": "passed" if ok else "failed",
-                }
-                steps_executed.append(step_record)
-                recent_actions.append({"step": len(steps_executed), "op": op_label, "target": target_desc, "status": step_record["status"]})
+                action_name = _GROUNDED_CAPABILITIES[action_kind]
+                action_params = {"locator": compiled_locator, **step_spec["params"]}
+                ok, err = _record_dispatch(step_idx, action_name, op_label, action_params, cand.description)
                 await _emit(
                     {
                         "decision_model": model_name,
@@ -682,61 +767,100 @@ def build_decision_subgoal_tool(
     return ToolBinding(
         name=DECISION_SUBGOAL_TOOL_NAME,
         description=(
-            "Execute an ordered sequence of 2..15 consecutive atomic Windows UI steps (click, type_text, press_key, wait) "
-            "using the fast decision model for single-step control grounding. Prefer direct single-step tools for 1-step "
-            "actions. Each step runs only after the previous step succeeds and records standard deterministic platform steps."
+            f"Execute an entire ordered Windows case of 1..{MAX_STEPS_PER_CALL} supported steps in one call, from launch through "
+            "interactions, deterministic assertions, and teardown. Only the active step is grounded. Each successful step records "
+            "standard deterministic capabilities; on early stop, recover the failed step and resume the remaining queue."
         ),
         parameters_schema=params_schema,
         invoke=invoke,
+        on_invalid_input=on_invalid_input,
         strict=True,
     )
 
 
-def _parse_steps(raw_steps: object) -> tuple[list[dict[str, Any]] | None, str | None]:
-    if not isinstance(raw_steps, list) or not (1 <= len(raw_steps) <= MAX_STEPS_PER_CALL):
-        return None, f"steps must be a list of 1..{MAX_STEPS_PER_CALL} step objects."
-    parsed: list[dict[str, Any]] = []
-    for idx, item in enumerate(raw_steps):
-        if not isinstance(item, dict):
-            return None, f"steps[{idx}] must be an object."
-        action = item.get("action")
-        if not isinstance(action, str) or action not in _VALID_STEP_ACTIONS:
-            return None, f"steps[{idx}].action must be one of click, type_text, press_key, wait."
-        if action == "click":
-            goal = item.get("goal")
-            if not isinstance(goal, str) or not goal.strip():
-                return None, f"steps[{idx}].goal must be a non-empty string for click."
-            parsed.append({"action": "click", "goal": goal.strip()})
-        elif action == "type_text":
-            goal = item.get("goal")
+def _parse_step(item: object) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise TypeError("step must be an object")
+    if item.keys() - _STEP_FIELDS:
+        raise ValueError("step contains fields not declared in the tool schema")
+    action = item.get("action")
+    if not isinstance(action, str) or action not in _ACTION_INPUTS:
+        raise ValueError(f"action must be one of {', '.join(_ACTION_INPUTS)}")
+    inapplicable = sorted(field for field, value in item.items() if field != "action" and value is not None and field not in _ACTION_INPUTS[action])
+    if inapplicable:
+        raise ValueError(f"fields not applicable to {action}: {', '.join(inapplicable)}")
+    params: dict[str, Any] = {}
+    if action in _GROUNDED_CAPABILITIES:
+        goal = _nonempty_string(item.get("goal"), "goal")
+        if action == "type_text":
             text = item.get("text")
-            if not isinstance(goal, str) or not goal.strip():
-                return None, f"steps[{idx}].goal must be a non-empty string for type_text."
-            if not isinstance(text, str) or not text.strip():
-                return None, f"steps[{idx}].text must be a non-empty literal string for type_text."
-            parsed.append({"action": "type_text", "goal": goal.strip(), "text": text})
-        elif action == "press_key":
-            key = item.get("key")
-            if not isinstance(key, str) or not key.strip():
-                return None, f"steps[{idx}].key must be a non-empty string for press_key."
-            parsed.append({"action": "press_key", "key": key.strip()})
-        else:  # wait
-            raw_dur = item.get("duration_ms")
-            if raw_dur is None:
-                duration_ms = DEFAULT_WAIT_MS
-            elif isinstance(raw_dur, bool) or not isinstance(raw_dur, int) or not (MIN_WAIT_MS <= raw_dur <= MAX_WAIT_MS):
-                return None, f"steps[{idx}].duration_ms must be an integer between {MIN_WAIT_MS} and {MAX_WAIT_MS}."
-            else:
-                duration_ms = raw_dur
-            parsed.append({"action": "wait", "duration_ms": duration_ms})
-    return parsed, None
+            _nonempty_string(text, "literal text")
+            clear = item.get("clear")
+            if clear is not None and not isinstance(clear, bool):
+                raise ValueError("clear must be a boolean or null")
+            params = {"text": text, "clear": True if clear is None else clear}
+        elif action == "assert_state":
+            params = _parse_assertion_state(item.get("state"))
+        return {"action": action, "goal": goal, "params": params}
+    if action == "press_key":
+        key = _nonempty_string(item.get("key"), "key")
+        return {"action": action, "target": key, "params": {"key": key}}
+    if action == "wait":
+        duration = item.get("duration_ms")
+        if duration is None:
+            duration = DEFAULT_WAIT_MS
+        if type(duration) is not int or not MIN_WAIT_MS <= duration <= MAX_WAIT_MS:
+            raise ValueError(f"duration_ms must be an integer between {MIN_WAIT_MS} and {MAX_WAIT_MS}")
+        return {"action": action, "target": f"wait {duration}ms", "params": {"duration_ms": duration}}
+    if action == "assert_not_visible":
+        locator = item.get("locator")
+        if not isinstance(locator, dict) or locator.keys() - _ABSENCE_LOCATOR_FIELDS:
+            raise ValueError("assert_not_visible requires a Windows locator without index or undeclared fields")
+        assertion = WindowsAssertNotVisibleParams.model_validate({"locator": locator}, strict=True)
+        return {"action": action, "target": "absent control", "params": assertion.model_dump(exclude_none=True)}
+
+    target = item.get("target")
+    if action == "kill_app":
+        return {"action": action, "target": "configured app" if target is None else _nonempty_string(target, "target"), "params": {}}
+    target = _nonempty_string(target, "target")
+    launch_args = item.get("args")
+    if launch_args is not None:
+        if not isinstance(launch_args, list) or any(not isinstance(arg, str) for arg in launch_args):
+            raise ValueError("args must be a list of strings or null")
+        params["extra_args"] = launch_args
+    wait_ms = item.get("wait_ms")
+    if wait_ms is not None and (type(wait_ms) is not int or not 1 <= wait_ms <= MAX_WAIT_MS):
+        raise ValueError(f"wait_ms must be an integer between 1 and {MAX_WAIT_MS}")
+    return {"action": action, "target": target, "params": params, "wait_ms": wait_ms}
+
+
+def _nonempty_string(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    return value.strip()
+
+
+def _parse_assertion_state(raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict) or raw.keys() - {*_STATE_FLAGS, "text"}:
+        raise ValueError("state must use only text, enabled, visible, focused, selected, checked, or optional")
+    state: dict[str, Any] = {}
+    for field in _STATE_FLAGS:
+        value = raw.get(field)
+        if value is not None:
+            if not isinstance(value, bool):
+                raise ValueError(f"state.{field} must be a boolean or null")
+            state[field] = value
+    text = raw.get("text")
+    if text is not None:
+        if isinstance(text, dict) and "attribute" in text and text["attribute"] is None:
+            text = {key: value for key, value in text.items() if key != "attribute"}
+        state["text"] = WindowsTextAssertion.model_validate(text, strict=True).model_dump(exclude_none=True, exclude_unset=True)
+    elif not any(field in state for field in _STATE_CHECKS):
+        raise ValueError("state requires a text predicate or at least one boolean state check")
+    return state
 
 
 def _pick_choice(decision: Any, head_name: str, choices: dict[str, str]) -> tuple[str | None, float]:
-    if not choices:
-        return None, 0.0
-    if len(choices) == 1:
-        return next(iter(choices)), 1.0
     chosen = decision.choice_answers.get(head_name)
     if chosen not in choices:
         return None, 0.0
@@ -794,6 +918,7 @@ def _format_result(
     reason: str,
     steps_executed: list[dict[str, Any]],
     failed_step_index: int | None,
+    remaining_steps_count: int,
     ui_snapshot: str | None,
     model_name: str,
     decision_calls: int,
@@ -806,6 +931,7 @@ def _format_result(
             "status": status,
             "reason": reason,
             "failed_step_index": failed_step_index,
+            "remaining_steps_count": remaining_steps_count,
             "steps_executed": steps_executed,
             "ui_snapshot": ui_snapshot,
             "metrics": {

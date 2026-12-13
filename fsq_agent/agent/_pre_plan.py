@@ -108,8 +108,10 @@ most two concise root queries per unchanged scope, then switch if authorized, ne
 If a default segment has no match, check relevant permitted adjacent tabs before declaring absence. When snapshot text
 is duplicated, use a unique structured locator from current evidence on the first attempt.
 Reuse unambiguous locators for same-view actions; refresh ui_snapshot at navigation, modal/sheet changes, or dynamic
-results. On Windows when run_ui_subgoal is available, batch >=2 consecutive pure UI interaction steps into one
-run_ui_subgoal(steps=[...]) call (requesting capture_final_snapshot=true only when an immediate assertion needs fresh XML).
+results. For Windows, plan the entire case upfront in execution order so Explore can submit supported launch, interactions,
+deterministic assertions, and teardown in one run_ui_subgoal(steps=[...]) call if that tool is available there. Preserve the
+order of operations that need separate tools, such as assert_with_ai, read_knowledge_page, and runtimeSecret entry. If the
+queue stops early during Explore, recover only the failed step, then resume the remaining supported steps together.
 On definitive locator failure, use a unique correction supported by current evidence, or refresh the relevant
 scope once before a changed attempt. Reserve assertions for goal-required checkpoints and final verification.
 Use result.to_page_id values from page element operations when describing navigation between pages.

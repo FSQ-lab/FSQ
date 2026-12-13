@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
+import yaml
 
 from fsq_agent.adapters.coding_agent._decision_subgoal import (
     DECISION_SUBGOAL_TOOL_NAME,
@@ -25,7 +26,9 @@ from fsq_agent.agent_engine import (
     NoulQuestion,
     ToolCall,
 )
+from fsq_agent.agent_engine._runner import _invoke_tool
 from fsq_agent.agent_engine._systemone_backend import SystemOneDecisionModel
+from fsq_agent.drivers._capabilities import WINDOWS_DRIVER_ACTION_CATALOG
 from fsq_agent.drivers.windows._decision_locator import (
     compile_stable_locator,
     extract_candidates,
@@ -52,6 +55,9 @@ from fsq_agent.providers._github_copilot import (
     is_github_copilot_decision_model_available,
 )
 from fsq_agent.providers._session import ModelProviderSession
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # 1. agent_engine: SystemOneDecisionModel
@@ -465,11 +471,12 @@ class _FakeDecisionModel:
 
 
 class _FakeWindowsHarness:
-    def __init__(self, xml_sequence: list[str | None] | None = None, *, cached_xml: str | None = None) -> None:
+    def __init__(self, xml_sequence: list[str | None] | None = None, *, cached_xml: str | None = None, fail_action: str | None = None) -> None:
         self._xml_sequence = list(xml_sequence) if xml_sequence is not None else [_SAMPLE_XML]
         self._cached_xml = cached_xml
         self.capture_calls = 0
         self.invoked_steps: list[Any] = []
+        self.fail_action = fail_action
 
     def action_space(self) -> list[HarnessFunctionSchema]:
         locator_schema = {
@@ -575,6 +582,19 @@ class _FakeWindowsHarness:
                     "additionalProperties": False,
                 },
             ),
+            *(
+                HarnessFunctionSchema(
+                    name=definition.canonical_name,
+                    description=definition.action_name,
+                    platform="windows",
+                    driver_method=definition.method_name,
+                    fsq_action_name=definition.action_name,
+                    metadata={"capability_name": definition.canonical_name, "step_kind": definition.step_kind, "executor_kind": "driver"},
+                    params_json_schema=definition.params_model.model_json_schema(),
+                )
+                for alias, definition in WINDOWS_DRIVER_ACTION_CATALOG.items()
+                if alias in {"launchApp", "killApp", "rightClickOn", "hoverOn", "assertState", "assertNotVisible"} and definition.params_model is not None
+            ),
         ]
 
     def get_context(self) -> HarnessContext:
@@ -589,6 +609,8 @@ class _FakeWindowsHarness:
     def invoke_action(self, step: Any, context: HarnessContext) -> HarnessActionResult:
         self.invoked_steps.append(step)
         self._cached_xml = None
+        if step.action_name == self.fail_action:
+            return HarnessActionResult(status="failed", action_name=step.action_name, error_message="Test dispatch failure")
         return HarnessActionResult(status="passed", action_name=step.action_name, output={"ok": True})
 
     def capture_artifact(self, kind: str, reason: str, step_id: str, phase: str, context: HarnessContext) -> HarnessArtifactRef:
@@ -773,7 +795,7 @@ async def test_run_ui_subgoal_guardrails_low_confidence_stall_and_unavailable() 
             DecisionResult(
                 noul_answers={},
                 choice_answers={"step_action": "EXECUTE", "click_target": save_idx},
-                choice_confidences={"step_action": 0.65, "click_target": 0.99},
+                choice_confidences={"step_action": 0.25, "click_target": 0.99},
                 choice_probabilities={},
             )
         ]
@@ -793,7 +815,7 @@ async def test_run_ui_subgoal_guardrails_low_confidence_stall_and_unavailable() 
             DecisionResult(
                 noul_answers={},
                 choice_answers={"step_action": "EXECUTE", "click_target": save_idx},
-                choice_confidences={"step_action": 0.92, "click_target": 0.72},
+                choice_confidences={"step_action": 0.92, "click_target": 0.60},
                 choice_probabilities={},
             )
         ]
@@ -1075,6 +1097,8 @@ async def test_run_ui_subgoal_partial_progress_reports_failed_step_index() -> No
                     "steps": [
                         {"action": "press_key", "key": "^t"},
                         {"action": "click", "goal": "Click Save"},
+                        {"action": "press_key", "key": "{ENTER}"},
+                        {"action": "kill_app"},
                     ]
                 },
                 call_id="c-part",
@@ -1084,18 +1108,15 @@ async def test_run_ui_subgoal_partial_progress_reports_failed_step_index() -> No
     assert res["status"] == "blocked"
     assert res["reason"] == "low_confidence"
     assert res["failed_step_index"] == 1
+    assert res["remaining_steps_count"] == 2
+    assert "run_ui_subgoal" in res["hint"]
     assert [s["action_name"] for s in res["steps_executed"]] == ["press_key"]
     assert res["ui_snapshot"] == _SAMPLE_XML
 
 
 @pytest.mark.asyncio
 async def test_run_ui_subgoal_does_not_inject_menu_settle_wait_between_click_and_menuitem() -> None:
-    menu_xml = (
-        '<Window title="Edge">'
-        '<Button title="Settings and more (Alt+F)" automation_id="view_1011" />'
-        '<MenuItem title="Settings" class_name="MenuItemView" />'
-        '</Window>'
-    )
+    menu_xml = '<Window title="Edge"><Button title="Settings and more (Alt+F)" automation_id="view_1011" /><MenuItem title="Settings" class_name="MenuItemView" /></Window>'
     ext = extract_candidates(menu_xml)
     btn_idx = str(next(c.idx for c in ext.candidates if c.control_type == "Button"))
     item_idx = str(next(c.idx for c in ext.candidates if c.control_type == "MenuItem"))
@@ -1148,7 +1169,7 @@ async def test_run_ui_subgoal_does_not_inject_menu_settle_wait_between_click_and
 async def test_run_ui_subgoal_enforces_decision_call_budget_cap() -> None:
     ext = extract_candidates(_SAMPLE_XML)
     save_idx = str(next(c.idx for c in ext.candidates if c.title == "Save"))
-    harness = _FakeWindowsHarness(xml_sequence=[_SAMPLE_XML] * 10)
+    harness = _FakeWindowsHarness()
     dm = _FakeDecisionModel(
         [
             DecisionResult(
@@ -1157,7 +1178,7 @@ async def test_run_ui_subgoal_enforces_decision_call_budget_cap() -> None:
                 choice_confidences={"step_action": 0.95, "click_target": 0.95},
                 choice_probabilities={},
             )
-            for _ in range(8)
+            for _ in range(26)
         ]
     )
     tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-cap", platform="windows"), decision_model=dm)
@@ -1165,13 +1186,263 @@ async def test_run_ui_subgoal_enforces_decision_call_budget_cap() -> None:
         await tool.invoke(
             ToolCall(
                 name=DECISION_SUBGOAL_TOOL_NAME,
-                arguments={"steps": [{"action": "click", "goal": f"Click Save {i}"} for i in range(8)]},
+                arguments={"steps": [{"action": "click", "goal": f"Click Save {i}"} for i in range(30)]},
                 call_id="c-cap",
             )
         )
     )
     assert res["status"] == "blocked"
     assert res["reason"] == "decision_budget_exceeded"
-    assert res["failed_step_index"] == 6
-    assert len(res["steps_executed"]) == 6
+    assert res["failed_step_index"] == 25
+    assert res["remaining_steps_count"] == 4
+    assert len(res["steps_executed"]) == len(dm.requests) == 25
     assert res["ui_snapshot"] == _SAMPLE_XML
+
+
+def _execute_control(title: str, *, head: str = "click_target", confidence: float = 0.48) -> DecisionResult:
+    idx = next(c.idx for c in extract_candidates(_SAMPLE_XML).candidates if c.title == title)
+    return DecisionResult(
+        noul_answers={},
+        choice_answers={"step_action": "EXECUTE", head: str(idx)},
+        choice_confidences={"step_action": confidence, head: 0.92},
+        choice_probabilities={},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confidence", [0.48, 0.35])
+async def test_run_ui_subgoal_executes_despite_split_action_confidence(confidence: float) -> None:
+    harness = _FakeWindowsHarness()
+    dm = _FakeDecisionModel([_execute_control("Save", confidence=confidence)])
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-split", platform="windows"), decision_model=dm)
+    res = json.loads(await tool.invoke(ToolCall(name=tool.name, arguments={"steps": [{"action": "click", "goal": "Click Save"}]}, call_id="split")))
+    assert res["status"] == "done"
+    assert harness.invoked_steps[0].params["locator"]["title"] == "Save"
+    assert "matching" in dm.requests[0].questions[0].instructions
+
+
+@pytest.mark.asyncio
+async def test_run_ui_subgoal_dispatches_and_records_full_case(tmp_path: Path) -> None:
+    from fsq_agent.config import Settings
+    from fsq_agent.core import EvidenceRecorder
+    from fsq_agent.execution import RecordingService
+    from fsq_agent.models import HarnessSettings, ReportArtifact, Task, TaskResult, VerificationResult
+
+    harness = _FakeWindowsHarness()
+    edit = next(c.title for c in extract_candidates(_SAMPLE_XML).candidates if c.control_type == "Edit")
+    dm = _FakeDecisionModel(
+        [
+            _execute_control("Save"),
+            _execute_control(edit, head="type_text_target"),
+            _execute_control("Save", head="assert_visible_target"),
+            _execute_control("Save", head="assert_state_target"),
+            _execute_control("Save", head="right_click_target"),
+            _execute_control("Save", head="hover_target"),
+        ]
+    )
+    recorder = EvidenceRecorder(run_id=tmp_path.name, output_dir=tmp_path)
+    adapter = HarnessToolAdapter(harness, run_id=tmp_path.name, platform="windows", evidence_sink=recorder)
+    tool = build_decision_subgoal_tool(harness_adapter=adapter, decision_model=dm)
+    predicate = {"text": {"equals": "Save", "attribute": "title"}, "enabled": True, "checked": False}
+    absent = {"title": "Deleted", "control_type": "Button"}
+    res = json.loads(
+        await tool.invoke(
+            ToolCall(
+                name=tool.name,
+                arguments={
+                    "steps": [
+                        {"action": "launch_app", "target": "Edge", "args": ["--new-window"], "wait_ms": 5000},
+                        {"action": "wait", "duration_ms": 50},
+                        {"action": "click", "goal": "Click Save"},
+                        {"action": "type_text", "goal": "Enter text in the address bar", "text": "hello", "clear": False},
+                        {"action": "press_key", "key": "{ENTER}"},
+                        {"action": "assert_visible", "goal": "Save control"},
+                        {"action": "assert_state", "goal": "Save control", "state": predicate},
+                        {"action": "right_click", "goal": "Save control"},
+                        {"action": "hover", "goal": "Save control"},
+                        {"action": "assert_not_visible", "locator": absent},
+                        {"action": "kill_app", "target": "Edge"},
+                    ]
+                },
+                call_id="case",
+            )
+        )
+    )
+    assert res["status"] == "done", res
+    assert res["remaining_steps_count"] == 0
+    assert res["metrics"]["decision_calls"] == len(dm.requests) == 6
+    assert [(s.action_name, s.kind) for s in harness.invoked_steps] == [
+        ("launch_app", "setup"),
+        ("wait_ms", "action"),
+        ("wait_ms", "action"),
+        ("click_on", "action"),
+        ("type_text", "action"),
+        ("press_key", "action"),
+        ("assert_visible", "assertion"),
+        ("assert_state", "assertion"),
+        ("right_click_on", "action"),
+        ("hover_on", "action"),
+        ("assert_not_visible", "assertion"),
+        ("kill_app", "teardown"),
+    ]
+    launch, wait, _, click, typed, _, visible, state, right, hover, negative, kill = harness.invoked_steps
+    assert launch.params == {"extra_args": ["--new-window"]}
+    assert wait.params == {"duration_ms": 5000}
+    assert typed.params["clear"] is False
+    assert visible.params == right.params == hover.params == click.params
+    assert state.params == {"locator": click.params["locator"], **predicate}
+    assert negative.params == {"locator": absent}
+    assert kill.params == {}
+    recorder.write_manifest()
+    task = Task(description="Exercise Windows full-case recording", planning_reference_kind="goal", planning_reference_text="Exercise Windows controls")
+    recording = RecordingService().record(
+        run_dir=tmp_path,
+        task=task,
+        result=TaskResult(
+            task_id=task.id,
+            status="success",
+            steps=[],
+            verification=VerificationResult(status="success", summary="Completed"),
+            report=ReportArtifact(run_id=tmp_path.name, path=tmp_path / "report.md"),
+        ),
+        settings=Settings(harness=HarnessSettings(platform="windows")),
+        publication_directory=None,
+    )
+    assert recording.status == "recorded", recording
+    path = recording.recorded_case_path
+    assert path is not None
+    _, commands = yaml.safe_load_all(path.read_text(encoding="utf-8"))
+    assert commands == [
+        {"launchApp": launch.params},
+        {"waitMs": {"duration_ms": 5000}},
+        {"clickOn": click.params},
+        {"typeText": typed.params},
+        {"pressKey": {"key": "{ENTER}"}},
+        {"assertVisible": visible.params},
+        {"assertState": state.params},
+        {"rightClickOn": right.params},
+        {"hoverOn": hover.params},
+        {"assertNotVisible": negative.params},
+        {"killApp": kill.params},
+    ]
+
+
+def test_run_ui_subgoal_schema_requires_every_object_property() -> None:
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(_FakeWindowsHarness(), run_id="r-schema", platform="windows"), decision_model=_FakeDecisionModel([]))
+    assert tool.strict is True
+    schemas = [tool.parameters_schema]
+    while schemas:
+        schema = schemas.pop()
+        if isinstance(schema, list):
+            schemas.extend(schema)
+        elif isinstance(schema, dict):
+            if "properties" in schema:
+                assert set(schema["required"]) == set(schema["properties"])
+                assert schema["additionalProperties"] is False
+            schemas.extend(schema.values())
+
+
+@pytest.mark.asyncio
+async def test_run_ui_subgoal_preserves_launch_when_its_wait_fails() -> None:
+    harness = _FakeWindowsHarness(fail_action="wait_ms")
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-launch", platform="windows"), decision_model=_FakeDecisionModel([]))
+    res = json.loads(
+        await tool.invoke(
+            ToolCall(
+                name=tool.name,
+                arguments={"steps": [{"action": "launch_app", "target": "Edge", "wait_ms": 50}, {"action": "kill_app"}]},
+                call_id="launch-wait",
+            )
+        )
+    )
+    assert res["status"] == "blocked"
+    assert res["failed_step_index"] == 0
+    assert res["remaining_steps_count"] == 1
+    assert [(step["action_name"], step["status"]) for step in res["steps_executed"]] == [("launch_app", "passed"), ("wait_ms", "failed")]
+    assert "do not relaunch" in res["hint"]
+
+
+@pytest.mark.asyncio
+async def test_run_ui_subgoal_blocks_when_retries_leave_no_candidate() -> None:
+    harness = _FakeWindowsHarness(xml_sequence=['<Window title="Edge"><Text title="No editable controls" /></Window>'])
+    wait = DecisionResult(noul_answers={}, choice_answers={"step_action": "WAIT"}, choice_confidences={"step_action": 0.45}, choice_probabilities={})
+    dm = _FakeDecisionModel([wait, wait])
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-empty", platform="windows"), decision_model=dm)
+    res = json.loads(
+        await tool.invoke(
+            ToolCall(
+                name=tool.name,
+                arguments={"steps": [{"action": "type_text", "goal": "Address bar", "text": "hello"}]},
+                call_id="empty",
+            )
+        )
+    )
+    assert res["status"] == "blocked"
+    assert res["reason"] == "step_retries_exhausted"
+    assert len(dm.requests) == 2
+    assert [step.action_name for step in harness.invoked_steps] == ["wait_ms", "wait_ms"]
+
+
+@pytest.mark.asyncio
+async def test_run_ui_subgoal_does_not_execute_a_nonmatching_singleton() -> None:
+    xml = '<Window title="Edge"><Edit title="Search" /></Window>'
+    response = DecisionResult(
+        noul_answers={},
+        choice_answers={"step_action": "EXECUTE", "type_text_target": "NO_MATCH"},
+        choice_confidences={"step_action": 0.35, "type_text_target": 0.99},
+        choice_probabilities={},
+    )
+    dm = _FakeDecisionModel([response])
+    harness = _FakeWindowsHarness(xml_sequence=[xml])
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-singleton", platform="windows"), decision_model=dm)
+    res = json.loads(await tool.invoke(ToolCall(name=tool.name, arguments={"steps": [{"action": "type_text", "goal": "Email address field", "text": "hello"}]}, call_id="singleton")))
+    assert res["status"] == "blocked"
+    assert res["reason"] == "low_confidence"
+    target_question = next(question for question in dm.requests[0].questions if question.name == "type_text_target")
+    assert len(target_question.choices) == 2
+    assert "NO_MATCH" in target_question.choices
+    assert not harness.invoked_steps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_step",
+    [
+        {"action": "type_text", "goal": "Address bar", "text": "SECRET_NAME", "textType": "runtimeSecret"},
+        {"action": "kill_app", "args": ["--new-window"]},
+        {"action": "launch_app", "target": "Edge", "wait_ms": 5001},
+        {"action": "assert_not_visible", "locator": {"title": "Deleted", "index": None}},
+    ],
+)
+async def test_run_ui_subgoal_rejects_malformed_queue_before_dispatch(bad_step: dict[str, Any]) -> None:
+    harness = _FakeWindowsHarness()
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-input", platform="windows"), decision_model=_FakeDecisionModel([]))
+    res = json.loads(
+        await tool.invoke(
+            ToolCall(
+                name=tool.name,
+                arguments={"steps": [{"action": "press_key", "key": "{ENTER}"}, bad_step, {"action": "kill_app"}]},
+                call_id="invalid-queue",
+            )
+        )
+    )
+    assert res["status"] == "unavailable"
+    assert res["reason"] == "invalid_input"
+    assert res["failed_step_index"] == 1
+    assert res["remaining_steps_count"] == 1
+    assert not harness.invoked_steps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_arguments", ["[]", '{"extra": null}', '{"capture_final_snapshot": "false"}'])
+async def test_run_ui_subgoal_malformed_tool_call_allows_corrected_call(invalid_arguments: str) -> None:
+    harness = _FakeWindowsHarness()
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-input", platform="windows"), decision_model=_FakeDecisionModel([]))
+    invalid = json.loads(await _invoke_tool(tool, {"arguments": invalid_arguments, "call_id": "invalid"}))
+    assert invalid["status"] == "unavailable"
+    assert invalid["reason"] == "invalid_input"
+    assert "No steps ran" in invalid["hint"]
+    assert not harness.invoked_steps
+    corrected = json.loads(await _invoke_tool(tool, {"arguments": '{"steps": [{"action": "press_key", "key": "{ENTER}"}]}', "call_id": "corrected"}))
+    assert corrected["status"] == "done"
+    assert [step.action_name for step in harness.invoked_steps] == ["press_key"]

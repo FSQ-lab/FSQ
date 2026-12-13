@@ -520,15 +520,12 @@ class DefaultCodingAgentRuntime:
                 runtime_policy.append(f"Scoped AI visual tools available and host-confirmed eligible for this Run: {eligible_tools}.")
                 if decision_subgoal_enabled:
                     runtime_policy.append(
-                        "Windows decision subgoal execution (run_ui_subgoal) is active: after launch_app, batch "
-                        ">=2 consecutive UI interactions (clicking buttons/menus/tabs, typing literal text, pressing keys, waiting) "
-                        "into one run_ui_subgoal(steps=[...], capture_final_snapshot=false) call instead of spending multiple "
-                        "ui_snapshot turns. Leave capture_final_snapshot false by default unless you immediately need fresh XML "
-                        "for assertions (set capture_final_snapshot=true only when you need the post-action ui_snapshot; early "
-                        "blocked/stalled/time_budget_exceeded exits already include ui_snapshot). Use direct single-step tools "
-                        "for 1-step actions, assertions, runtimeSecret entry, relative anchor/drag gestures, or recovery. "
-                        "If run_ui_subgoal returns low_confidence, decision_budget_exceeded, or targets visual color swatches/unlabeled grids, "
-                        "inspect ui_snapshot/screenshot and continue with direct tools instead of retrying run_ui_subgoal."
+                        "Windows run_ui_subgoal is active: plan the entire case upfront and submit launch, supported interactions, "
+                        "deterministic assertions, and any teardown in one run_ui_subgoal(steps=[...]) call. Keep capture_final_snapshot "
+                        "false unless you immediately need fresh XML. Use separate tools only for unavailable queue operations, such as "
+                        "assert_with_ai, read_knowledge_page, runtimeSecret entry, or gestures without a queue equivalent. Preserve their "
+                        "order, batching supported steps on either side. On early stop, inspect the result and recover only the failed "
+                        "step, then resume all remaining supported steps together without replaying completed actions."
                     )
                 request = self._build_request(
                     name=self.settings.agent.name,

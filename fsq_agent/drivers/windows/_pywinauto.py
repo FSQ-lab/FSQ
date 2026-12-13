@@ -1303,7 +1303,6 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                     continue
             break
 
-
         total = len(params.elements)
         expected = params.expected_order if params.expected_order is not None else list(range(total))
         if not params.require_all:

@@ -1089,7 +1089,7 @@ async def test_run_ui_subgoal_partial_progress_reports_failed_step_index() -> No
 
 
 @pytest.mark.asyncio
-async def test_run_ui_subgoal_inserts_menu_settle_wait_between_click_and_menuitem() -> None:
+async def test_run_ui_subgoal_does_not_inject_menu_settle_wait_between_click_and_menuitem() -> None:
     menu_xml = (
         '<Window title="Edge">'
         '<Button title="Settings and more (Alt+F)" automation_id="view_1011" />'
@@ -1132,13 +1132,16 @@ async def test_run_ui_subgoal_inserts_menu_settle_wait_between_click_and_menuite
         )
     )
     assert res["status"] == "done"
-    assert [s.action_name for s in harness.invoked_steps] == ["click_on", "wait_ms", "click_on"]
+    assert [s.action_name for s in harness.invoked_steps] == ["click_on", "click_on"]
     assert harness.invoked_steps[0].params["locator"] == {
         "control_type": "Button",
         "automation_id": "view_1011",
         "title": "Settings and more (Alt+F)",
     }
-    assert harness.invoked_steps[1].params["duration_ms"] == 350
+    assert harness.invoked_steps[1].params["locator"] == {
+        "control_type": "MenuItem",
+        "title": "Settings",
+    }
 
 
 @pytest.mark.asyncio

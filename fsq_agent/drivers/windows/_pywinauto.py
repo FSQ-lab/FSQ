@@ -74,6 +74,8 @@ _LOCATOR_LOOKUP_POLL_SECONDS = 0.150
 _UIA_TRANSIENT_RETRY_MAX_ATTEMPTS = 3
 _UIA_TRANSIENT_RETRY_MAX_SECONDS = 1.5
 _UIA_TRANSIENT_RETRY_POLL_SECONDS = 0.100
+_BROWSER_EXECUTABLES = frozenset({"msedge.exe", "chrome.exe"})
+_BROWSER_POST_LAUNCH_SETTLE_SECONDS = 1.5
 _TRANSIENT_UIA_COM_HRESULTS = frozenset(
     {
         0x80040201,  # UIA_E_ELEMENTNOTAVAILABLE
@@ -354,11 +356,21 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         try:
             window = self._resolve_main_window(wait=True, wait_for=WINDOW_LAUNCH_WAIT_FOR)
             self._ensure_window_foreground(window)
+            self._settle_browser_after_launch(target_norm)
         except BaseException:
             with suppress(Exception):
                 self._cleanup_owned_target()
             raise
         return self._passed({"app_path": app_path, "launch_args": launch_args, "window_title_re": self.window_title_re})
+
+    def _settle_browser_after_launch(self, target_norm: str) -> None:
+        if not self._owns_process or _BROWSER_POST_LAUNCH_SETTLE_SECONDS <= 0:
+            return
+        basename = target_norm.rsplit("\\", 1)[-1].rsplit("/", 1)[-1].lower()
+        if basename not in _BROWSER_EXECUTABLES:
+            return
+        if self._bound_handle is not None and self._is_win32_window_visible(self._bound_handle):
+            time.sleep(_BROWSER_POST_LAUNCH_SETTLE_SECONDS)
 
     def _resolve_main_window(self, *, wait: bool = False, wait_for: str = "exists visible") -> object:
         application_cls = self._application_cls()
@@ -1214,26 +1226,44 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _assert_elements_order(self, params: WindowsAssertElementsOrderParams) -> dict[str, object]:
         window = self._require_window()
-        coordinates: dict[int, float] = {}
-        control_identities: set[tuple | int] = set()
-        missing_indexes: list[int] = []
         horizontal = params.direction == "horizontal"
-        for index, element in enumerate(params.elements):
+        deadline: float | None = None
+        attempts = 0
+        while True:
+            coordinates: dict[int, float] = {}
+            control_identities: set[tuple | int] = set()
+            missing_indexes: list[int] = []
             try:
-                control = self._visible_control_from_locator(window, element.locator.model_dump(exclude_none=True), exact_control_titles=True)
-            except LookupError:
-                missing_indexes.append(index)
-                continue
-            rect = self._element_rectangle(control)
-            if rect is None or rect["left"] >= rect["right"] or rect["top"] >= rect["bottom"]:
-                missing_indexes.append(index)
-                continue
-            if (runtime_id := self._element_runtime_id(control)) is not None:
-                control_identities.add(runtime_id)
-            elif (hwnd := self._native_win32_hwnd(control)) is not None:
-                control_identities.add(hwnd)
-            first, last = (rect["left"], rect["right"]) if horizontal else (rect["top"], rect["bottom"])
-            coordinates[index] = (first + last) / 2
+                for index, element in enumerate(params.elements):
+                    try:
+                        control = self._visible_control_from_locator(window, element.locator.model_dump(exclude_none=True), exact_control_titles=True)
+                    except LookupError:
+                        missing_indexes.append(index)
+                        continue
+                    rect = self._element_rectangle(control)
+                    if rect is None or rect["left"] >= rect["right"] or rect["top"] >= rect["bottom"]:
+                        missing_indexes.append(index)
+                        continue
+                    if (runtime_id := self._element_runtime_id(control)) is not None:
+                        control_identities.add(runtime_id)
+                    elif (hwnd := self._native_win32_hwnd(control)) is not None:
+                        control_identities.add(hwnd)
+                    first, last = (rect["left"], rect["right"]) if horizontal else (rect["top"], rect["bottom"])
+                    coordinates[index] = (first + last) / 2
+            except Exception as exc:
+                if not _is_transient_uia_com_error(exc):
+                    raise
+                attempts += 1
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + _UIA_TRANSIENT_RETRY_MAX_SECONDS
+                remaining = deadline - now
+                if attempts >= _UIA_TRANSIENT_RETRY_MAX_ATTEMPTS or remaining <= 0:
+                    raise
+                time.sleep(min(remaining, _UIA_TRANSIENT_RETRY_POLL_SECONDS))
+            else:
+                break
+
 
         total = len(params.elements)
         expected = params.expected_order if params.expected_order is not None else list(range(total))

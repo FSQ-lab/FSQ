@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
@@ -31,6 +32,58 @@ ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE = "recording.absolute_coordinates_unsup
 ABSOLUTE_COORDINATE_RECORDING_MESSAGE = (
     "Automatically recorded Cases cannot persist absolute screen coordinates or pixel regions; the Explore Run result and evidence are preserved without publishing a Case."
 )
+_ADDRESS_BAR_AUTOMATION_IDS = frozenset({"view_1017"})
+_TAB_MEMORY_USAGE_SUFFIX = " - Memory usage"
+
+
+def _sanitize_locator_dict(locator: dict[str, Any]) -> dict[str, Any]:
+    sanitized = dict(locator)
+    control_type = sanitized.get("control_type")
+    if control_type == "Edit":
+        automation_id = sanitized.get("automation_id")
+        title = sanitized.get("title")
+        if (
+            isinstance(automation_id, str)
+            and automation_id.strip()
+            and isinstance(title, str)
+            and (
+                title.startswith(("http://", "https://"))
+                or (automation_id in _ADDRESS_BAR_AUTOMATION_IDS and ("http://" in title or "https://" in title))
+            )
+        ):
+            sanitized.pop("title", None)
+    elif control_type == "TabItem":
+        title_re = sanitized.get("title_re")
+        if isinstance(title_re, str) and _TAB_MEMORY_USAGE_SUFFIX in title_re:
+            prefix = title_re.split(_TAB_MEMORY_USAGE_SUFFIX, 1)[0]
+            if prefix:
+                sanitized["title_re"] = prefix
+        title = sanitized.get("title")
+        if isinstance(title, str) and _TAB_MEMORY_USAGE_SUFFIX in title:
+            prefix = title.split(_TAB_MEMORY_USAGE_SUFFIX, 1)[0]
+            if prefix:
+                sanitized.pop("title", None)
+                if "title_re" not in sanitized:
+                    sanitized["title_re"] = f"^{re.escape(prefix)}"
+    return sanitized
+
+
+def _sanitize_recorded_value(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_sanitize_recorded_value(item) for item in value]
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "locator" and isinstance(item, dict):
+                result[key] = _sanitize_locator_dict(item)
+            else:
+                result[key] = _sanitize_recorded_value(item)
+        return result
+    return value
+
+
+def _sanitize_recorded_commands(commands: list[Any]) -> list[Any]:
+    return [_sanitize_recorded_value(command) for command in commands]
 
 
 def _has_xy_coordinate_mapping(value: Any) -> bool:
@@ -259,7 +312,9 @@ def _record_dynamic_run_as_strict_case(
     else:
         commands = collector.collect(events)
         command_mapping = []
+    commands = _sanitize_recorded_commands(commands)
     coordinate_violations = _find_absolute_coordinate_commands(commands)
+
     if coordinate_violations:
         summary_items = ", ".join(f"step {item['command_index'] + 1} ({item['alias']}: {', '.join(item['fields'])})" for item in coordinate_violations[:5])
         reason_message = f"{ABSOLUTE_COORDINATE_RECORDING_MESSAGE} Detected: {summary_items}."

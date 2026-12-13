@@ -1360,3 +1360,156 @@ def test_draft_retains_unresolved_visual_obligation_without_runtime_capture_args
     assert "unverified" in " ".join(metadata["warnings"]).lower()
     assert metadata["unverified_assertions"][0]["disposition"] == "unverified"
     assert metadata["unverified_assertions"][0]["ai_assertion"] == assertion
+
+
+def test_record_dynamic_windows_sanitizes_volatile_browser_locators(tmp_path: Path) -> None:
+    import re
+
+    run_dir = tmp_path / "runs" / "win-sanitize-locators"
+    run_dir.mkdir(parents=True)
+    events_path = run_dir / "events.jsonl"
+
+    recorded_steps = [
+        (
+            "click_on",
+            "clickOn",
+            {
+                "locator": {
+                    "control_type": "Edit",
+                    "automation_id": "view_1017",
+                    "title": "https://www.bing.com/search?q=fsq&zx=1797135579014",
+                }
+            },
+        ),
+        (
+            "click_on",
+            "clickOn",
+            {
+                "locator": {
+                    "control_type": "Edit",
+                    "automation_id": "custom_url_edit",
+                    "title": "http://localhost:8080/app?token=abc",
+                }
+            },
+        ),
+        (
+            "click_on",
+            "clickOn",
+            {
+                "locator": {
+                    "control_type": "Edit",
+                    "automation_id": "view_1017",
+                    "title": "Address and search bar",
+                }
+            },
+        ),
+        (
+            "click_on",
+            "clickOn",
+            {
+                "locator": {
+                    "control_type": "TabItem",
+                    "title_re": "^New tab - Memory usage: 142 MB.*",
+                }
+            },
+        ),
+        (
+            "click_on",
+            "clickOn",
+            {
+                "locator": {
+                    "control_type": "TabItem",
+                    "title": "New tab (1) - Memory usage: 98 MB",
+                }
+            },
+        ),
+        (
+            "assert_elements_order",
+            "assertElementsOrder",
+            {
+                "direction": "horizontal",
+                "elements": [
+                    {"locator": {"control_type": "TabItem", "title_re": "^Tab A - Memory usage.*"}},
+                    {"locator": {"control_type": "Button", "title": "New tab"}},
+                ],
+            },
+        ),
+    ]
+    for idx, (tool_name, alias, params) in enumerate(recorded_steps):
+        _write_event(
+            events_path,
+            RunEvent(
+                run_id="win-sanitize-locators",
+                task_id="task-1",
+                type="tool_call_started",
+                title=f"Start {idx}",
+                tool_name=tool_name,
+                tool_call_id=f"call-{idx}",
+                tool_arguments=params,
+                payload={
+                    "tool_origin": "platform",
+                    "capability_name": tool_name,
+                    "replay": {"kind": "fsq_command", "alias": alias},
+                },
+            ),
+        )
+        _write_event(
+            events_path,
+            RunEvent(
+                run_id="win-sanitize-locators",
+                task_id="task-1",
+                type="tool_call_completed",
+                title=f"Step {idx}",
+                tool_name=tool_name,
+                tool_call_id=f"call-{idx}",
+                payload={
+                    "tool_origin": "platform",
+                    "capability_name": tool_name,
+                    "step_kind": "assertion" if tool_name.startswith("assert_") else "action",
+                    "status": "passed",
+                    "replay": {"kind": "fsq_command", "alias": alias},
+                    "safe_replay_params": params,
+                    "result": {"status": "passed"},
+                },
+            ),
+        )
+
+    settings = Settings()
+    settings.harness.platform = "windows"
+    result = TaskResult(
+        task_id="task-1",
+        status="success",
+        steps=[],
+        verification=VerificationResult(status="success", summary="ok"),
+        report=ReportArtifact(run_id="win-sanitize-locators", path=run_dir / "report.md"),
+    )
+    recording = _record_with_service(
+        run_dir=run_dir,
+        task=Task(id="task-1", description="Sanitize browser locators"),
+        result=result,
+        settings=settings,
+        publication_directory=None,
+    )
+    assert recording.status == "recorded"
+    assert recording.recorded_case_path is not None
+    commands = list(yaml.safe_load_all(recording.recorded_case_path.read_text(encoding="utf-8")))[1]
+
+    # 1. Edit view_1017 with https URL strips volatile title.
+    assert commands[0] == {"clickOn": {"locator": {"control_type": "Edit", "automation_id": "view_1017"}}}
+    # 2. Any Edit with automation_id and http URL strips volatile title.
+    assert commands[1] == {"clickOn": {"locator": {"control_type": "Edit", "automation_id": "custom_url_edit"}}}
+    # 3. Edit with non-URL title is preserved.
+    assert commands[2] == {"clickOn": {"locator": {"control_type": "Edit", "automation_id": "view_1017", "title": "Address and search bar"}}}
+    # 4. TabItem title_re strips ' - Memory usage...' tail.
+    assert commands[3] == {"clickOn": {"locator": {"control_type": "TabItem", "title_re": "^New tab"}}}
+    # 5. TabItem literal title containing ' - Memory usage' converts to escaped prefix title_re.
+    tab_locator = commands[4]["clickOn"]["locator"]
+    assert "title" not in tab_locator
+    assert re.search(tab_locator["title_re"], "New tab (1) - Memory usage: 210 MB")
+    assert re.search(tab_locator["title_re"], "New tab (1)")
+    assert not re.search(tab_locator["title_re"], "Other tab")
+    # 6. Nested elements[*].locator sanitized; unrelated Button locator untouched.
+    order_elements = commands[5]["assertElementsOrder"]["elements"]
+    assert order_elements[0]["locator"] == {"control_type": "TabItem", "title_re": "^Tab A"}
+    assert order_elements[1]["locator"] == {"control_type": "Button", "title": "New tab"}
+

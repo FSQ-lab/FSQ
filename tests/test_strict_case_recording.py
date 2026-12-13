@@ -1644,4 +1644,3 @@ def test_prune_recorded_detours_conservative_rules_and_end_to_end_recording(tmp_
     assert len(recording.warnings) == 4
     manifest = json.loads((run_dir / "recording.json").read_text(encoding="utf-8"))
     assert manifest["warnings"] == list(recording.warnings)
-

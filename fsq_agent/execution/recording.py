@@ -49,10 +49,7 @@ def _sanitize_locator_dict(locator: dict[str, Any]) -> dict[str, Any]:
             isinstance(automation_id, str)
             and automation_id.strip()
             and isinstance(title, str)
-            and (
-                title.startswith(("http://", "https://"))
-                or (automation_id in _ADDRESS_BAR_AUTOMATION_IDS and ("http://" in title or "https://" in title))
-            )
+            and (title.startswith(("http://", "https://")) or (automation_id in _ADDRESS_BAR_AUTOMATION_IDS and ("http://" in title or "https://" in title)))
         ):
             sanitized.pop("title", None)
     elif control_type == "TabItem":

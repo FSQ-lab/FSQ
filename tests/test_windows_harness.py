@@ -3550,4 +3550,3 @@ def test_pywinauto_driver_launch_app_settles_fresh_chromium_browser_only(monkeyp
     driver._owns_process = False
     driver._settle_browser_after_launch(r"c:\program files\microsoft\edge\application\msedge.exe")
     assert sleeps == []
-

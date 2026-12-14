@@ -212,15 +212,17 @@ def compile_stable_locator(xml: str, idx: int) -> dict[str, Any] | None:
 
     title_constraint = _title_locator_fields(title)
 
-    # Priority 1: stable automation_id + control_type (enriched with static title when unique)
+    # Priority 1: stable automation_id + control_type; editable titles may mirror current text.
     if stable_automation_id:
+        by_id: dict[str, Any] = {"control_type": control_type, "automation_id": stable_automation_id}
+        variants = [by_id]
         if title_constraint:
-            loc: dict[str, Any] = {"control_type": control_type, "automation_id": stable_automation_id, **title_constraint}
+            variants.append({**by_id, **title_constraint})
+            if control_type not in _EDITABLE_CONTROL_TYPES:
+                variants.reverse()
+        for loc in variants:
             if _count_matches(root, parent_map, loc) == 1:
                 return loc
-        loc = {"control_type": control_type, "automation_id": stable_automation_id}
-        if _count_matches(root, parent_map, loc) == 1:
-            return loc
 
     # Priority 2: control_type + title (with volatile suffix degraded to title_re)
     if title_constraint:

@@ -110,7 +110,8 @@ class VerificationEvidenceBuilder:
             return []
         starts: dict[str, dict[str, Any]] = {}
         calls: list[dict[str, Any]] = []
-        for line in events_path.read_text(encoding="utf-8").splitlines():
+        # Unicode line separators inside JSON strings are not JSONL delimiters.
+        for line in events_path.read_text(encoding="utf-8").split("\n"):
             if not line.strip():
                 continue
             try:
@@ -147,6 +148,13 @@ class VerificationEvidenceBuilder:
             if isinstance(runner_result, dict):
                 # Durable execution facts must not depend on main-model retention.
                 record["runner_result"] = runner_result
+            if (
+                event_type == "tool_call_completed"
+                and tool_name == "run_ui_subgoal"
+                and event_payload.get("decision_subgoal_completion") is True
+                and isinstance(steps_executed := event_payload.get("steps_executed"), list)
+            ):
+                record["steps_executed"] = steps_executed
             calls.append(record)
         return calls
 

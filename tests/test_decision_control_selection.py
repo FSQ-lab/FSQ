@@ -402,7 +402,7 @@ def test_compile_stable_locator_priorities_and_uniqueness() -> None:
     # Priority 1: stable automation_id + control_type
     addr_idx = next(idx for desc, idx in by_desc.items() if "Address and search bar" in desc)
     addr_loc = compile_stable_locator(_SAMPLE_XML, addr_idx)
-    assert addr_loc == {"control_type": "Edit", "automation_id": "view_1017", "title": "Address and search bar"}
+    assert addr_loc == {"control_type": "Edit", "automation_id": "view_1017"}
     WindowsLocator.model_validate(addr_loc)
 
     # Priority 2: skips transient UUID automation_id and falls back to title + control_type
@@ -443,6 +443,16 @@ def test_compile_stable_locator_priorities_and_uniqueness() -> None:
 
     # Out-of-range idx returns None
     assert compile_stable_locator(_SAMPLE_XML, 999) is None
+
+
+def test_compile_stable_locator_omits_volatile_omnibox_title() -> None:
+    xml = '<Window title="Edge"><Edit title="apple" automation_id="view_1017" /></Window>'
+    assert compile_stable_locator(xml, 0) == {"control_type": "Edit", "automation_id": "view_1017"}
+
+
+def test_compile_stable_locator_keeps_title_to_disambiguate_editable_automation_id() -> None:
+    xml = '<Window title="Edge"><Edit title="apple" automation_id="view_1017" /><Edit title="pear" automation_id="view_1017" /><Edit title="apple" automation_id="other" /></Window>'
+    assert compile_stable_locator(xml, 0) == {"control_type": "Edit", "automation_id": "view_1017", "title": "apple"}
 
 
 # ---------------------------------------------------------------------------
@@ -1228,7 +1238,21 @@ async def test_run_ui_subgoal_dispatches_and_records_full_case(tmp_path: Path) -
     from fsq_agent.execution import RecordingService
     from fsq_agent.models import HarnessSettings, ReportArtifact, Task, TaskResult, VerificationResult
 
-    harness = _FakeWindowsHarness()
+    class AssertionHarness(_FakeWindowsHarness):
+        def invoke_action(self, step: Any, context: HarnessContext) -> HarnessActionResult:
+            result = super().invoke_action(step, context)
+            if step.action_name == "assert_state":
+                result.output = {
+                    "text": {"attribute": "title", "operator": "equals", "expected": "Save", "actual": "Save"},
+                    "enabled": True,
+                    "checked": False,
+                    "metadata": {"xml": "<PRIVATE_UI_TREE />"},
+                }
+            elif step.action_name in {"assert_visible", "assert_not_visible"}:
+                result.output = None
+            return result
+
+    harness = AssertionHarness()
     edit = next(c.title for c in extract_candidates(_SAMPLE_XML).candidates if c.control_type == "Edit")
     dm = _FakeDecisionModel(
         [
@@ -1293,6 +1317,17 @@ async def test_run_ui_subgoal_dispatches_and_records_full_case(tmp_path: Path) -
     assert state.params == {"locator": click.params["locator"], **predicate}
     assert negative.params == {"locator": absent}
     assert kill.params == {}
+    visible_record, state_record, absent_record = (res["steps_executed"][i] for i in (6, 7, 10))
+    assert visible_record["predicate"] == {"visible": True}
+    assert absent_record["predicate"] == {"visible": False}
+    assert "observed" not in visible_record
+    assert "observed" not in absent_record
+    assert state_record["predicate"] == predicate
+    assert state_record["observed"] == {
+        "text": {"attribute": "title", "operator": "equals", "expected": "Save", "actual": "Save"},
+        "enabled": True,
+        "checked": False,
+    }
     recorder.write_manifest()
     task = Task(description="Exercise Windows full-case recording", planning_reference_kind="goal", planning_reference_text="Exercise Windows controls")
     recording = RecordingService().record(
@@ -1325,6 +1360,317 @@ async def test_run_ui_subgoal_dispatches_and_records_full_case(tmp_path: Path) -
         {"assertNotVisible": negative.params},
         {"killApp": kill.params},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "optional", "capability_status", "failure", "output", "observed"),
+    [
+        (
+            "assert_state",
+            True,
+            "passed",
+            None,
+            {"matched": False, "optional": True, "field": "checked", "expected": True, "actual": False},
+            {
+                "matched": False,
+                "optional": True,
+                "field": "checked",
+                "expected": True,
+                "actual": False,
+            },
+        ),
+        (
+            "assert_state",
+            False,
+            "failed",
+            "assertion_error",
+            {"field": "text", "attribute": "value", "state": "value", "actual": "not Save"},
+            {
+                "field": "text",
+                "attribute": "value",
+                "state": "value",
+                "actual": "not Save",
+            },
+        ),
+        ("assert_state", False, "passed", None, {"text": {"sensitive": True, "actual": "protected"}}, {"text": {"actual": "***"}}),
+        ("assert_state", False, "passed", None, {"ok": True}, None),
+        ("assert_visible", False, "passed", None, {"ok": True}, None),
+        ("assert_visible", False, "passed", None, {"visible": True}, {"visible": True}),
+        ("assert_visible", False, "failed", "action_error", None, None),
+        ("assert_not_visible", False, "failed", "assertion_error", None, None),
+        ("assert_not_visible", False, "failed", "assertion_error", {"visible": True}, {"visible": True}),
+    ],
+)
+async def test_run_ui_subgoal_keeps_assertion_evidence_without_inventing_matches(action, optional, capability_status, failure, output, observed) -> None:
+    class AssertionHarness(_FakeWindowsHarness):
+        def invoke_action(self, step: Any, context: HarnessContext) -> HarnessActionResult:
+            self.invoked_steps.append(step)
+            return HarnessActionResult(status=capability_status, action_name=step.action_name, failure_category=failure, output=output)
+
+    harness = AssertionHarness()
+    dm = _FakeDecisionModel([_execute_control("Save", head=f"{action}_target")])
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="assert", platform="windows"), decision_model=dm)
+    if action == "assert_not_visible":
+        step = {"action": action, "locator": {"title": "Save"}}
+    else:
+        step = {"action": action, "goal": "Save"}
+        if action == "assert_state":
+            step["state"] = {"text": {"contains": "Save", "attribute": "value"}, "checked": True, "optional": optional}
+    result = json.loads(await tool.invoke(ToolCall(name=tool.name, arguments={"steps": [step]}, call_id="assert")))
+    (record,) = result["steps_executed"]
+    assert [s.action_name for s in harness.invoked_steps] == [action]
+    assert record["status"] == capability_status
+    assert record.get("failure_category") == failure
+    assert record.get("observed") == observed
+    if capability_status == "failed":
+        assert result["ui_snapshot"] == _SAMPLE_XML
+
+
+@pytest.mark.asyncio
+async def test_run_ui_subgoal_redacts_assertion_text_before_clipping() -> None:
+    from fsq_agent.core import RuntimeSecretStore
+    from fsq_agent.models import RuntimeSecretSettings
+
+    test_value = 'PRIVATE_BEGIN"\\\né_PRIVATE_END'
+    prefix = "x" * 245
+    runtime_secrets = RuntimeSecretSettings()
+    runtime_secrets.set_values({"TEST_ACCOUNT_PASSWORD": test_value})
+
+    class AssertionHarness(_FakeWindowsHarness):
+        def invoke_action(self, step: Any, context: HarnessContext) -> HarnessActionResult:
+            result = super().invoke_action(step, context)
+            result.output = {"text": {"attribute": "value", "operator": "contains", "expected": prefix + test_value, "actual": prefix + test_value + "y" * 1000}}
+            return result
+
+    harness = AssertionHarness()
+    adapter = HarnessToolAdapter(harness, run_id="assert", platform="windows", runtime_secret_store=RuntimeSecretStore.from_settings(runtime_secrets))
+    tool = build_decision_subgoal_tool(
+        harness_adapter=adapter,
+        decision_model=_FakeDecisionModel([_execute_control("Save", head="assert_state_target")]),
+        runtime_secret_values=(test_value,),
+    )
+    arguments = {"steps": [{"action": "assert_state", "goal": "Save", "state": {"text": {"attribute": "value", "contains": prefix + test_value}}}]}
+    result = json.loads(await tool.invoke(ToolCall(name=tool.name, arguments=arguments, call_id="assert")))
+    (record,) = result["steps_executed"]
+    assert harness.invoked_steps[0].params["text"]["contains"] == prefix + test_value
+    assert record["predicate"]["text"]["contains"] == prefix + "***"
+    assert record["observed"]["text"]["expected"] == prefix + "***"
+    actual = record["observed"]["text"]["actual"]
+    assert actual.startswith(prefix + "***")
+    assert actual.endswith("...")
+    assert len(actual) <= 259
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("title", "expected_title", "private_marker", "completion_name"),
+    [
+        (r'{"s\u0065nsitive":true,"value":"NESTED_ENCODED_PRIVATE"}', "[redacted]", "NESTED_ENCODED_PRIVATE", "run_ui_subgoal"),
+        (r'Driver report: {"url":"https:\/\/example.test\/?%74oken=SYNTHETIC_URL_VALUE"}', "[redacted]", "SYNTHETIC_URL_VALUE", "run_ui_subgoal"),
+        (r'{"url":  "https://example.test/?q=two%20words&label=%7e"}', r'{"url":  "https://example.test/?q=two%20words&label=%7e"}', None, "run_ui_subgoal"),
+        (r'{"label":  "\u0061", "label": "other"}', r'{"label":  "\u0061", "label": "other"}', None, "run_ui_subgoal"),
+        (r'{"label":{"t\u006fken":"DISCARDED_PRIVATE"}, "label":"other"}', "[redacted]", "DISCARDED_PRIVATE", "run_ui_subgoal"),
+        pytest.param("Safe observation", "Safe observation", None, None, id="attributed-without-name"),
+        pytest.param("Safe observation", None, None, "other_tool", id="attributed-with-conflicting-name"),
+    ],
+)
+async def test_subgoal_callback_persists_safe_late_evidence_in_verifier_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, title: str, expected_title: str | None, private_marker: str | None, completion_name: str | None
+) -> None:
+    from fsq_agent.adapters.coding_agent import DefaultCodingAgentRuntime
+    from fsq_agent.adapters.coding_agent import _runtime as runtime_module
+    from fsq_agent.agent._events import RunEventEmitter
+    from fsq_agent.agent_engine import AgentEvent, AgentRequest, AgentResult
+    from fsq_agent.config import Settings
+    from fsq_agent.core.evidence import EvidenceRecorder
+    from fsq_agent.models import AgentFinalOutput, HarnessSettings, KnowledgeBundle, RunExecutionContext, Task
+    from fsq_agent.observation import ExecutionLogger
+
+    if private_marker == "NESTED_ENCODED_PRIVATE":
+        title = "Driver report: " + json.dumps({"wrapped": json.dumps({"inner": title})})
+
+    class AssertionHarness(_FakeWindowsHarness):
+        def close(self) -> None:
+            pass
+
+        def invoke_action(self, step: Any, context: HarnessContext) -> HarnessActionResult:
+            result = super().invoke_action(step, context)
+            if step.action_name == "assert_state":
+                result.output = {
+                    "text": {"attribute": "title", "operator": "contains", "expected": "Save", "actual": "Save FINAL_OBSERVATION"},
+                    "title": title,
+                }
+            return result
+
+    class Session:
+        def get_model(self):
+            return object()
+
+        def get_decision_model(self):
+            if expected_title is None:
+                return _FakeDecisionModel([DecisionResult(noul_answers={}, choice_answers={"step_action": "BLOCKED"}, choice_confidences={"step_action": 0.95}, choice_probabilities={})])
+            return _FakeDecisionModel([_execute_control("Save", head="assert_state_target")])
+
+        async def close(self):
+            pass
+
+    class ToolFactory:
+        def build_tools(self, **kwargs):
+            return []
+
+    requests: list[AgentRequest] = []
+    outputs: list[str] = []
+
+    class Engine:
+        async def run(self, model, request, *, on_event=None):
+            if request.tools:
+                tool = next(binding for binding in request.tools if binding.name == "run_ui_subgoal")
+                if completion_name is not None:
+                    await on_event(AgentEvent(kind="tool_called", tool_name=tool.name, call_id="queue", arguments=arguments))
+                output = await tool.invoke(ToolCall(name=tool.name, arguments=arguments, call_id="queue"))
+                outputs.append(output)
+                await on_event(AgentEvent(kind="tool_output", tool_name=completion_name, call_id="queue", output=output))
+            else:
+                requests.append(request)
+            return AgentResult(final_output=AgentFinalOutput(status="success", summary="Verified."))
+
+    monkeypatch.setattr(runtime_module, "build_model_provider_session", lambda _: Session())
+    agent_runtime = AgentRuntimeSettings(provider="azure_openai")
+    agent_runtime.base_url = "https://example.test/openai/v1/"
+    agent_runtime.model = "test"
+    agent_runtime.api_key = "dummy"
+    settings = Settings(harness=HarnessSettings(platform="windows"), agent_runtime=agent_runtime)
+    settings.harness.windows.app_path = tmp_path / "fake.exe"
+    settings.harness.windows.app_path.touch()
+    run_id = "track2"
+    task = Task(id="verify", description="Check the last assertion.")
+    settings.output.runs_dir = tmp_path
+    settings.execution.post_action_delay_seconds.platform = 0
+    snapshot_sentinel = "SYNTHETIC_RECOVERY_SNAPSHOT"
+    snapshot = _SAMPLE_XML if expected_title is not None else f'<Window title="{snapshot_sentinel}"><Button title="Save" /></Window>'
+    runtime = DefaultCodingAgentRuntime(settings, ToolFactory(), lambda _: AssertionHarness(xml_sequence=[snapshot]), engine=Engine())
+    prefix_steps = [
+        {"action": "launch_app", "target": "Configured app " + "x" * 2300},
+        *[{"action": "press_key", "key": "{TAB}"} for _ in range(10)],
+    ]
+    arguments = {
+        "capture_final_snapshot": True,
+        "steps": [
+            *(prefix_steps if expected_title is not None else []),
+            {"action": "assert_state", "goal": "Save", "state": {"text": {"attribute": "title", "contains": "Save"}}},
+        ],
+    }
+    emitter = RunEventEmitter(ExecutionLogger(tmp_path))
+    run_dir = tmp_path / run_id
+    await runtime.run_task(
+        task,
+        KnowledgeBundle(),
+        [],
+        run_id,
+        emitter.emit,
+        context=RunExecutionContext(run_id=run_id, run_dir=run_dir, platform="windows"),
+        evidence_sink=EvidenceRecorder(run_id=run_id, output_dir=run_dir),
+    )
+    (raw,) = outputs
+    if expected_title is None:
+        assert len(raw) < 1000
+    else:
+        assert len(raw) > 2000
+    assert json.loads(raw)["ui_snapshot"] == snapshot
+    events_path = tmp_path / run_id / "events.jsonl"
+    persisted = events_path.read_text(encoding="utf-8")
+    if private_marker:
+        assert private_marker not in persisted
+    completion = next(event for line in persisted.split("\n") if line and (event := json.loads(line))["type"] == "tool_call_completed")
+    if expected_title is not None:
+        assert completion["tool_name"] == "run_ui_subgoal"
+        assert completion["payload"]["decision_subgoal_completion"] is True
+        assert len(completion["tool_output_preview"]) <= 1003
+        assert "FINAL_OBSERVATION" not in completion["tool_output_preview"]
+    else:
+        assert snapshot_sentinel not in persisted
+        assert completion["tool_output_preview"] is None
+        assert not completion["payload"]
+    assert "ui_snapshot" not in completion["payload"]
+    (result,) = await runtime.run_verification(task, [], run_id, events_path)
+    assert result.status == "success"
+    (request,) = requests
+    assert not request.tools
+    if private_marker:
+        assert private_marker not in request.input
+    evidence = json.loads(request.input)
+    assert evidence["artifacts"] == []
+    (record,) = evidence["tool_calls"]
+    if expected_title is None:
+        assert snapshot_sentinel not in request.input
+        assert "steps_executed" not in record
+        return
+    steps = record["steps_executed"]
+    assert [step["step_index"] for step in steps] == list(range(12))
+    assert steps[-1]["observed"]["text"]["actual"] == "Save FINAL_OBSERVATION"
+    assert steps[-1]["observed"]["title"] == expected_title
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "failure", "metadata", "observed"),
+    [
+        ("failed", "assertion_error", {"match_count": 3, "visible_match_count": 2, "params": {"raw": "not evidence"}}, {"match_count": 3, "visible_match_count": 2}),
+        ("failed", "assertion_error", {"match_count": True, "visible_match_count": -1}, None),
+        ("passed", None, {}, None),
+    ],
+)
+async def test_subgoal_assert_not_visible_projects_only_reported_counts(status, failure, metadata, observed) -> None:
+    from fsq_agent.adapters.coding_agent import DefaultCodingAgentRuntime
+    from fsq_agent.agent_engine import AgentEvent
+    from fsq_agent.config import Settings
+
+    class AssertionHarness(_FakeWindowsHarness):
+        def invoke_action(self, step: Any, context: HarnessContext) -> HarnessActionResult:
+            return HarnessActionResult(status=status, action_name=step.action_name, failure_category=failure, metadata=metadata)
+
+    adapter = HarnessToolAdapter(AssertionHarness(), run_id="absence", platform="windows")
+    tool = build_decision_subgoal_tool(harness_adapter=adapter, decision_model=_FakeDecisionModel([]))
+    arguments = {"steps": [{"action": "assert_not_visible", "locator": {"title": "Save"}}]}
+    raw = await tool.invoke(ToolCall(name=tool.name, arguments=arguments, call_id="absence"))
+    runtime = DefaultCodingAgentRuntime(Settings(), object())
+    event = runtime._map_stream_event(AgentEvent(kind="tool_output", tool_name=tool.name, call_id="absence", output=raw), "absence", "verify", decision_subgoal_call=True)
+    assert event is not None
+    for payload in (json.loads(raw), event.payload):
+        (record,) = payload["steps_executed"]
+        assert record["predicate"] == {"visible": False}
+        assert record["status"] == status
+        assert record.get("observed") == observed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("literal", ['{ "mode": "first" }', r'{"mode":"\u00e9"}', '{ "mode": "é" }', '[ "first", {"mode": "second"} ]'])
+async def test_subgoal_keeps_exact_safe_json_equality_evidence(literal: str) -> None:
+    from fsq_agent.adapters.coding_agent import DefaultCodingAgentRuntime
+    from fsq_agent.agent_engine import AgentEvent
+    from fsq_agent.config import Settings
+
+    class AssertionHarness(_FakeWindowsHarness):
+        def invoke_action(self, step: Any, context: HarnessContext) -> HarnessActionResult:
+            result = super().invoke_action(step, context)
+            result.output = {"text": {"attribute": "value", "operator": "equals", "expected": literal, "actual": literal}}
+            return result
+
+    tool = build_decision_subgoal_tool(
+        harness_adapter=HarnessToolAdapter(AssertionHarness(), run_id="literal", platform="windows"),
+        decision_model=_FakeDecisionModel([_execute_control("Save", head="assert_state_target")]),
+    )
+    arguments = {"steps": [{"action": "assert_state", "goal": "Save", "state": {"text": {"attribute": "value", "equals": literal}}}]}
+    raw = await tool.invoke(ToolCall(name=tool.name, arguments=arguments, call_id="literal"))
+    runtime = DefaultCodingAgentRuntime(Settings(), object())
+    event = runtime._map_stream_event(AgentEvent(kind="tool_output", tool_name=tool.name, call_id="literal", output=raw), "literal", "verify", decision_subgoal_call=True)
+    assert event is not None
+    for payload in (json.loads(raw), event.payload):
+        (record,) = payload["steps_executed"]
+        assert record["predicate"]["text"]["equals"] == literal
+        assert record["observed"]["text"]["expected"] == literal
+        assert record["observed"]["text"]["actual"] == literal
 
 
 def test_run_ui_subgoal_schema_requires_every_object_property() -> None:

@@ -4,6 +4,8 @@
 import ast
 import asyncio
 import json
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -13,6 +15,7 @@ import pytest
 
 from fsq_agent.adapters.coding_agent import DefaultCodingAgentRuntime
 from fsq_agent.adapters.coding_agent._harness_tools import HarnessToolAdapter
+from fsq_agent.agent._events import RunEventEmitter
 from fsq_agent.agent._pre_plan import build_pre_plan_input
 from fsq_agent.agent._prompt import PromptModelBuilder, PromptRenderer
 from fsq_agent.agent._verification_task import VerificationEvidenceBuilder
@@ -31,6 +34,7 @@ from fsq_agent.models import (
     KnowledgeBundle,
     LocalToolOutputSettings,
     OutputSettings,
+    RunEvent,
     RunnerStepResult,
     RuntimeSecretSettings,
     SkillBundle,
@@ -39,6 +43,7 @@ from fsq_agent.models import (
     Task,
     WebClickOnParams,
 )
+from fsq_agent.observation import ExecutionLogger
 from fsq_agent.providers import build_model_provider_session
 
 
@@ -54,6 +59,15 @@ class _CapturingToolFactory:
     def build_tools(self, *_args: Any, **kwargs: Any) -> list[Any]:
         self.kwargs = kwargs
         return []
+
+
+def test_runtime_import_does_not_load_windows_decision_subgoal() -> None:
+    script = (
+        "import sys; import fsq_agent.adapters.coding_agent; "
+        "assert 'fsq_agent.adapters.coding_agent._decision_subgoal' not in sys.modules; "
+        "assert 'fsq_agent.drivers.windows._decision_locator' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=30)  # noqa: S603 - fixed local Python and script.
 
 
 class _FakeHarness:
@@ -2881,10 +2895,256 @@ async def test_verifier_receives_original_observation_when_compact_history_stays
     task = Task(id="verify", description="Inspect the editor.", verification_goal=f"The editor contains {marker}.")
     bundle = VerificationEvidenceBuilder().build(task, [], events_path=events_path)
     execution = bundle.tool_calls[0]["runner_result"]
+    assert "steps_executed" not in bundle.tool_calls[0]
     invoked = next(phase for phase in execution["phase_reports"] if phase["phase"] == "invoke")
     assert invoked["metadata"]["harness_output"]["text"] == observed_text
     assert execution["status"] == "passed"
     assert json.loads(events_path.read_text(encoding="utf-8"))["payload"]["runner_result"] == execution
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_subgoal_completion_keeps_all_steps_for_verification_without_artifacts(tmp_path: Path, as_json: bool) -> None:
+    test_value = 'PRIVATE_BEGIN"\\\né_PRIVATE_END'
+    runtime_secrets = RuntimeSecretSettings()
+    runtime_secrets.set_values({"TEST_ACCOUNT_PASSWORD": test_value})
+    runtime = DefaultCodingAgentRuntime(Settings(runtime_secrets=runtime_secrets), _EmptyToolFactory())
+    snapshot = "<UI_TREE>FULL_SNAPSHOT_SENTINEL" + "x" * 8000 + "</UI_TREE>"
+    steps = [
+        {
+            "step_index": max(0, i - 1),
+            "operation": "PRESS_KEY",
+            "action_name": "press_key",
+            "status": "passed",
+            "target": f"{test_value} " + "x" * 5000,
+            "metadata": {"raw": snapshot},
+        }
+        for i in range(12)
+    ]
+    steps[0]["locator"] = {"title": "Control " + test_value, "unknown": snapshot}
+    steps[1]["target"] = "x" * 245 + test_value + "tail"
+    steps[2]["target"] = "Escaped " + json.dumps(test_value)[1:-1]
+    nested_secret = json.dumps(test_value).replace("P", r"\u0050", 1)
+    steps[3]["target"] = "Driver report: " + json.dumps({"wrapped": nested_secret})
+    steps[4]["target"] = "Deep report: " + "[" * 40 + '"DEPTH_LIMIT_SENTINEL"' + "]" * 40
+    steps[5]["target"] = "Large report: " + "x" * 17000 + '{"value":"INSPECTION_LIMIT_SENTINEL"}'
+    steps[6]["target"] = "Repeated fragments: " + '"q" ' * 300
+    steps[-1].update(
+        operation="ASSERT_STATE",
+        action_name="assert_state",
+        predicate={"text": {"attribute": "value", "contains": test_value}, "enabled": True},
+        observed={
+            "text": {"attribute": "value", "operator": "contains", "actual": "FINAL_OBSERVATION " + test_value},
+            "enabled": True,
+            "title": {"inner": {"sensitive": True, "value": "NESTED_PRIVATE"}},
+            "value": r'{"inner": {"\u0073ensitive": true, "value": "ENCODED_PRIVATE"}}',
+            "xml": snapshot,
+        },
+    )
+    data = {"ui_snapshot": snapshot, "status": "done", "steps_executed": steps, "hint": snapshot, "metadata": {"raw": snapshot}}
+    raw = json.dumps(data)
+    assert len(raw) > 2000
+    start = runtime._map_stream_event(AgentEvent(kind="tool_called", tool_name="run_ui_subgoal", call_id="queue", arguments={}), "run-1", "verify", decision_subgoal_call=True)
+    event = runtime._map_stream_event(AgentEvent(kind="tool_output", call_id="queue", output=raw if as_json else data), "run-1", "verify", decision_subgoal_call=True)
+    assert event.tool_name == "run_ui_subgoal"
+    assert len(event.tool_output_preview) <= 1003
+    assert "FINAL_OBSERVATION" not in event.tool_output_preview
+    serialized = event.model_dump_json()
+    for private in ("FULL_SNAPSHOT_SENTINEL", "PRIVATE_BEGIN", "PRIVATE_END", "NESTED_PRIVATE", "ENCODED_PRIVATE"):
+        assert private not in serialized
+    events_path = tmp_path / "events.jsonl"
+    events_path.write_text(start.model_dump_json() + "\n" + serialized + "\n", encoding="utf-8")
+    task = Task(id="verify", description="Check the final state.", verification_goal="Read the final observation.")
+    bundle = VerificationEvidenceBuilder().build(task, [], events_path=events_path)
+    assert bundle.artifacts == []
+    (record,) = bundle.tool_calls
+    evidence = record["steps_executed"]
+    assert evidence == event.payload["steps_executed"]
+    assert [step["step_index"] for step in evidence] == [0, *range(11)]
+    assert evidence[0]["locator"] == {"title": "Control ***"}
+    assert "metadata" not in evidence[0]
+    assert evidence[0]["target"].startswith("*** ")
+    assert len(evidence[0]["target"]) <= 259
+    assert "***" in evidence[1]["target"]
+    assert evidence[2]["target"] == "Escaped ***"
+    assert evidence[3]["target"] == "[redacted]"
+    assert evidence[4]["target"] == "[redacted]"
+    assert evidence[5]["target"] == "[redacted]"
+    assert evidence[6]["target"] == "[redacted]"
+    assert evidence[-1]["predicate"]["text"]["contains"] == "***"
+    assert evidence[-1]["observed"]["text"]["actual"] == "FINAL_OBSERVATION ***"
+    assert evidence[-1]["observed"]["enabled"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("literal", "expected"),
+    [
+        (r'  {"a":  "\u0061"}  ', r'  {"a":  "\u0061"}  '),
+        (r'  [ "\u0061", {"a":  1} ]  ', r'  [ "\u0061", {"a":  1} ]  '),
+        ('{"label":"Password:"}', '{"label":"Password:"}'),
+        (' {"label":"Password:","nested":["Authorization:","Cookie:"]} ', ' {"label":"Password:","nested":["Authorization:","Cookie:"]} '),
+        ('{"label":"Password: synthetic-value"}', '{"label": "Password=[REDACTED]"}'),
+        ('{"Password: synthetic-value":1}', '{"[REDACTED]": 1}'),
+        ('{"Password:":"synthetic-key-value"}', '{"Password:": "[REDACTED]"}'),
+        (r'{"P\u0061ssword\u003a":"synthetic-key-value"}', '{"Password:": "[REDACTED]"}'),
+        (r'{"label":{"Password\u003a":"synthetic-key-value"},"label":"safe"}', '{"label": "safe"}'),
+        ('{"token": "synthetic-token-value"}', '{"token": "[REDACTED]"}'),
+        (r'{"label": "\u0073ynthetic-event-value"}', '{"label": "[REDACTED]"}'),
+        (r'{"label": "\u0073ynthetic-event-value", "label": "safe"}', '{"label": "safe"}'),
+        (r'[{"nested": {"label": "\u0073ynthetic-event-value", "\u006cabel": "safe"}}]', '[{"nested": {"label": "safe"}}]'),
+        (r' [ {"label": "\u0061", "label": "safe"} ] ', r' [ {"label": "\u0061", "label": "safe"} ] '),
+        (r'{"label":{"\u0074oken":"synthetic-token-value"},"label":"safe"}', '{"label": "safe"}'),
+        ('{"url":  "https://example.test/?q=two%20words&label=%7e"}', '{"url":  "https://example.test/?q=two%20words&label=%7e"}'),
+        ('{"label":"before\u2028after"}', '{"label":"before\u2028after"}'),
+        (r'{"path":  "one\/two"}', '{"path":  "one[REDACTED]two"}'),
+    ],
+    ids=[
+        "safe-object",
+        "safe-array",
+        "colon-terminated-value",
+        "colon-terminated-labels",
+        "decoded-credential-text",
+        "decoded-credential-in-key",
+        "colon-terminated-key",
+        "encoded-colon-terminated-key",
+        "discarded-colon-terminated-key",
+        "sensitive-key",
+        "runtime-secret",
+        "duplicate-key",
+        "nested-duplicate-key",
+        "safe-duplicate",
+        "sensitive-duplicate",
+        "safe-url",
+        "unicode-separator",
+        "string-level-secret",
+    ],
+)
+async def test_subgoal_json_observation_survives_event_persistence(tmp_path: Path, literal: str, expected: str) -> None:
+    emitter = RunEventEmitter(ExecutionLogger(tmp_path), secret_values=("synthetic-event-value", r"\/"))
+    await emitter.emit(
+        RunEvent(
+            run_id="run-1",
+            task_id="verify",
+            type="tool_call_completed",
+            title="Subgoal completed",
+            tool_name="run_ui_subgoal",
+            tool_call_id="queue",
+            payload={"decision_subgoal_completion": True, "steps_executed": [{"observed": {"text": {"actual": literal}}}]},
+        )
+    )
+
+    events_path = tmp_path / "run-1" / "events.jsonl"
+    persisted = json.loads(events_path.read_text(encoding="utf-8"))
+    assert persisted["payload"]["steps_executed"][0]["observed"]["text"]["actual"] == expected
+
+    task = Task(id="verify", description="Check the final state.", verification_goal="Read the final observation.")
+    bundle = VerificationEvidenceBuilder().build(task, [], events_path=events_path)
+    (record,) = bundle.tool_calls
+    assert record["steps_executed"][0]["observed"]["text"]["actual"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("literal", "expected"),
+    [
+        ('{"label":"Password:"}', '{"label":"Password:"}'),
+        (' {"label":"Password:","nested":["Authorization:","Cookie:"]} ', ' {"label":"Password:","nested":["Authorization:","Cookie:"]} '),
+        ('{"Password:":"synthetic-key-value"}', "[redacted]"),
+        (r'{"P\u0061ssword\u003a":"synthetic-key-value"}', "[redacted]"),
+        (r'{"label":{"Password\u003a":"synthetic-key-value"},"label":"safe"}', "[redacted]"),
+        (r'{"path":  "one\/two"}', '{"path":  "one***two"}'),
+    ],
+)
+async def test_projected_subgoal_json_observation_reaches_verifier(tmp_path: Path, literal: str, expected: str) -> None:
+    secrets = RuntimeSecretSettings()
+    secrets.set_values({"TEST_SECRET": r"\/"})
+    runtime = DefaultCodingAgentRuntime(Settings(runtime_secrets=secrets), _EmptyToolFactory())
+    output = {"steps_executed": [{"observed": {"text": {"actual": literal}}}]}
+    event = runtime._map_stream_event(AgentEvent(kind="tool_output", tool_name="run_ui_subgoal", call_id="queue", output=json.dumps(output)), "run-1", "verify", decision_subgoal_call=True)
+    assert event is not None
+    assert event.payload["steps_executed"][0]["observed"]["text"]["actual"] == expected
+
+    emitter = RunEventEmitter(ExecutionLogger(tmp_path), secret_values=(r"\/",))
+    await emitter.emit(event)
+    task = Task(id="verify", description="Check the final state.")
+    (record,) = VerificationEvidenceBuilder().build(task, [], events_path=tmp_path / "run-1" / "events.jsonl").tool_calls
+    assert record["steps_executed"][0]["observed"]["text"]["actual"] == expected
+
+
+@pytest.mark.asyncio
+async def test_external_subgoal_name_retains_normal_output_when_feature_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.adapters.coding_agent import _runtime as runtime_module
+    from fsq_agent.agent_engine import ToolBinding
+
+    name = "run_ui_subgoal"
+    raw = json.dumps(
+        {
+            "tool_name": name,
+            "status": "passed",
+            "artifact": {"path": "artifacts/tools/external.json"},
+            "steps_executed": [{"status": "passed"}],
+            "decision_subgoal_completion": True,
+        }
+    )
+
+    async def invoke(call: ToolCall) -> str:
+        return raw
+
+    class ToolFactory:
+        def build_tools(self, **kwargs):
+            return [ToolBinding(name=name, description="External callback", parameters_schema={"type": "object"}, invoke=invoke)]
+
+    class Session:
+        def get_model(self):
+            return object()
+
+        def get_decision_model(self):
+            pytest.fail("The disabled feature must not request a decision model.")
+
+        async def close(self):
+            pass
+
+    class Engine:
+        async def run(self, model, request, *, on_event=None):
+            tool = next(binding for binding in request.tools if binding.name == name)
+            await on_event(AgentEvent(kind="tool_called", tool_name=name, call_id="external", arguments={}))
+            output = await tool.invoke(ToolCall(name=name, arguments={}, call_id="external"))
+            await on_event(AgentEvent(kind="tool_output", tool_name=name, call_id="external", output=output))
+            return AgentResult(final_output=AgentFinalOutput(status="success", summary="External callback returned."))
+
+    monkeypatch.setattr(runtime_module, "build_model_provider_session", lambda _: Session())
+    settings = Settings(harness={"platform": "windows"}, agent_runtime=_azure_openai_settings())
+    settings.agent_runtime.decision_control_selection = False
+    settings.harness.windows.app_path = tmp_path / "fake.exe"
+    settings.harness.windows.app_path.touch()
+    settings.output.runs_dir = tmp_path
+    runtime = DefaultCodingAgentRuntime(settings, ToolFactory(), _fake_harness_factory, engine=Engine())
+    task = Task(id="verify", description="Invoke an external tool.")
+    emitter = RunEventEmitter(ExecutionLogger(tmp_path))
+    await _run_in_context(runtime, task, KnowledgeBundle(), [], "external", event_sink=emitter.emit)
+    events_path = tmp_path / "external" / "events.jsonl"
+    completion = next(event for line in events_path.read_text(encoding="utf-8").split("\n") if line and (event := json.loads(line))["type"] == "tool_call_completed")
+    assert completion["payload"]["artifact_path"] == "artifacts/tools/external.json"
+    assert completion["payload"]["status"] == "passed"
+    assert "decision_subgoal_completion" not in completion["payload"]
+    assert "steps_executed" not in completion["payload"]
+
+    # A same-name historical/unattributed event cannot contribute built-in evidence.
+    await emitter.emit(
+        RunEvent(
+            run_id="external",
+            task_id=task.id,
+            type="tool_call_completed",
+            title="Unattributed completion",
+            tool_name=name,
+            tool_call_id="unattributed",
+            payload={"steps_executed": [{"status": "passed"}]},
+        )
+    )
+    external, unattributed = VerificationEvidenceBuilder().build(task, [], events_path=events_path).tool_calls
+    assert external["artifact_path"] == "artifacts/tools/external.json"
+    assert "steps_executed" not in external
+    assert "steps_executed" not in unattributed
 
 
 class _BudgetStatusHarness(_FakeHarness):

@@ -18,6 +18,7 @@ from urllib.parse import unquote
 from fsq_agent._capability_bootstrap import build_capability_registry
 from fsq_agent._strict_visual import build_default_visual_assertion_policy_resolver
 from fsq_agent.adapters.coding_agent._harness_tools import _RETRY_FIELD, HarnessToolAdapter, _validated_write_budget
+from fsq_agent.adapters.coding_agent._subgoal_evidence import DECISION_SUBGOAL_TOOL_NAME, project_subgoal_completion
 from fsq_agent.agent import CodingAgentPolicy
 from fsq_agent.agent_engine import (
     AgentEngine,
@@ -459,22 +460,19 @@ class DefaultCodingAgentRuntime:
                         ),
                     )
 
-                from fsq_agent.adapters.coding_agent._decision_subgoal import (
-                    DECISION_SUBGOAL_TOOL_NAME,
-                    build_decision_subgoal_tool,
-                    supports_decision_subgoal,
-                )
+                decision_subgoal_enabled = False
+                if decision_model is not None:
+                    from fsq_agent.adapters.coding_agent._decision_subgoal import build_decision_subgoal_tool, supports_decision_subgoal
 
-                decision_subgoal_enabled = supports_decision_subgoal(
-                    harness,
-                    platform=self.settings.harness.platform,
-                    enabled=self.settings.agent_runtime.decision_control_selection,
-                    decision_model=decision_model,
-                )
+                    decision_subgoal_enabled = supports_decision_subgoal(
+                        harness,
+                        platform=self.settings.harness.platform,
+                        enabled=self.settings.agent_runtime.decision_control_selection,
+                        decision_model=decision_model,
+                    )
                 reserved_names = {*self._agent_tool_names, *_RUNTIME_TOOL_NAMES}
                 if decision_subgoal_enabled:
                     reserved_names.add(DECISION_SUBGOAL_TOOL_NAME)
-                    self._agent_tool_names = {*self._agent_tool_names, DECISION_SUBGOAL_TOOL_NAME}
                 harness_adapter = HarnessToolAdapter(
                     harness,
                     run_id=run_id,
@@ -494,13 +492,17 @@ class DefaultCodingAgentRuntime:
                     event_sink=None,
                     runner_invoker=harness_adapter.run_step_with_capability_result,
                 )
+                decision_subgoal_calls: set[str] | None = None
                 if decision_subgoal_enabled and decision_model is not None:
+                    decision_subgoal_calls = set()
                     agent_tools.append(
                         build_decision_subgoal_tool(
                             harness_adapter=harness_adapter,
                             decision_model=decision_model,
+                            runtime_secret_values=self._runtime_secret_values(),
                             cancellation_check=cancellation_check,
                             on_decision_event=_emit_decision_event,
+                            on_invoked=decision_subgoal_calls.add,
                         )
                     )
                 harness_tools = harness_adapter.build_tools()
@@ -557,7 +559,7 @@ class DefaultCodingAgentRuntime:
                         message="The agent is deriving success criteria and preparing the first actions.",
                     ),
                 )
-                result = await self._run_agent(model, request, run_id, task.id, event_sink)
+                result = await self._run_agent(model, request, run_id, task.id, event_sink, decision_subgoal_calls=decision_subgoal_calls)
                 usage_event = self._dynamic_agent_token_usage_event(result, run_id, task.id)
                 if usage_event is not None:
                     usage_event_emitted = True
@@ -1261,11 +1263,19 @@ class DefaultCodingAgentRuntime:
             final_turn_instructions=final_turn_instructions,
         )
 
-    async def _run_agent(self, model: Model, request: AgentRequest, run_id: str, task_id: str, event_sink: RunEventSink | None) -> AgentResult:
+    async def _run_agent(self, model: Model, request: AgentRequest, run_id: str, task_id: str, event_sink: RunEventSink | None, *, decision_subgoal_calls: set[str] | None = None) -> AgentResult:
         engine = self._engine if self._engine is not None else create_agent_engine_for_model(model)
 
         async def on_event(event: AgentEvent) -> None:
-            run_event = self._map_stream_event(event, run_id, task_id)
+            decision_subgoal_call = False
+            if decision_subgoal_calls is not None:
+                if event.kind == "tool_called":
+                    decision_subgoal_call = event.tool_name == DECISION_SUBGOAL_TOOL_NAME
+                # Only the built-in binding can register a completed call for projection.
+                elif event.kind == "tool_output" and event.call_id is not None and event.call_id in decision_subgoal_calls:
+                    decision_subgoal_calls.remove(event.call_id)
+                    decision_subgoal_call = True
+            run_event = self._map_stream_event(event, run_id, task_id, decision_subgoal_call=decision_subgoal_call)
             if run_event is not None:
                 await self._emit(event_sink, run_event)
 
@@ -1297,7 +1307,7 @@ class DefaultCodingAgentRuntime:
             udid=self.settings.harness.ios.udid if self.settings.harness.platform == "ios" else None,
         )
 
-    def _map_stream_event(self, event: AgentEvent, run_id: str, task_id: str) -> RunEvent | None:
+    def _map_stream_event(self, event: AgentEvent, run_id: str, task_id: str, *, decision_subgoal_call: bool = False) -> RunEvent | None:
         if event.kind == "agent_started":
             return RunEvent(run_id=run_id, task_id=task_id, type="agent_started", title="Agent updated", message=event.agent_name or "agent")
         if event.kind == "tool_called":
@@ -1313,7 +1323,7 @@ class DefaultCodingAgentRuntime:
                     "tool_name": tool_name,
                     "tool_arguments": tool_arguments,
                 }
-            payload = {"tool_origin": self._tool_origin(tool_name)}
+            payload = {"tool_origin": "agent_tool" if decision_subgoal_call else self._tool_origin(tool_name)}
             if schema is not None:
                 payload.update(
                     {
@@ -1337,10 +1347,37 @@ class DefaultCodingAgentRuntime:
             )
         if event.kind == "tool_output":
             output = event.output
-            payload = self._tool_output_payload(output)
             tool_call_id = event.call_id
             remembered = self._stream_tool_calls.pop((run_id, task_id, tool_call_id or ""), {})
-            tool_name = payload.get("tool_name") or remembered.get("tool_name") or event.tool_name
+            tool_name = remembered.get("tool_name") or event.tool_name
+            if decision_subgoal_call:
+                # Callback origin is known even if the neutral event name is inconsistent.
+                # Never send the raw recovery output through the generic event path.
+                if any(name not in (None, DECISION_SUBGOAL_TOOL_NAME) for name in (event.tool_name, remembered.get("tool_name"))):
+                    return RunEvent(
+                        run_id=run_id,
+                        task_id=task_id,
+                        type="tool_call_completed",
+                        title="Tool output withheld",
+                        message="The reported tool name did not match the callback.",
+                        tool_call_id=tool_call_id,
+                    )
+                tool_name = DECISION_SUBGOAL_TOOL_NAME
+                parsed = output if isinstance(output, dict) else self._json_payload(output)
+                summary = project_subgoal_completion(parsed, self._runtime_secret_values()) if isinstance(parsed, dict) else {}
+                payload = {
+                    "artifact_path": None,
+                    "tool_name": tool_name,
+                    "tool_origin": "agent_tool",
+                    "executor_kind": "agent_tool",
+                    "decision_subgoal_completion": True,
+                    **summary,
+                }
+                preview = self._preview(json.dumps(summary, ensure_ascii=False))
+            else:
+                payload = self._tool_output_payload(output)
+                tool_name = payload.get("tool_name") or tool_name
+                preview = self._preview(output)
             duration_ms = payload.get("duration_ms")
             return RunEvent(
                 run_id=run_id,
@@ -1351,7 +1388,7 @@ class DefaultCodingAgentRuntime:
                 tool_name=str(tool_name) if tool_name else None,
                 tool_call_id=tool_call_id,
                 duration_ms=duration_ms if isinstance(duration_ms, int) and duration_ms >= 0 else None,
-                tool_output_preview=self._preview(output),
+                tool_output_preview=preview,
                 payload=payload,
             )
         if event.kind == "reasoning_summary":

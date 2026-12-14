@@ -14,6 +14,7 @@ from fsq_agent.core import HarnessInterface, RuntimeSecretStore, StepRunner
 from fsq_agent.core.interfaces import EvidenceJournalSink
 from fsq_agent.models import (
     CapabilityDefinition,
+    CapabilityExecutionResult,
     ConfigurationError,
     ExecutableStep,
     HarnessActionResult,
@@ -160,7 +161,7 @@ class HarnessToolAdapter:
                 return previous
         raise ValueError("Capture retry must reference the latest eligible execution of the same tool with the same arguments.")
 
-    def run_step_with_capability_result(self, run_id: str, step: ExecutableStep):
+    def run_step_with_capability_result(self, run_id: str, step: ExecutableStep) -> tuple[RunnerStepResult, CapabilityExecutionResult | None]:
         self._dispatch.step_id = None
         capability = self._capability_snapshot.resolve(step.action_name)
         if capability is None or capability.executor_kind != "common":
@@ -168,7 +169,7 @@ class HarnessToolAdapter:
         result = self.runner.run_step(run_id=run_id, step=step)
         return result, self.runner.last_capability_execution_result
 
-    def dispatch_capability_step(self, capability_name: str, params: dict[str, Any]) -> tuple[ExecutableStep, RunnerStepResult]:
+    def dispatch_capability_step(self, capability_name: str, params: dict[str, Any]) -> tuple[RunnerStepResult, CapabilityExecutionResult | None]:
         schema = next((s for s in self.schemas if self._capability_name(s) == capability_name), None)
         if schema is None:
             raise ValueError(f"Unsupported capability for current harness: {capability_name}")
@@ -192,8 +193,7 @@ class HarnessToolAdapter:
                 "schema_metadata": schema.metadata,
             },
         )
-        result, _ = self.run_step_with_capability_result(self.run_id, step)
-        return step, result
+        return self.run_step_with_capability_result(self.run_id, step)
 
     def _discover_schemas(self) -> list[HarnessFunctionSchema]:
         try:

@@ -9,20 +9,29 @@ import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
+from fsq_agent.adapters.coding_agent._subgoal_evidence import (
+    ABSENCE_LOCATOR_FIELDS,
+    DECISION_SUBGOAL_TOOL_NAME,
+    STATE_CHECKS,
+    STATE_FLAGS,
+    absence_match_counts,
+    observation_evidence,
+    predicate_evidence,
+)
 from fsq_agent.agent_engine import ChoiceQuestion, DecisionModel, DecisionRequest, EngineError, ToolBinding, ToolCall, ToolInputFailure
 from fsq_agent.drivers.windows._decision_locator import (
     DEFAULT_MAX_CANDIDATES,
     format_compact_decision_state,
     snapshot_fingerprint,
 )
-from fsq_agent.models import WindowsAssertNotVisibleParams, WindowsLocator, WindowsTextAssertion
+from fsq_agent.models import WindowsAssertNotVisibleParams, WindowsTextAssertion
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fsq_agent.adapters.coding_agent._harness_tools import HarnessToolAdapter
+    from fsq_agent.models import CapabilityExecutionResult, RunnerStepResult
 
-DECISION_SUBGOAL_TOOL_NAME = "run_ui_subgoal"
 MAX_STEPS_PER_CALL = 30
 MAX_RETRIES_PER_STEP = 2
 STEP_ACTION_CONFIDENCE_THRESHOLD = 0.45
@@ -57,9 +66,7 @@ _ACTION_INPUTS = {
 }
 _STEP_FIELDS = {"action"}.union(*_ACTION_INPUTS.values())
 _NO_TARGET_MATCH = "NO_MATCH"
-_STATE_CHECKS = ("enabled", "visible", "focused", "selected", "checked")
-_STATE_FLAGS = (*_STATE_CHECKS, "optional")
-_ABSENCE_LOCATOR_FIELDS = tuple(field for field in WindowsLocator.model_fields if field != "index")
+_VISIBILITY_ASSERTIONS = {"assert_visible": True, "assert_not_visible": False}
 
 
 def _strict_object(properties: dict[str, Any], *, nullable: bool = False) -> dict[str, Any]:
@@ -95,8 +102,10 @@ def build_decision_subgoal_tool(
     *,
     harness_adapter: HarnessToolAdapter,
     decision_model: DecisionModel,
+    runtime_secret_values: tuple[str, ...] = (),
     cancellation_check: Callable[[], None] | None = None,
     on_decision_event: Callable[[dict[str, Any]], Any] | None = None,
+    on_invoked: Callable[[str], None] | None = None,
     snapshot_retry_delay_seconds: float = SNAPSHOT_RETRY_DELAY_SECONDS,
     wall_clock_budget_seconds: float = WALL_CLOCK_BUDGET_SECONDS,
 ) -> ToolBinding:
@@ -142,13 +151,13 @@ def build_decision_subgoal_tool(
                         "wait_ms": {"type": ["integer", "null"], "description": f"Optional wait after launch_app (1..{MAX_WAIT_MS} ms)."},
                         "clear": {"type": ["boolean", "null"], "description": "For type_text, clear before typing (default true)."},
                         "locator": {
-                            **_strict_object({field: {"type": ["string", "null"]} for field in _ABSENCE_LOCATOR_FIELDS}, nullable=True),
+                            **_strict_object({field: {"type": ["string", "null"]} for field in ABSENCE_LOCATOR_FIELDS}, nullable=True),
                             "description": "For assert_not_visible: an explicit stable Windows locator. No index or snapshot ref.",
                         },
                         "state": {
                             **_strict_object(
                                 {
-                                    **{field: {"type": ["boolean", "null"]} for field in _STATE_FLAGS},
+                                    **{field: {"type": ["boolean", "null"]} for field in STATE_FLAGS},
                                     "text": _strict_object(
                                         {
                                             "contains": {"type": ["string", "null"]},
@@ -208,9 +217,13 @@ def build_decision_subgoal_tool(
         )
 
     async def on_invalid_input(failure: ToolInputFailure) -> str:
+        if on_invoked is not None:
+            on_invoked(failure.call_id)
         return _invalid_input(failure.message)
 
     async def invoke(call: ToolCall) -> str:
+        if on_invoked is not None:
+            on_invoked(call.call_id)
         args = call.arguments
         if not isinstance(args, dict):
             return _invalid_input("Tool arguments must be a JSON object.")
@@ -273,18 +286,18 @@ def build_decision_subgoal_tool(
                 hint=hint,
             )
 
-        def _dispatch(action_name: str, action_params: dict[str, Any]) -> tuple[bool, str | None]:
+        def _dispatch(action_name: str, action_params: dict[str, Any]) -> tuple[bool, str | None, RunnerStepResult | None, CapabilityExecutionResult | None]:
             try:
-                _, step_result = harness_adapter.dispatch_capability_step(action_name, action_params)
+                step_result, capability_result = harness_adapter.dispatch_capability_step(action_name, action_params)
             except Exception as exc:
                 if getattr(exc, "fsq_evidence_fatal", False):
                     raise EngineError("evidence", "Durable execution evidence failed.") from None
                 if type(exc).__name__ in {"TaskCancelledError", "ExecutionCancelled", "RunCancelled"}:
                     raise asyncio.CancelledError() from exc
-                return False, str(exc) or type(exc).__name__
+                return False, str(exc) or type(exc).__name__, None, None
             if step_result.status != "passed":
-                return False, step_result.error_message or f"{action_name} returned status={step_result.status}"
-            return True, None
+                return False, step_result.error_message or f"{action_name} returned status={step_result.status}", step_result, capability_result
+            return True, None, step_result, capability_result
 
         def _record_dispatch(
             step_idx: int,
@@ -293,8 +306,13 @@ def build_decision_subgoal_tool(
             params: dict[str, Any],
             target: str,
         ) -> tuple[bool, str | None]:
-            ok, err = _dispatch(action_name, params)
+            ok, err, step_result, capability_result = _dispatch(action_name, params)
             status = "passed" if ok else "failed"
+            assertion = _assertion_evidence(action_name, params, step_result, capability_result, runtime_secret_values)
+            if assertion and step_result is not None:
+                status = step_result.status
+                if step_result.failure_category is not None:
+                    assertion["failure_category"] = step_result.failure_category
             steps_executed.append(
                 {
                     "step_index": step_idx,
@@ -303,6 +321,7 @@ def build_decision_subgoal_tool(
                     "target": target,
                     "status": status,
                     **({"locator": params["locator"]} if "locator" in params else {}),
+                    **assertion,
                 }
             )
             recent_actions.append({"step": len(steps_executed), "op": operation, "target": target, "status": status})
@@ -567,7 +586,7 @@ def build_decision_subgoal_tool(
                     )
 
                 if chosen_action == "WAIT":
-                    ok, err = _dispatch("wait_ms", {"duration_ms": DEFAULT_WAIT_MS})
+                    ok, err, _, _ = _dispatch("wait_ms", {"duration_ms": DEFAULT_WAIT_MS})
                     step_record = {
                         "step_index": step_idx,
                         "operation": "WAIT",
@@ -605,7 +624,7 @@ def build_decision_subgoal_tool(
                 if chosen_action in {"SCROLL_DOWN", "SCROLL_UP"}:
                     assert scroll_locator is not None  # noqa: S101 - only offered when scroll_locator exists
                     wheel_dist = -SCROLL_WHEEL_DIST if chosen_action == "SCROLL_DOWN" else SCROLL_WHEEL_DIST
-                    ok, err = _dispatch("scroll_on", {"locator": scroll_locator, "wheel_dist": wheel_dist})
+                    ok, err, _, _ = _dispatch("scroll_on", {"locator": scroll_locator, "wheel_dist": wheel_dist})
                     step_record = {
                         "step_index": step_idx,
                         "operation": chosen_action,
@@ -778,6 +797,25 @@ def build_decision_subgoal_tool(
     )
 
 
+def _assertion_evidence(action: str, params: dict[str, Any], step_result: RunnerStepResult | None, capability: CapabilityExecutionResult | None, secrets: tuple[str, ...]) -> dict[str, Any]:
+    if action == "assert_state":
+        predicate = predicate_evidence(params, secrets)
+    elif action in _VISIBILITY_ASSERTIONS:
+        predicate = {"visible": _VISIBILITY_ASSERTIONS[action]}
+    else:
+        return {}
+    # Status alone cannot establish a visibility fact: the Harness boundary does
+    # not attest which implementation produced an outputless verdict.
+    observed = {}
+    if capability is not None and not capability.sensitivity:
+        observed = observation_evidence(capability.output, secrets)
+        if action == "assert_not_visible" and step_result is not None:
+            invoke = next((phase for phase in step_result.phase_reports if phase.phase == "invoke"), None)
+            if invoke is not None:
+                observed.update(absence_match_counts(invoke.metadata.get("harness_metadata")))
+    return {"predicate": predicate, **({"observed": observed} if observed else {})}
+
+
 def _parse_step(item: object) -> dict[str, Any]:
     if not isinstance(item, dict):
         raise TypeError("step must be an object")
@@ -814,7 +852,7 @@ def _parse_step(item: object) -> dict[str, Any]:
         return {"action": action, "target": f"wait {duration}ms", "params": {"duration_ms": duration}}
     if action == "assert_not_visible":
         locator = item.get("locator")
-        if not isinstance(locator, dict) or locator.keys() - _ABSENCE_LOCATOR_FIELDS:
+        if not isinstance(locator, dict) or locator.keys() - ABSENCE_LOCATOR_FIELDS:
             raise ValueError("assert_not_visible requires a Windows locator without index or undeclared fields")
         assertion = WindowsAssertNotVisibleParams.model_validate({"locator": locator}, strict=True)
         return {"action": action, "target": "absent control", "params": assertion.model_dump(exclude_none=True)}
@@ -841,10 +879,10 @@ def _nonempty_string(value: object, field: str) -> str:
 
 
 def _parse_assertion_state(raw: object) -> dict[str, Any]:
-    if not isinstance(raw, dict) or raw.keys() - {*_STATE_FLAGS, "text"}:
+    if not isinstance(raw, dict) or raw.keys() - {*STATE_FLAGS, "text"}:
         raise ValueError("state must use only text, enabled, visible, focused, selected, checked, or optional")
     state: dict[str, Any] = {}
-    for field in _STATE_FLAGS:
+    for field in STATE_FLAGS:
         value = raw.get(field)
         if value is not None:
             if not isinstance(value, bool):
@@ -855,7 +893,7 @@ def _parse_assertion_state(raw: object) -> dict[str, Any]:
         if isinstance(text, dict) and "attribute" in text and text["attribute"] is None:
             text = {key: value for key, value in text.items() if key != "attribute"}
         state["text"] = WindowsTextAssertion.model_validate(text, strict=True).model_dump(exclude_none=True, exclude_unset=True)
-    elif not any(field in state for field in _STATE_CHECKS):
+    elif not any(field in state for field in STATE_CHECKS):
         raise ValueError("state requires a text predicate or at least one boolean state check")
     return state
 

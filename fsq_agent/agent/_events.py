@@ -6,6 +6,7 @@ import json
 import re
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
+from fsq_agent.core import RuntimeSecretStore
 from fsq_agent.models import RunEvent, RunEventSink
 from fsq_agent.observation import ExecutionLogger
 
@@ -30,7 +31,7 @@ class RunEventEmitter:
                 await result
 
 
-def _safe_event_value(value, secret_values, *, preserve_keys=False):
+def _safe_event_value(value, secret_values, *, preserve_keys=False, inspect_text_keys=False):
     if isinstance(value, dict):
         secret_keys = {
             "password",
@@ -56,34 +57,60 @@ def _safe_event_value(value, secret_values, *, preserve_keys=False):
         for key, item in value.items():
             raw_key = str(key)
             decoded = unquote(raw_key)
-            safe_key = "[REDACTED]" if not preserve_keys and any(secret in raw_key or secret in decoded for secret in secret_values) else key
-            normalized = re.sub(r"([a-z0-9])([A-Z])", lambda match: match[1] + "_" + match[2], decoded).casefold().replace("-", "_")
-            result[safe_key] = "[REDACTED]" if normalized in secret_keys else _safe_event_value(item, secret_values)
+            sensitive_key = not preserve_keys and (
+                any(secret in raw_key or secret in decoded for secret in secret_values) or (inspect_text_keys and _safe_event_value(raw_key, secret_values) != raw_key)
+            )
+            safe_key = "[REDACTED]" if sensitive_key else key
+            label = decoded.strip().rstrip(":=").rstrip()
+            normalized = re.sub(r"([a-z0-9])([A-Z])", lambda match: match[1] + "_" + match[2], label).casefold().replace("-", "_")
+            result[safe_key] = "[REDACTED]" if normalized in secret_keys else _safe_event_value(item, secret_values, inspect_text_keys=inspect_text_keys)
         return result
     if isinstance(value, list):
-        return [_safe_event_value(item, secret_values) for item in value]
+        return [_safe_event_value(item, secret_values, inspect_text_keys=inspect_text_keys) for item in value]
     if not isinstance(value, str):
         return value
+    parsed = None
     if value.lstrip().startswith(("{", "[")):
+        overwritten: list[tuple[str, object]] = []
+
+        def load_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            result: dict[str, object] = {}
+            for key, item in pairs:
+                if key in result:
+                    overwritten.append((key, result[key]))
+                result[key] = item
+            return result
+
         try:
-            parsed = json.loads(value)
+            parsed = json.loads(value, object_pairs_hook=load_object)
         except (ValueError, RecursionError):
             parsed = None
         if isinstance(parsed, (dict, list)):
-            return json.dumps(_safe_event_value(parsed, secret_values), ensure_ascii=False)
+            redacted = _safe_event_value(parsed, secret_values, inspect_text_keys=True)
+            # Inspect discarded members as well as the surviving parsed structure.
+            if redacted != parsed or any(_safe_event_value({key: item}, secret_values, inspect_text_keys=True) != {key: item} for key, item in overwritten):
+                return json.dumps(redacted, ensure_ascii=False)
     for secret in sorted((item for item in secret_values if item), key=len, reverse=True):
         value = value.replace(secret, "[REDACTED]")
 
+    # Decoded JSON was already inspected. Its quotes and delimiters aren't credential text.
+    if isinstance(parsed, (dict, list)):
+        return value
+
     def safe_url(match):
         try:
-            parts = urlsplit(match.group())
-            query = [pair for key, item in parse_qsl(parts.query, keep_blank_values=True) for pair in _safe_event_value({key: item}, secret_values).items()]
-            return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, urlencode(query), parts.fragment))
+            safe = RuntimeSecretStore.sanitize_urls(match.group(), whole_url=True)
+            parts = urlsplit(safe)
+            params = parse_qsl(parts.query, keep_blank_values=True)
+            query = [pair for key, item in params for pair in _safe_event_value({key: item}, secret_values).items()]
+            if query == params:
+                return safe
+            return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
         except ValueError:
             return "[REDACTED_URL]"
 
     value = re.sub(r"https?://[^\s<>\"']+", safe_url, value, flags=re.I)
-    value = re.sub(r"(?im)\b(authorization|proxy[-_]authorization|cookie|set[-_]cookie)\s*[:=]\s*[^\r\n]*", r"\1=[REDACTED]", value)
+    value = re.sub(r"(?im)\b(authorization|proxy[-_]authorization|cookie|set[-_]cookie)\s*[:=]\s*\S[^\r\n]*", r"\1=[REDACTED]", value)
     value = re.sub(r"(?i)\b(?:Bearer|Basic)\s+[^\s,;]+", "[REDACTED_AUTH]", value)
     value = re.sub(r"(?i)\b((?:access|refresh|id)[_-]?token|token|client[_-]?secret|password|passwd|pwd|api[_-]?key|authorization|cookie|secret)\s*[:=]\s*[^\s,;]+", r"\1=[REDACTED]", value)
     return value

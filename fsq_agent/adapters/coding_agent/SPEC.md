@@ -42,12 +42,15 @@ Python advances the step cursor only after the current step succeeds. Each invoc
 
 All dispatched actions, including recovery scroll/wait actions, use the existing `StepRunner` capability path so only standard actions enter recorded `*.fsq.yaml` and Strict Replay. On `done`, `ui_snapshot` is `null` unless `capture_final_snapshot` was requested. On early stop (`blocked`, `stalled`, or `unavailable`), a valid queue returns `steps_executed`, zero-based `failed_step_index`, `remaining_steps_count` (steps after the failed step), reason, metrics, latest available full snapshot XML, and a hint to inspect and recover only the failed step, then submit its unexecuted suffix in one call without replaying completed work. If the post-launch wait fails after launch passed, the response identifies the completed launch so the app is not relaunched in recovery. Safe per-step decision metrics (`decision_model`, `decision_latency_ms`, `operation`, `confidence`, `target_confidence`, `status`, `reason`, `input_tokens`) are recorded on `RunEvent` without credentials, raw XML, or password values and remain separate from `dynamic_agent_token_usage`.
 
+Each dispatched deterministic assertion in `steps_executed` includes a compact summary of the checked predicate and safe observed results when available. A missing observation or an optional non-match is not a successful match. The `run_ui_subgoal` completion event preserves all executed step entries in order as structured `steps_executed`, independently of the display preview or tool artifacts. Evidence bounds individual textual values without discarding whole step entries. Sensitive observations and configured runtime secret values are redacted; the completion event does not carry the full `ui_snapshot`. This projection does not change model-facing snapshot recovery, capability execution, or Case recording and replay.
+
 ## Internal Structure
 
 - `__init__.py`: public factory and concrete-runtime export.
 - `_runtime.py`: FSQ runtime assembly, neutral provider/engine wiring, main/pre-plan/verification requests, context/artifact policy, and business event/result conversion.
 - `_harness_tools.py`: capability-to-neutral ToolBinding construction and StepRunner-backed invocation.
 - `_decision_subgoal.py`: Windows Explore case queue, DecisionModel grounding, and recovery results.
+- `_subgoal_evidence.py`: bounded, redacted projection of subgoal predicates, observations, and completion evidence.
 
 ## Python Architecture
 

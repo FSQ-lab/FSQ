@@ -38,6 +38,8 @@ Return only the structured GoalPrePlan output. Key actions should be actionable,
 verification_goal must be exactly one concise string describing the final user-visible outcome that evidence must prove.
 Do not turn intermediate operations into final verification requirements. Do not add unrelated product, account,
 network, performance, visual-regression, or accessibility checks unless explicitly requested by the input.
+Environment or fixture preconditions such as "with a fresh profile" or disposable sandbox setup are setup context, not
+runtime outcomes to add to verification_goal unless the goal explicitly tests profile creation or switching.
 Authorized browsing, viewing, inspection, and exploration are legitimate executable requests even without a rigid QA
 assertion. For these requests, verification_goal describes completing the requested authorized flow and truthfully
 reporting evidence-grounded observations without unauthorized effects. Do not invent a known answer, expected state,

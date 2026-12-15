@@ -3,6 +3,7 @@
 
 import json
 import re
+import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import unquote
 
@@ -14,6 +15,9 @@ STATE_CHECKS = ("enabled", "visible", "focused", "selected", "checked")
 STATE_FLAGS = (*STATE_CHECKS, "optional")
 ABSENCE_LOCATOR_FIELDS = tuple(field for field in WindowsLocator.model_fields if field != "index")
 _EVIDENCE_TEXT_LIMIT = 256
+_CONTEXT_TITLE_LIMIT = 80
+_LAYOUT_CONTAINER_TYPES = frozenset({"Pane", "Group", "Custom", "Window"})
+_POSITIONAL_CONTAINER_TYPES = frozenset({"List", "Menu", "Tree", "Tab", "DataGrid", "Table"})
 _JSON_INSPECTION_LIMIT = 16_384
 _JSON_INSPECTION_DEPTH = 16
 _JSON_INSPECTION_WORK = 65_536
@@ -83,7 +87,7 @@ def _inspect_serialization(value: str, secrets: set[str]) -> bool:
     return scan(value, 0)
 
 
-def _evidence_text(value: str, secrets: tuple[str, ...]) -> str:
+def _evidence_text(value: str, secrets: tuple[str, ...], *, limit: int = _EVIDENCE_TEXT_LIMIT) -> str:
     if len(value) > _JSON_INSPECTION_LIMIT or _MARKUP.search(value) or _SENSITIVE_MARKER.search(value):
         return "[redacted]"
     # Also handle literals that contain an escaped spelling, not just JSON envelopes.
@@ -100,7 +104,7 @@ def _evidence_text(value: str, secrets: tuple[str, ...]) -> str:
             safe = safe.replace(secret, "***")
     else:
         safe = RuntimeSecretStore.redact_text(value, spellings)
-    return safe if len(safe) <= _EVIDENCE_TEXT_LIMIT else f"{safe[:_EVIDENCE_TEXT_LIMIT]}..."
+    return safe if len(safe) <= limit else f"{safe[:limit]}..."
 
 
 def _evidence_fields(source: object, strings: tuple[str, ...], booleans: tuple[str, ...], secrets: tuple[str, ...]) -> dict[str, Any]:
@@ -142,7 +146,7 @@ def observation_evidence(output: object, secrets: tuple[str, ...]) -> dict[str, 
     sensitive = output.get("sensitive") is True
     result = _evidence_fields(
         output,
-        () if sensitive else ("field", "attribute", "operator", "state", "reason"),
+        () if sensitive else ("field", "attribute", "operator", "state", "reason", "search_scope"),
         ("matched", "optional") if sensitive else ("matched", "optional", *STATE_CHECKS),
         secrets,
     )
@@ -160,6 +164,154 @@ def absence_match_counts(metadata: object) -> dict[str, int]:
     if not isinstance(metadata, dict):
         return {}
     return {key: metadata[key] for key in ("match_count", "visible_match_count") if type(metadata.get(key)) is int and metadata[key] >= 0}
+
+
+def _parse_snapshot_xml(xml: str) -> ET.Element | None:
+    if not isinstance(xml, str) or not xml.strip():
+        return None
+    try:
+        return ET.fromstring(xml)  # noqa: S314 - parses local FSQ-generated Windows ui_snapshot XML only.
+    except ET.ParseError:
+        return None
+
+
+def _xml_attr(elem: ET.Element, name: str) -> str | None:
+    value = elem.attrib.get(name)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _xml_descendants(scope: ET.Element) -> list[ET.Element]:
+    result: list[ET.Element] = []
+    for child in scope:
+        result.extend(child.iter())
+    return result
+
+
+def _is_eligible_xml_element(elem: ET.Element) -> bool:
+    return not (elem.tag in _LAYOUT_CONTAINER_TYPES and _xml_attr(elem, "title") is None and _xml_attr(elem, "automation_id") is None)
+
+
+def extract_sibling_position(xml: str, idx: int) -> dict[str, Any] | None:
+    """Return 1-based sibling position metadata for candidate idx inside its container."""
+    if idx < 0:
+        return None
+    root = _parse_snapshot_xml(xml)
+    if root is None:
+        return None
+    parent_map = {child: parent for parent in root.iter() for child in parent}
+    eligible = [elem for elem in _xml_descendants(root) if _is_eligible_xml_element(elem)]
+    if idx >= len(eligible):
+        return None
+    target = eligible[idx]
+    control_type = target.tag.strip() if isinstance(target.tag, str) else ""
+    if not control_type:
+        return None
+
+    immediate = parent_map.get(target)
+    if immediate is None:
+        return None
+
+    container: ET.Element | None = None
+    direct_same_type = [child for child in immediate if child.tag == control_type]
+    if immediate.tag in _POSITIONAL_CONTAINER_TYPES or len(direct_same_type) > 1:
+        container = immediate
+    else:
+        ancestor = parent_map.get(immediate)
+        while ancestor is not None:
+            if ancestor.tag in _POSITIONAL_CONTAINER_TYPES:
+                container = ancestor
+                break
+            ancestor = parent_map.get(ancestor)
+
+    if container is None:
+        return None
+
+    siblings = [child for child in container if child.tag == control_type] if target in list(container) else [desc for desc in _xml_descendants(container) if desc.tag == control_type]
+    total = len(siblings)
+    if total == 0:
+        return None
+    if container.tag not in _POSITIONAL_CONTAINER_TYPES and total <= 1:
+        return None
+
+    for position, sibling in enumerate(siblings, start=1):
+        if sibling is target:
+            result: dict[str, Any] = {
+                "index": position,
+                "total": total,
+                "parent_type": container.tag,
+            }
+            parent_title = _xml_attr(container, "title")
+            if parent_title:
+                result["parent_title"] = parent_title
+            return result
+    return None
+
+
+def extract_window_context(xml: str) -> dict[str, Any] | None:
+    """Return compact tab-strip context from TabItem elements in a ui_snapshot XML."""
+    root = _parse_snapshot_xml(xml)
+    if root is None:
+        return None
+    tabs = [elem for elem in _xml_descendants(root) if elem.tag == "TabItem"]
+    if not tabs:
+        return None
+    selected_index: int | None = None
+    selected_title: str | None = None
+    for position, tab in enumerate(tabs, start=1):
+        if _xml_attr(tab, "selected") == "true":
+            selected_index = position
+            selected_title = _xml_attr(tab, "title")
+            break
+    return {
+        "tab_count": len(tabs),
+        "selected_tab_index": selected_index,
+        "selected_tab_title": selected_title,
+    }
+
+
+def sibling_position_evidence(source: object, secrets: tuple[str, ...]) -> dict[str, Any]:
+    if not isinstance(source, dict):
+        return {}
+    result: dict[str, Any] = {}
+    for key in ("index", "total"):
+        value = source.get(key)
+        if type(value) is int and value >= 1:
+            result[key] = value
+    if isinstance(source.get("parent_type"), str):
+        result["parent_type"] = _evidence_text(source["parent_type"], secrets)
+    if isinstance(source.get("parent_title"), str):
+        result["parent_title"] = _evidence_text(source["parent_title"], secrets, limit=_CONTEXT_TITLE_LIMIT)
+    return result
+
+
+def window_context_evidence(source: object, secrets: tuple[str, ...]) -> dict[str, Any]:
+    if not isinstance(source, dict):
+        return {}
+    result: dict[str, Any] = {}
+    tab_count = source.get("tab_count")
+    if type(tab_count) is int and tab_count >= 0:
+        result["tab_count"] = tab_count
+    if "selected_tab_index" in source:
+        sel_idx = source.get("selected_tab_index")
+        if sel_idx is None or (type(sel_idx) is int and sel_idx >= 1):
+            result["selected_tab_index"] = sel_idx
+    if "selected_tab_title" in source:
+        sel_title = source.get("selected_tab_title")
+        if sel_title is None:
+            result["selected_tab_title"] = None
+        elif isinstance(sel_title, str):
+            result["selected_tab_title"] = _evidence_text(sel_title, secrets, limit=_CONTEXT_TITLE_LIMIT)
+    return result
+
+
+def extra_args_evidence(source: object, secrets: tuple[str, ...]) -> list[str]:
+    if not isinstance(source, list):
+        return []
+    return [_evidence_text(item, secrets) for item in source if isinstance(item, str)]
 
 
 def project_subgoal_completion(output: dict[str, Any], secrets: tuple[str, ...]) -> dict[str, Any]:
@@ -191,4 +343,13 @@ def project_subgoal_completion(output: dict[str, Any], secrets: tuple[str, ...])
                 observed.update(absence_match_counts(step.get("observed")))
             if observed:
                 record["observed"] = observed
+            sibling_position = sibling_position_evidence(step.get("sibling_position"), secrets)
+            if sibling_position:
+                record["sibling_position"] = sibling_position
+            window_context = window_context_evidence(step.get("window_context"), secrets)
+            if window_context:
+                record["window_context"] = window_context
+            extra_args = extra_args_evidence(step.get("extra_args"), secrets)
+            if extra_args:
+                record["extra_args"] = extra_args
     return summary

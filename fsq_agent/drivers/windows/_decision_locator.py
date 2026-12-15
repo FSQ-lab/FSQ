@@ -25,8 +25,23 @@ _TRANSIENT_ID_RE = re.compile(
     r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d{6,})$",
     flags=re.IGNORECASE,
 )
+_POSITIONAL_ID_RE = re.compile(
+    r"^(?:list-item|tree-?item|item|row|cell|option|tab)[-_]?\d+$",
+    flags=re.IGNORECASE,
+)
 _VOLATILE_TITLE_SPLIT_RE = re.compile(
-    r"\s+(?:-|\u2013|\u2014|\|)\s+(?:Memory usage\b.*|\d+(?:\.\d+)?\s*(?:KB|MB|GB|TB|%|ms|s)\b.*|\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?\b.*)$",
+    r"\s+(?:-|\u2013|\u2014|\|)\s+(?:Memory usage\b.*|\d+(?:\.\d+)?\s*(?:KB|MB|GB|TB|%|ms|s)\b.*|\d{1,2}:\d{2}(?::\d{2})?(?:[\s\u00a0\u202f]*[AP]M)?\b.*)$",
+    flags=re.IGNORECASE,
+)
+_INLINE_VOLATILE_TOKEN_RE = re.compile(
+    r"(?:"
+    r"\b\d{1,2}:\d{2}(?::\d{2})?(?:[\s\u00a0\u202f]*[AP]M)?\b"
+    r"|\b(?:Today|Yesterday|\d+\s+(?:sec|second|min|minute|hour|day)s?\s+ago)\b"
+    r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4}\b"
+    r"|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
+    r"|(?:[?&][A-Za-z0-9_.-]+=[^\s,)]*)+"
+    r"|\b\d+(?:\.\d+)?\s*(?:(?:KB|MB|GB|TB)\b|%)"
+    r")",
     flags=re.IGNORECASE,
 )
 
@@ -208,31 +223,25 @@ def compile_stable_locator(xml: str, idx: int) -> dict[str, Any] | None:
         return None
     title = _attr(target, "title")
     automation_id = _attr(target, "automation_id")
-    stable_automation_id = automation_id if automation_id and not _TRANSIENT_ID_RE.match(automation_id) else None
+    non_transient_aid = automation_id if automation_id and not _TRANSIENT_ID_RE.match(automation_id) else None
+    positional_automation_id = non_transient_aid if non_transient_aid and _POSITIONAL_ID_RE.match(non_transient_aid) else None
+    stable_automation_id = non_transient_aid if non_transient_aid and positional_automation_id is None else None
 
     title_constraint = _title_locator_fields(title)
 
-    # Priority 1: stable automation_id + control_type; editable titles may mirror current text.
+    # Priority 1: non-positional stable automation_id + control_type first for all control types.
     if stable_automation_id:
         by_id: dict[str, Any] = {"control_type": control_type, "automation_id": stable_automation_id}
-        variants = [by_id]
+        if _count_matches(root, parent_map, by_id) == 1:
+            return by_id
         if title_constraint:
-            variants.append({**by_id, **title_constraint})
-            if control_type not in _EDITABLE_CONTROL_TYPES:
-                variants.reverse()
-        for loc in variants:
-            if _count_matches(root, parent_map, loc) == 1:
-                return loc
+            by_id_and_title = {**by_id, **title_constraint}
+            if _count_matches(root, parent_map, by_id_and_title) == 1:
+                return by_id_and_title
 
-    # Priority 2: control_type + title (with volatile suffix degraded to title_re)
+    # Priority 2: control_type + title (with volatile suffixes/tokens normalized to title_re)
     if title_constraint:
         loc = {"control_type": control_type, **title_constraint}
-        if _count_matches(root, parent_map, loc) == 1:
-            return loc
-
-    # Priority 2b: combined stable automation_id + title + control_type
-    if stable_automation_id and title_constraint:
-        loc = {"control_type": control_type, "automation_id": stable_automation_id, **title_constraint}
         if _count_matches(root, parent_map, loc) == 1:
             return loc
 
@@ -247,6 +256,21 @@ def compile_stable_locator(xml: str, idx: int) -> dict[str, Any] | None:
         if stable_automation_id and title_constraint:
             base_variants.append({"control_type": control_type, "automation_id": stable_automation_id, **title_constraint, **parent_fields})
         for variant in base_variants:
+            if _count_matches(root, parent_map, variant) == 1:
+                return variant
+
+    # Priority 3b: positional automation_id fallback only when Priorities 1-3 fail
+    if positional_automation_id:
+        pos_variants: list[dict[str, Any]] = [
+            {"control_type": control_type, "automation_id": positional_automation_id},
+        ]
+        if title_constraint:
+            pos_variants.append({"control_type": control_type, "automation_id": positional_automation_id, **title_constraint})
+        if parent_fields:
+            pos_variants.append({"control_type": control_type, "automation_id": positional_automation_id, **parent_fields})
+        if title_constraint and parent_fields:
+            pos_variants.append({"control_type": control_type, "automation_id": positional_automation_id, **title_constraint, **parent_fields})
+        for variant in pos_variants:
             if _count_matches(root, parent_map, variant) == 1:
                 return variant
 
@@ -311,11 +335,53 @@ def _eligible_elements(root: ET.Element) -> list[ET.Element]:
 def _title_locator_fields(title: str | None) -> dict[str, str]:
     if not title:
         return {}
-    match = _VOLATILE_TITLE_SPLIT_RE.search(title)
-    if match is not None:
-        static_prefix = title[: match.start()].strip()
+    has_volatile_suffix = False
+    working = title
+    suffix_match = _VOLATILE_TITLE_SPLIT_RE.search(working)
+    if suffix_match is not None:
+        static_prefix = working[: suffix_match.start()].strip()
         if static_prefix:
-            return {"title_re": f"^{re.escape(static_prefix)}"}
+            working = static_prefix
+            has_volatile_suffix = True
+
+    inline_matches = list(_INLINE_VOLATILE_TOKEN_RE.finditer(working))
+    if not inline_matches:
+        if has_volatile_suffix:
+            pattern = f"^{re.escape(working)}"
+            if re.search(pattern, title) is not None:
+                return {"title_re": pattern}
+        return {"title": title}
+
+    raw_segments: list[str] = []
+    cursor = 0
+    for match in inline_matches:
+        raw_segments.append(working[cursor : match.start()])
+        cursor = match.end()
+    raw_segments.append(working[cursor:])
+
+    starts_volatile = not raw_segments[0].strip(" \t\u00a0\u202f,;:-\u2013\u2014|")
+    ends_volatile = not raw_segments[-1].strip(" \t\u00a0\u202f,;:-\u2013\u2014|")
+    cleaned: list[str] = []
+    for idx, seg in enumerate(raw_segments):
+        piece = seg
+        if idx > 0:
+            piece = piece.lstrip(" \t\u00a0\u202f,;:-\u2013\u2014|")
+        if idx < len(raw_segments) - 1:
+            piece = piece.rstrip(" \t\u00a0\u202f")
+        if piece:
+            cleaned.append(piece)
+
+    if not cleaned:
+        return {"title": title}
+
+    body = ".*".join(re.escape(part) for part in cleaned)
+    if starts_volatile:
+        body = f".*{body}"
+    if ends_volatile and not has_volatile_suffix:
+        body = f"{body}.*"
+    pattern = f"^{body}" if has_volatile_suffix else f"^{body}$"
+    if re.search(pattern, title) is not None:
+        return {"title_re": pattern}
     return {"title": title}
 
 
@@ -324,17 +390,17 @@ def _nearest_named_ancestor_fields(elem: ET.Element, parent_map: dict[ET.Element
     while current is not None and current is not root:
         parent_title = _attr(current, "title")
         parent_aid = _attr(current, "automation_id")
-        stable_parent_aid = parent_aid if parent_aid and not _TRANSIENT_ID_RE.match(parent_aid) else None
+        stable_parent_aid = parent_aid if parent_aid and not _TRANSIENT_ID_RE.match(parent_aid) and not _POSITIONAL_ID_RE.match(parent_aid) else None
         if parent_title or stable_parent_aid:
             fields: dict[str, str] = {"parent_control_type": current.tag}
             if stable_parent_aid:
                 fields["parent_automation_id"] = stable_parent_aid
             if parent_title:
-                match = _VOLATILE_TITLE_SPLIT_RE.search(parent_title)
-                if match is not None and parent_title[: match.start()].strip():
-                    fields["parent_title_re"] = f"^{re.escape(parent_title[: match.start()].strip())}"
-                else:
-                    fields["parent_title"] = parent_title
+                parent_title_fields = _title_locator_fields(parent_title)
+                if "title_re" in parent_title_fields:
+                    fields["parent_title_re"] = parent_title_fields["title_re"]
+                elif "title" in parent_title_fields:
+                    fields["parent_title"] = parent_title_fields["title"]
             if len(_matching_parents(root, fields)) == 1:
                 return fields
         current = parent_map.get(current)

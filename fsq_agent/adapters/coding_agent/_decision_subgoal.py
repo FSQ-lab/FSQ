@@ -15,8 +15,13 @@ from fsq_agent.adapters.coding_agent._subgoal_evidence import (
     STATE_CHECKS,
     STATE_FLAGS,
     absence_match_counts,
+    extra_args_evidence,
+    extract_sibling_position,
+    extract_window_context,
     observation_evidence,
     predicate_evidence,
+    sibling_position_evidence,
+    window_context_evidence,
 )
 from fsq_agent.agent_engine import ChoiceQuestion, DecisionModel, DecisionRequest, EngineError, ToolBinding, ToolCall, ToolInputFailure
 from fsq_agent.drivers.windows._decision_locator import (
@@ -60,13 +65,15 @@ _ACTION_INPUTS = {
     "type_text": {"goal", "text", "clear"},
     "assert_state": {"goal", "state"},
     "assert_not_visible": {"locator"},
-    "press_key": {"key"},
+    "press_key": {"key", "scope"},
     "wait": {"duration_ms"},
     "kill_app": {"target"},
 }
 _STEP_FIELDS = {"action"}.union(*_ACTION_INPUTS.values())
 _NO_TARGET_MATCH = "NO_MATCH"
 _VISIBILITY_ASSERTIONS = {"assert_visible": True, "assert_not_visible": False}
+_READ_ONLY_GROUNDED_ACTIONS = frozenset({"assert_visible", "assert_state"})
+_RETRYABLE_FAILURE_CATEGORIES = frozenset({"target_resolution_error"})
 
 
 def _strict_object(properties: dict[str, Any], *, nullable: bool = False) -> dict[str, Any]:
@@ -134,6 +141,11 @@ def build_decision_subgoal_tool(
                         "key": {
                             "type": ["string", "null"],
                             "description": "Required for press_key: key/shortcut string such as '{ENTER}', '^t', '^l', '{ESC}', '{TAB}'.",
+                        },
+                        "scope": {
+                            "type": ["string", "null"],
+                            "enum": ["window", "desktop", None],
+                            "description": "Optional for press_key: 'window' (default) or 'desktop' for system-wide shortcuts.",
                         },
                         "duration_ms": {
                             "type": ["integer", "null"],
@@ -305,14 +317,31 @@ def build_decision_subgoal_tool(
             operation: str,
             params: dict[str, Any],
             target: str,
-        ) -> tuple[bool, str | None]:
+            *,
+            sibling_position: dict[str, Any] | None = None,
+            window_context: dict[str, Any] | None = None,
+        ) -> tuple[bool, str | None, str | None]:
             ok, err, step_result, capability_result = _dispatch(action_name, params)
             status = "passed" if ok else "failed"
+            failure_category = step_result.failure_category if step_result is not None else None
             assertion = _assertion_evidence(action_name, params, step_result, capability_result, runtime_secret_values)
             if assertion and step_result is not None:
                 status = step_result.status
-                if step_result.failure_category is not None:
-                    assertion["failure_category"] = step_result.failure_category
+                if failure_category is not None:
+                    assertion["failure_category"] = failure_category
+            extra_evidence: dict[str, Any] = {}
+            if sibling_position:
+                projected_pos = sibling_position_evidence(sibling_position, runtime_secret_values)
+                if projected_pos:
+                    extra_evidence["sibling_position"] = projected_pos
+            if window_context:
+                projected_ctx = window_context_evidence(window_context, runtime_secret_values)
+                if projected_ctx:
+                    extra_evidence["window_context"] = projected_ctx
+            if action_name == "launch_app" and isinstance(params.get("extra_args"), list):
+                projected_args = extra_args_evidence(params["extra_args"], runtime_secret_values)
+                if projected_args:
+                    extra_evidence["extra_args"] = projected_args
             steps_executed.append(
                 {
                     "step_index": step_idx,
@@ -322,10 +351,11 @@ def build_decision_subgoal_tool(
                     "status": status,
                     **({"locator": params["locator"]} if "locator" in params else {}),
                     **assertion,
+                    **extra_evidence,
                 }
             )
             recent_actions.append({"step": len(steps_executed), "op": operation, "target": target, "status": status})
-            return ok, err
+            return ok, err, failure_category
 
         invocation_started = time.perf_counter()
 
@@ -346,7 +376,7 @@ def build_decision_subgoal_tool(
             action_kind = step_spec["action"]
             if action_kind not in _GROUNDED_CAPABILITIES:
                 action_name = "wait_ms" if action_kind == "wait" else action_kind
-                ok, err = _record_dispatch(step_idx, action_name, action_kind.upper(), step_spec["params"], step_spec["target"])
+                ok, err, _ = _record_dispatch(step_idx, action_name, action_kind.upper(), step_spec["params"], step_spec["target"])
                 current_xml = None
                 if not ok:
                     latest = await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds)
@@ -367,7 +397,7 @@ def build_decision_subgoal_tool(
                             xml=await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds),
                             hint=f"Launch passed but the time budget expired before its {launch_wait} ms wait; do not relaunch.",
                         )
-                    ok, err = _record_dispatch(step_idx, "wait_ms", "WAIT", {"duration_ms": launch_wait}, f"wait {launch_wait}ms")
+                    ok, err, _ = _record_dispatch(step_idx, "wait_ms", "WAIT", {"duration_ms": launch_wait}, f"wait {launch_wait}ms")
                     if not ok:
                         return _done(
                             "blocked",
@@ -732,7 +762,17 @@ def build_decision_subgoal_tool(
 
                 action_name = _GROUNDED_CAPABILITIES[action_kind]
                 action_params = {"locator": compiled_locator, **step_spec["params"]}
-                ok, err = _record_dispatch(step_idx, action_name, op_label, action_params, cand.description)
+                sibling_pos = extract_sibling_position(current_xml, cand.idx)
+                window_ctx = extract_window_context(current_xml)
+                ok, err, failure_category = _record_dispatch(
+                    step_idx,
+                    action_name,
+                    op_label,
+                    action_params,
+                    cand.description,
+                    sibling_position=sibling_pos,
+                    window_context=window_ctx,
+                )
                 await _emit(
                     {
                         "decision_model": model_name,
@@ -745,8 +785,14 @@ def build_decision_subgoal_tool(
                         "input_tokens": step_tokens,
                     }
                 )
-                current_xml = None
+                if not ok or action_kind not in _READ_ONLY_GROUNDED_ACTIONS:
+                    current_xml = None
                 if not ok:
+                    if attempt < MAX_RETRIES_PER_STEP and failure_category in _RETRYABLE_FAILURE_CATEGORIES:
+                        if snapshot_retry_delay_seconds > 0:
+                            await asyncio.sleep(snapshot_retry_delay_seconds)
+                        current_xml = await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds)
+                        continue
                     latest = await _capture_snapshot_with_retry(harness, snapshot_retry_delay_seconds)
                     return _done(
                         "blocked",
@@ -813,6 +859,10 @@ def _assertion_evidence(action: str, params: dict[str, Any], step_result: Runner
             invoke = next((phase for phase in step_result.phase_reports if phase.phase == "invoke"), None)
             if invoke is not None:
                 observed.update(absence_match_counts(invoke.metadata.get("harness_metadata")))
+    if action == "assert_not_visible":
+        locator = params.get("locator")
+        if isinstance(locator, dict) and any(key.startswith("parent_") and locator.get(key) is not None for key in locator):
+            observed["search_scope"] = "descendants"
     return {"predicate": predicate, **({"observed": observed} if observed else {})}
 
 
@@ -842,7 +892,13 @@ def _parse_step(item: object) -> dict[str, Any]:
         return {"action": action, "goal": goal, "params": params}
     if action == "press_key":
         key = _nonempty_string(item.get("key"), "key")
-        return {"action": action, "target": key, "params": {"key": key}}
+        scope = item.get("scope")
+        if scope is not None and scope not in {"window", "desktop"}:
+            raise ValueError("scope must be 'window', 'desktop', or null")
+        params = {"key": key}
+        if scope is not None:
+            params["scope"] = scope
+        return {"action": action, "target": key, "params": params}
     if action == "wait":
         duration = item.get("duration_ms")
         if duration is None:

@@ -17,6 +17,11 @@ from fsq_agent.adapters.coding_agent._decision_subgoal import (
     supports_decision_subgoal,
 )
 from fsq_agent.adapters.coding_agent._harness_tools import HarnessToolAdapter
+from fsq_agent.adapters.coding_agent._subgoal_evidence import (
+    extract_sibling_position,
+    extract_window_context,
+    project_subgoal_completion,
+)
 from fsq_agent.agent_engine import (
     ChoiceQuestion,
     DecisionRequest,
@@ -30,6 +35,9 @@ from fsq_agent.agent_engine._runner import _invoke_tool
 from fsq_agent.agent_engine._systemone_backend import SystemOneDecisionModel
 from fsq_agent.drivers._capabilities import WINDOWS_DRIVER_ACTION_CATALOG
 from fsq_agent.drivers.windows._decision_locator import (
+    _build_parent_map,
+    _count_matches,
+    _parse_xml,
     compile_stable_locator,
     extract_candidates,
     format_compact_decision_state,
@@ -386,7 +394,7 @@ def test_extract_candidates_filters_unnamed_containers_and_enforces_limit() -> N
     assert "Button" in retained_types
     # Preserved idx still compiles cleanly against the full XML tree.
     btn = next(c for c in pruned.candidates if c.title == "Profiles")
-    assert compile_stable_locator(big_xml, btn.idx) == {"control_type": "Button", "automation_id": "profilesBtn", "title": "Profiles"}
+    assert compile_stable_locator(big_xml, btn.idx) == {"control_type": "Button", "automation_id": "profilesBtn"}
 
     # Hard ceiling (> 2 * max_candidates high-priority interactive controls) still reports too_many_candidates.
     huge_interactive_xml = '<Window title="Dense">' + "".join(f'<Button title="Btn {i}" automation_id="b{i}" />' for i in range(9)) + "</Window>"
@@ -545,7 +553,7 @@ class _FakeWindowsHarness:
                 metadata={"capability_name": "press_key", "step_kind": "action", "executor_kind": "driver"},
                 params_json_schema={
                     "type": "object",
-                    "properties": {"key": {"type": "string"}},
+                    "properties": {"key": {"type": "string"}, "scope": {"type": ["string", "null"], "enum": ["window", "desktop", None]}},
                     "required": ["key"],
                     "additionalProperties": False,
                 },
@@ -1003,7 +1011,7 @@ def test_windows_harness_decision_snapshot_cache_and_invalidation() -> None:
     extracted = harness.extract_decision_candidates(xml)
     assert extracted.too_many_candidates is False
     save_idx = next(c.idx for c in extracted.candidates if c.title == "Save")
-    assert harness.compile_decision_locator(xml, save_idx) == {"control_type": "Button", "automation_id": "1", "title": "Save"}
+    assert harness.compile_decision_locator(xml, save_idx) == {"control_type": "Button", "automation_id": "1"}
 
 
 def test_compile_stable_locator_excludes_root_and_avoids_root_or_ambiguous_parent_constraints() -> None:
@@ -1167,7 +1175,6 @@ async def test_run_ui_subgoal_does_not_inject_menu_settle_wait_between_click_and
     assert harness.invoked_steps[0].params["locator"] == {
         "control_type": "Button",
         "automation_id": "view_1011",
-        "title": "Settings and more (Alt+F)",
     }
     assert harness.invoked_steps[1].params["locator"] == {
         "control_type": "MenuItem",
@@ -1227,7 +1234,7 @@ async def test_run_ui_subgoal_executes_despite_split_action_confidence(confidenc
     tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-split", platform="windows"), decision_model=dm)
     res = json.loads(await tool.invoke(ToolCall(name=tool.name, arguments={"steps": [{"action": "click", "goal": "Click Save"}]}, call_id="split")))
     assert res["status"] == "done"
-    assert harness.invoked_steps[0].params["locator"]["title"] == "Save"
+    assert harness.invoked_steps[0].params["locator"] == {"control_type": "Button", "automation_id": "1"}
     assert "matching" in dm.requests[0].questions[0].instructions
 
 
@@ -1410,7 +1417,11 @@ async def test_run_ui_subgoal_keeps_assertion_evidence_without_inventing_matches
 
     harness = AssertionHarness()
     dm = _FakeDecisionModel([_execute_control("Save", head=f"{action}_target")])
-    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="assert", platform="windows"), decision_model=dm)
+    tool = build_decision_subgoal_tool(
+        harness_adapter=HarnessToolAdapter(harness, run_id="assert", platform="windows"),
+        decision_model=dm,
+        snapshot_retry_delay_seconds=0.0,
+    )
     if action == "assert_not_visible":
         step = {"action": action, "locator": {"title": "Save"}}
     else:
@@ -1792,3 +1803,451 @@ async def test_run_ui_subgoal_malformed_tool_call_allows_corrected_call(invalid_
     corrected = json.loads(await _invoke_tool(tool, {"arguments": '{"steps": [{"action": "press_key", "key": "{ENTER}"}]}', "call_id": "corrected"}))
     assert corrected["status"] == "done"
     assert [step.action_name for step in harness.invoked_steps] == ["press_key"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Replay-invariance, XML helpers, subgoal hardening, and verifier evidence
+# ---------------------------------------------------------------------------
+
+
+def _assert_unique_in_xml(xml: str, locator: dict[str, Any]) -> None:
+    root = _parse_xml(xml)
+    assert _count_matches(root, _build_parent_map(root), locator) == 1
+
+
+def test_dual_frame_replay_invariance_edge_history_positional_id_and_timestamp() -> None:
+    frame1 = """
+    <Window title="History - Microsoft Edge">
+      <Tree title="History">
+        <TreeItem title="Apple, 3:20\u202fPM, https://www.apple.com/" automation_id="list-item-0" />
+        <TreeItem title="Bing, 3:18\u202fPM, https://www.bing.com/" automation_id="list-item-1" />
+      </Tree>
+    </Window>
+    """.strip()
+    frame2 = """
+    <Window title="History - Microsoft Edge">
+      <Tree title="History">
+        <TreeItem title="Microsoft, 4:10\u202fPM, https://www.microsoft.com/" automation_id="list-item-0" />
+        <TreeItem title="Apple, 4:05\u202fPM, https://www.apple.com/" automation_id="list-item-1" />
+        <TreeItem title="Bing, 3:55\u202fPM, https://www.bing.com/" automation_id="list-item-2" />
+      </Tree>
+    </Window>
+    """.strip()
+
+    extracted = extract_candidates(frame1)
+    apple_idx = next(c.idx for c in extracted.candidates if c.title and c.title.startswith("Apple,"))
+    locator = compile_stable_locator(frame1, apple_idx)
+    assert locator == {"control_type": "TreeItem", "title_re": r"^Apple,.*https://www\.apple\.com/$"}
+    assert "automation_id" not in locator
+    WindowsLocator.model_validate(locator)
+    _assert_unique_in_xml(frame1, locator)
+    _assert_unique_in_xml(frame2, locator)
+
+
+def test_dual_frame_replay_invariance_stable_non_positional_automation_id() -> None:
+    frame1 = '<Window title="Microsoft Edge"><Button title="Downloads (1 active)" automation_id="view_1011" /></Window>'
+    frame2 = '<Window title="Microsoft Edge"><Button title="Downloads (Completed)" automation_id="view_1011" /></Window>'
+
+    locator = compile_stable_locator(frame1, 0)
+    assert locator == {"control_type": "Button", "automation_id": "view_1011"}
+    WindowsLocator.model_validate(locator)
+    _assert_unique_in_xml(frame1, locator)
+    _assert_unique_in_xml(frame2, locator)
+
+
+def test_dual_frame_replay_invariance_dynamic_urls_dates_and_readouts() -> None:
+    frame1 = """
+    <Window title="Microsoft Edge">
+      <Tree title="History - Today - 14.2 MB">
+        <TreeItem title="Search, 3:20\u202fPM, https://www.bing.com/search?q=cat&amp;cvid=abc123&amp;form=QBLH" automation_id="list-item-0" />
+        <TreeItem title="Release Notes - Jan 15, 2026 - 42%" automation_id="row-1" />
+        <TreeItem title="Backup 01/15/2026 (2.4 GB)" automation_id="item_2" />
+        <TreeItem title="Visited 5 mins ago - Docs" automation_id="tree-item-3" />
+      </Tree>
+    </Window>
+    """.strip()
+    frame2 = """
+    <Window title="Microsoft Edge">
+      <Tree title="History - Yesterday - 28.9 MB">
+        <TreeItem title="Search, 9:05\u202fAM, https://www.bing.com/search?q=cat&amp;cvid=zzz999&amp;form=QBLH" automation_id="list-item-1" />
+        <TreeItem title="Release Notes - Feb 2, 2026 - 98%" automation_id="row-2" />
+        <TreeItem title="Backup 12/31/2026 (9.1 GB)" automation_id="item_3" />
+        <TreeItem title="Visited 2 hours ago - Docs" automation_id="tree-item-4" />
+      </Tree>
+    </Window>
+    """.strip()
+
+    extracted = extract_candidates(frame1)
+    for cand in extracted.candidates:
+        if cand.control_type != "TreeItem":
+            continue
+        loc = compile_stable_locator(frame1, cand.idx)
+        assert loc is not None
+        assert "title_re" in loc
+        assert "automation_id" not in loc
+        WindowsLocator.model_validate(loc)
+        _assert_unique_in_xml(frame1, loc)
+        _assert_unique_in_xml(frame2, loc)
+
+
+def test_compile_stable_locator_positional_id_fallback_when_unnamed() -> None:
+    xml = '<Window title="Edge"><List title="Items"><ListItem automation_id="list-item-0" /><ListItem automation_id="list-item-1" /></List></Window>'
+    extracted = extract_candidates(xml)
+    first_item = next(c for c in extracted.candidates if c.automation_id == "list-item-0")
+    loc = compile_stable_locator(xml, first_item.idx)
+    assert loc == {"control_type": "ListItem", "automation_id": "list-item-0"}
+    WindowsLocator.model_validate(loc)
+
+
+def test_extract_sibling_position_and_window_context() -> None:
+    xml = """
+    <Window title="Microsoft Edge">
+      <Tab title="Tab strip">
+        <TabItem title="New tab" />
+        <TabItem title="Apple - Official Site" selected="true" />
+        <TabItem title="Settings" />
+      </Tab>
+      <List title="Suggestions">
+        <ListItem title="cat" />
+        <ListItem title="cats movie" />
+        <ListItem title="cat videos" />
+      </List>
+      <Button title="Refresh" />
+    </Window>
+    """.strip()
+    extracted = extract_candidates(xml)
+    first_suggestion = next(c for c in extracted.candidates if c.title == "cat")
+    second_suggestion = next(c for c in extracted.candidates if c.title == "cats movie")
+    refresh_btn = next(c for c in extracted.candidates if c.title == "Refresh")
+
+    assert extract_sibling_position(xml, first_suggestion.idx) == {
+        "index": 1,
+        "total": 3,
+        "parent_type": "List",
+        "parent_title": "Suggestions",
+    }
+    assert extract_sibling_position(xml, second_suggestion.idx) == {
+        "index": 2,
+        "total": 3,
+        "parent_type": "List",
+        "parent_title": "Suggestions",
+    }
+    assert extract_sibling_position(xml, refresh_btn.idx) is None
+
+    assert extract_window_context(xml) == {
+        "tab_count": 3,
+        "selected_tab_index": 2,
+        "selected_tab_title": "Apple - Official Site",
+    }
+    assert extract_window_context('<Window title="Notepad"><Edit title="Text Editor" /></Window>') is None
+
+
+@pytest.mark.asyncio
+async def test_run_ui_subgoal_press_key_scope_desktop_window_and_validation() -> None:
+    harness = _FakeWindowsHarness()
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-scope", platform="windows"), decision_model=_FakeDecisionModel([]))
+    res = json.loads(
+        await tool.invoke(
+            ToolCall(
+                name=tool.name,
+                arguments={
+                    "steps": [
+                        {"action": "press_key", "key": "{VK_LWIN down}s{VK_LWIN up}", "scope": "desktop"},
+                        {"action": "press_key", "key": "{ENTER}", "scope": "window"},
+                        {"action": "press_key", "key": "{TAB}"},
+                    ]
+                },
+                call_id="scope-ok",
+            )
+        )
+    )
+    assert res["status"] == "done"
+    assert [step.params for step in harness.invoked_steps] == [
+        {"key": "{VK_LWIN down}s{VK_LWIN up}", "scope": "desktop"},
+        {"key": "{ENTER}", "scope": "window"},
+        {"key": "{TAB}"},
+    ]
+
+    bad = json.loads(
+        await tool.invoke(
+            ToolCall(
+                name=tool.name,
+                arguments={"steps": [{"action": "press_key", "key": "{ENTER}", "scope": "global"}]},
+                call_id="scope-bad",
+            )
+        )
+    )
+    assert bad["status"] == "unavailable"
+    assert bad["reason"] == "invalid_input"
+
+
+@pytest.mark.asyncio
+async def test_run_ui_subgoal_reuses_snapshot_cache_across_consecutive_readonly_assertions() -> None:
+    xml = '<Window title="Edge"><Button title="Save" automation_id="saveBtn" /></Window>'
+    harness = _FakeWindowsHarness(xml_sequence=[xml])
+    dm = _FakeDecisionModel(
+        [
+            DecisionResult(
+                noul_answers={},
+                choice_answers={"step_action": "EXECUTE", "assert_visible_target": "0"},
+                choice_confidences={"step_action": 0.99, "assert_visible_target": 0.99},
+                choice_probabilities={},
+            ),
+            DecisionResult(
+                noul_answers={},
+                choice_answers={"step_action": "EXECUTE", "assert_state_target": "0"},
+                choice_confidences={"step_action": 0.99, "assert_state_target": 0.99},
+                choice_probabilities={},
+            ),
+            DecisionResult(
+                noul_answers={},
+                choice_answers={"step_action": "EXECUTE", "click_target": "0"},
+                choice_confidences={"step_action": 0.99, "click_target": 0.99},
+                choice_probabilities={},
+            ),
+            DecisionResult(
+                noul_answers={},
+                choice_answers={"step_action": "EXECUTE", "assert_visible_target": "0"},
+                choice_confidences={"step_action": 0.99, "assert_visible_target": 0.99},
+                choice_probabilities={},
+            ),
+        ]
+    )
+    tool = build_decision_subgoal_tool(harness_adapter=HarnessToolAdapter(harness, run_id="r-cache", platform="windows"), decision_model=dm)
+    res = json.loads(
+        await tool.invoke(
+            ToolCall(
+                name=tool.name,
+                arguments={
+                    "steps": [
+                        {"action": "assert_visible", "goal": "Save button"},
+                        {"action": "assert_state", "goal": "Save button", "state": {"enabled": True}},
+                        {"action": "click", "goal": "Save button"},
+                        {"action": "assert_visible", "goal": "Save button"},
+                    ]
+                },
+                call_id="readonly-cache",
+            )
+        )
+    )
+    assert res["status"] == "done"
+    # Step 0 captures snapshot once; Step 1 (assert_state) and Step 2 (click) reuse cached XML; Step 2 (mutating) invalidates it so Step 3 captures a 2nd snapshot.
+    assert harness.capture_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_run_ui_subgoal_retries_transient_grounded_failure_and_succeeds() -> None:
+    xml = '<Window title="Edge"><Button title="Save" automation_id="saveBtn" /></Window>'
+
+    class FlakyHarness(_FakeWindowsHarness):
+        def __init__(self) -> None:
+            super().__init__(xml_sequence=[xml, xml])
+            self.click_attempts = 0
+
+        def invoke_action(self, step: Any, context: HarnessContext) -> HarnessActionResult:
+            self.invoked_steps.append(step)
+            self._cached_xml = None
+            if step.action_name == "click_on":
+                self.click_attempts += 1
+                if self.click_attempts == 1:
+                    return HarnessActionResult(
+                        status="failed",
+                        action_name=step.action_name,
+                        failure_category="target_resolution_error",
+                        error_message="Transient UIA lookup miss",
+                    )
+            return HarnessActionResult(status="passed", action_name=step.action_name, output={"ok": True})
+
+    harness = FlakyHarness()
+    choose_save = DecisionResult(
+        noul_answers={},
+        choice_answers={"step_action": "EXECUTE", "click_target": "0"},
+        choice_confidences={"step_action": 0.99, "click_target": 0.99},
+        choice_probabilities={},
+    )
+    dm = _FakeDecisionModel([choose_save, choose_save])
+    tool = build_decision_subgoal_tool(
+        harness_adapter=HarnessToolAdapter(harness, run_id="r-retry", platform="windows"),
+        decision_model=dm,
+        snapshot_retry_delay_seconds=0.0,
+    )
+    res = json.loads(
+        await tool.invoke(
+            ToolCall(
+                name=tool.name,
+                arguments={"steps": [{"action": "click", "goal": "Save button"}]},
+                call_id="retry-ok",
+            )
+        )
+    )
+    assert res["status"] == "done"
+    assert harness.click_attempts == 2
+    assert [(s["action_name"], s["status"]) for s in res["steps_executed"]] == [("click_on", "failed"), ("click_on", "passed")]
+
+
+@pytest.mark.asyncio
+async def test_run_ui_subgoal_emits_and_projects_redacted_verifier_evidence() -> None:
+    sentinel = "PRIVATE_VALUE_99"
+    xml = f"""
+    <Window title="Microsoft Edge">
+      <Tab title="Tabs">
+        <TabItem title="Tab 1 {sentinel}" selected="true" />
+        <TabItem title="Tab 2" />
+      </Tab>
+      <List title="Suggestions {sentinel}">
+        <ListItem title="cat" />
+        <ListItem title="cats" />
+      </List>
+    </Window>
+    """.strip()
+    harness = _FakeWindowsHarness(xml_sequence=[xml])
+    extracted = extract_candidates(xml)
+    cat_idx = next(c.idx for c in extracted.candidates if c.title == "cat")
+    dm = _FakeDecisionModel(
+        [
+            DecisionResult(
+                noul_answers={},
+                choice_answers={"step_action": "EXECUTE", "click_target": str(cat_idx)},
+                choice_confidences={"step_action": 0.99, "click_target": 0.99},
+                choice_probabilities={},
+            )
+        ]
+    )
+    tool = build_decision_subgoal_tool(
+        harness_adapter=HarnessToolAdapter(harness, run_id="r-ev", platform="windows"),
+        decision_model=dm,
+        runtime_secret_values=(sentinel,),
+    )
+    raw = await tool.invoke(
+        ToolCall(
+            name=tool.name,
+            arguments={
+                "steps": [
+                    {"action": "launch_app", "target": "Edge", "args": ["--inprivate", f"--flag={sentinel}"]},
+                    {"action": "click", "goal": "top cat suggestion"},
+                    {"action": "assert_not_visible", "locator": {"title": "Apple", "parent_title": "History"}},
+                ]
+            },
+            call_id="ev-test",
+        )
+    )
+    payload = json.loads(raw)
+    assert payload["status"] == "done"
+    assert payload["steps_executed"][0]["extra_args"] == ["--inprivate", "--flag=***"]
+    assert payload["steps_executed"][1]["sibling_position"]["parent_title"] == "Suggestions ***"
+    assert payload["steps_executed"][1]["window_context"]["selected_tab_title"] == "Tab 1 ***"
+
+    projected = project_subgoal_completion(payload, (sentinel,))
+    assert sentinel not in json.dumps(projected)
+    launch_rec, click_rec, absent_rec = projected["steps_executed"]
+    assert launch_rec["extra_args"] == ["--inprivate", "--flag=***"]
+    assert click_rec["sibling_position"] == {
+        "index": 1,
+        "total": 2,
+        "parent_type": "List",
+        "parent_title": "Suggestions ***",
+    }
+    assert click_rec["window_context"] == {
+        "tab_count": 2,
+        "selected_tab_index": 1,
+        "selected_tab_title": "Tab 1 ***",
+    }
+    assert absent_rec["observed"]["search_scope"] == "descendants"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_category", ["action_error", "assertion_error", "timeout_error", "cancelled"])
+async def test_run_ui_subgoal_does_not_retry_non_allowlisted_grounded_failures(failure_category: str) -> None:
+    xml = '<Window title="Edge"><Button title="Save" automation_id="saveBtn" /></Window>'
+
+    class FailingHarness(_FakeWindowsHarness):
+        def invoke_action(self, step: Any, context: HarnessContext) -> HarnessActionResult:
+            self.invoked_steps.append(step)
+            self._cached_xml = None
+            return HarnessActionResult(
+                status="failed",
+                action_name=step.action_name,
+                failure_category=failure_category,
+                error_message=f"Failed with {failure_category}",
+            )
+
+    harness = FailingHarness(xml_sequence=[xml, xml])
+    choose_save = DecisionResult(
+        noul_answers={},
+        choice_answers={"step_action": "EXECUTE", "click_target": "0"},
+        choice_confidences={"step_action": 0.99, "click_target": 0.99},
+        choice_probabilities={},
+    )
+    dm = _FakeDecisionModel([choose_save, choose_save, choose_save])
+    tool = build_decision_subgoal_tool(
+        harness_adapter=HarnessToolAdapter(harness, run_id=f"r-no-retry-{failure_category}", platform="windows"),
+        decision_model=dm,
+        snapshot_retry_delay_seconds=0.0,
+    )
+    res = json.loads(
+        await tool.invoke(
+            ToolCall(
+                name=tool.name,
+                arguments={"steps": [{"action": "click", "goal": "Save button"}]},
+                call_id=f"no-retry-{failure_category}",
+            )
+        )
+    )
+    assert res["status"] == "blocked"
+    assert res["reason"] == "step_failed"
+    assert len(harness.invoked_steps) == 1
+    assert len(res["steps_executed"]) == 1
+    assert len(dm.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_subgoal_redacts_secrets_spanning_past_80_chars_before_clipping() -> None:
+    spanning_sentinel = "SPANNING_PRIVATE_PAST_80_CHARS"
+    prefix = "a" * 70
+    xml = f"""
+    <Window title="Microsoft Edge">
+      <Tab title="Tabs">
+        <TabItem title="{prefix}{spanning_sentinel}tail" selected="true" />
+      </Tab>
+      <List title="{prefix}{spanning_sentinel}list">
+        <ListItem title="cat" />
+        <ListItem title="cats" />
+      </List>
+    </Window>
+    """.strip()
+    harness = _FakeWindowsHarness(xml_sequence=[xml])
+    extracted = extract_candidates(xml)
+    cat_idx = next(c.idx for c in extracted.candidates if c.title == "cat")
+    dm = _FakeDecisionModel(
+        [
+            DecisionResult(
+                noul_answers={},
+                choice_answers={"step_action": "EXECUTE", "click_target": str(cat_idx)},
+                choice_confidences={"step_action": 0.99, "click_target": 0.99},
+                choice_probabilities={},
+            )
+        ]
+    )
+    tool = build_decision_subgoal_tool(
+        harness_adapter=HarnessToolAdapter(harness, run_id="r-clip-redact", platform="windows"),
+        decision_model=dm,
+        runtime_secret_values=(spanning_sentinel,),
+    )
+    raw = await tool.invoke(
+        ToolCall(
+            name=tool.name,
+            arguments={"steps": [{"action": "click", "goal": "top cat suggestion"}]},
+            call_id="clip-redact",
+        )
+    )
+    payload = json.loads(raw)
+    projected = project_subgoal_completion(payload, (spanning_sentinel,))
+    for record in (payload["steps_executed"][0], projected["steps_executed"][0]):
+        parent_title = record["sibling_position"]["parent_title"]
+        tab_title = record["window_context"]["selected_tab_title"]
+        assert "SPANNING" not in parent_title
+        assert "SPANNING" not in tab_title
+        assert "***" in parent_title
+        assert "***" in tab_title
+        assert len(parent_title) <= 83
+        assert len(tab_title) <= 83

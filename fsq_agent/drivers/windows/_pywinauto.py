@@ -3325,7 +3325,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             return False
         if not self._is_win32_window_enabled(hwnd):
             return True
-        if "_active_auxiliary_windows" in self.__dict__ or self._window_handle_exists(hwnd):
+        if "_active_auxiliary_windows" in self.__dict__ or (os.name == "nt" and self._window_handle_exists(hwnd)):
             fg_hwnd = self._foreground_window_handle()
         else:
             return False

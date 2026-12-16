@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -438,8 +440,6 @@ def test_resolve_locator_point_settles_sliding_anchored_and_centered_controls(mo
 
 
 def test_type_text_escapes_pywinauto_metacharacters_and_sanitizes_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pywinauto.keyboard import parse_keys
-
     driver = PywinautoWindowsDriver(app_path=r"C:\Edge\msedge.exe")
     monkeypatch.setattr(_pywinauto.time, "sleep", lambda _s: None)
     driver._ensure_window_foreground_if_configured = lambda: None  # type: ignore[method-assign]
@@ -454,10 +454,13 @@ def test_type_text_escapes_pywinauto_metacharacters_and_sanitizes_errors(monkeyp
 
     complex_sample = "My+Pass^w%1~2(a){2026}!"
     driver._type_text(WindowsTypeTextParams(locator=WindowsLocator(title="Password"), text=complex_sample, clear=False))
-    assert len(typed) == 1
-    parsed_actions = parse_keys(typed[0], with_spaces=True)
-    reconstructed = "".join(a.key_description() for a in parsed_actions)
-    assert reconstructed == complex_sample
+    assert typed == ["My{+}Pass{^}w{%}1{~}2{(}a{)}{{}2026{}}!"]
+    if os.name == "nt":
+        from pywinauto.keyboard import parse_keys
+
+        parsed_actions = parse_keys(typed[0], with_spaces=True)
+        reconstructed = "".join(a.key_description() for a in parsed_actions)
+        assert reconstructed == complex_sample
 
     # Dispatch error never echoes raw input or {2026} substring.
     def _boom_type_keys(_text: str, **_kw):
@@ -646,8 +649,12 @@ def test_composite_popups_z_order_left_expansion_and_offscreen_budget_guard(monk
         EnumWindows=_fake_enum_windows,
         IsWindowVisible=lambda _h: 1,
     )
+    fake_wintypes = SimpleNamespace(BOOL=int, HWND=int, LPARAM=int)
+    monkeypatch.setattr(_pywinauto, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setitem(sys.modules, "ctypes.wintypes", fake_wintypes)
+    monkeypatch.setattr(ctypes, "wintypes", fake_wintypes, raising=False)
     monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=fake_user32), raising=False)
-    monkeypatch.setattr(ctypes, "WINFUNCTYPE", lambda *_a: lambda fn: fn)
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", lambda *_a: lambda fn: fn, raising=False)
 
     driver._window_handle_exists = lambda _h: True  # type: ignore[method-assign]
     driver._is_window_iconic = lambda _h: False  # type: ignore[method-assign]
@@ -751,3 +758,11 @@ def test_initial_zero_bounds_settle_and_assert_elements_order_popup_priority(mon
     )
     assert order_res["status"] == "passed"
     assert order_res["output"]["actual_order"] == [0, 1]
+
+
+def test_should_prioritize_auxiliary_popups_skips_win32_handle_lookup_on_posix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_pywinauto, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setitem(sys.modules, "pywinauto.findwindows", None)
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    fake_window = SimpleNamespace(handle=7001)
+    assert driver._should_prioritize_auxiliary_popups(fake_window) is False

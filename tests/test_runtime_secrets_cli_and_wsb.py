@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -338,7 +339,7 @@ def test_wsb_run_guest_command_injects_lp_environment_and_unlinks_secrets(tmp_pa
     monkeypatch.setitem(sys.modules, "win32event", fake_win32event)
     monkeypatch.setitem(sys.modules, "win32api", fake_win32api)
     monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
-    monkeypatch.setattr("os.set_handle_inheritable", lambda *a: None)
+    monkeypatch.setattr(os, "set_handle_inheritable", lambda *a: None, raising=False)
 
     out_path = tmp_path / "out.log"
     err_path = tmp_path / "err.log"

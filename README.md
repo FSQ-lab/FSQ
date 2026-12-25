@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **FSQ has moved to [microsoft/FSQ](https://github.com/microsoft/FSQ).**
+> This repository is archived as a read-only mirror. For the latest releases (`v0.5.5+`), active development, issues, and community discussions, please visit **[github.com/microsoft/FSQ](https://github.com/microsoft/FSQ)**.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">

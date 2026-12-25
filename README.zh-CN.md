@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **FSQ 已迁移至 [microsoft/FSQ](https://github.com/microsoft/FSQ)。**
+> 本仓库已归档为只读状态。最新版本（`v0.5.5+`）、活跃开发、Issue 反馈与社区讨论请前往 **[github.com/microsoft/FSQ](https://github.com/microsoft/FSQ)**。
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
